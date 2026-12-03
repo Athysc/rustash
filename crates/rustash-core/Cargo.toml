@@ -25,6 +25,8 @@ thiserror = "2.0.21"
 toml = "1.2.3"
 toml_edit = "0.25.21"
 tracing = "0.1.44"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ulid = "3.0.0"
 unicode-normalization = "0.1.26"
 

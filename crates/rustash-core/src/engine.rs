@@ -253,6 +253,12 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
     } = env;
     let started = Instant::now();
     let sources = select_sources(config, &req.selection)?;
+    tracing::info!(
+        scope = req.selection.scope(),
+        dry_run = req.dry_run,
+        sources = sources.len(),
+        "run starting"
+    );
     for f in &req.targets {
         let known = TargetKind::ALL.iter().any(|k| f.eq_ignore_ascii_case(k.as_str()))
             || config.sources.iter().flat_map(|s| &s.targets).any(|t| &t.id == f);
@@ -967,6 +973,33 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
         targets: reports,
         cancelled: cancelled || cancel.is_cancelled(),
     };
+    for j in &report.targets {
+        tracing::info!(
+            run = run_id,
+            source = %j.source,
+            target = %j.target_id,
+            kind = j.kind.as_str(),
+            status = j.status.as_str(),
+            copied = j.copied,
+            updated = j.updated,
+            trashed = j.trashed,
+            failed = j.failed,
+            bytes = j.bytes,
+            ms = j.duration_ms,
+            "job finished"
+        );
+    }
+    tracing::info!(
+        run = run_id,
+        exit = exit.code(),
+        dry_run = req.dry_run,
+        files = summary.files,
+        bytes = summary.bytes,
+        failed = summary.failed,
+        ms = summary.duration_ms,
+        cancelled = report.cancelled,
+        "run finished"
+    );
     ui.event(&Event::RunFinished {
         exit_code: exit.code(),
         summary: report.summary,

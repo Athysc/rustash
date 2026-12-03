@@ -367,3 +367,168 @@ impl RunUi for NullUi {
         None
     }
 }
+
+/// A short desktop-notification text for a finished run (GUI notifications
+/// and `rustash run --notify`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Notice {
+    pub title: String,
+    pub body: String,
+    /// `false` when the user should look (failures, sign-in, guards).
+    pub ok: bool,
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+impl RunReport {
+    /// Notification title and body (plain text, no secrets or full paths).
+    pub fn notice(&self) -> Notice {
+        let what = if self.dry_run { "Dry run" } else { "Backup" };
+        let sign_in: Vec<&JobReport> = self
+            .targets
+            .iter()
+            .filter(|j| j.status == JobStatus::SignInNeeded)
+            .collect();
+        let problems: Vec<&JobReport> = self
+            .targets
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    JobStatus::Failed
+                        | JobStatus::Partial
+                        | JobStatus::Unavailable
+                        | JobStatus::Guarded
+                        | JobStatus::DeletesSkipped
+                        | JobStatus::Locked
+                )
+            })
+            .collect();
+        let job_line = |j: &JobReport| {
+            let why = match j.status {
+                JobStatus::Partial => plural(j.failed, "file failed", "files failed"),
+                JobStatus::Unavailable => "not reachable".into(),
+                JobStatus::Guarded => "stopped by a safety check".into(),
+                JobStatus::DeletesSkipped => "deletions skipped (not confirmed)".into(),
+                JobStatus::Locked => "busy in another run".into(),
+                JobStatus::SignInNeeded => "sign in again".into(),
+                _ => "failed".into(),
+            };
+            format!("{} → {}: {why}", j.source, j.kind.display_name())
+        };
+        let s = &self.summary;
+        let mut counts = vec![plural(s.files, "file", "files") + if self.dry_run { " to copy" } else { " copied" }];
+        if s.trashed > 0 {
+            counts.push(format!(
+                "{} {}",
+                s.trashed,
+                if self.dry_run { "to trash" } else { "moved to trash" }
+            ));
+        }
+        let counts = counts.join(", ");
+        let (title, body, ok) = if self.cancelled {
+            (format!("{what} cancelled"), counts, false)
+        } else if !sign_in.is_empty() {
+            let mut names: Vec<&str> = sign_in.iter().map(|j| j.kind.display_name()).collect();
+            names.dedup();
+            (
+                format!("{what}: sign-in needed"),
+                format!(
+                    "{} needs you to sign in again. Open Rustash → Accounts.",
+                    names.join(", ")
+                ),
+                false,
+            )
+        } else if !problems.is_empty() {
+            let mut lines: Vec<String> = problems.iter().take(2).map(|j| job_line(j)).collect();
+            if problems.len() > 2 {
+                lines.push(format!("and {} more", problems.len() - 2));
+            }
+            let title = if self.exit_code == ExitCode::Partial.code() || self.targets.iter().any(|j| j.status.ran()) {
+                format!("{what} finished with problems")
+            } else {
+                format!("{what} failed")
+            };
+            (title, lines.join("\n"), false)
+        } else {
+            (format!("{what} finished"), counts, true)
+        };
+        Notice { title, body, ok }
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    fn job(status: JobStatus, kind: TargetKind) -> JobReport {
+        JobReport {
+            job: 0,
+            source: "Photos".into(),
+            source_id: "s".into(),
+            target_id: "t".into(),
+            kind,
+            location: "/x".into(),
+            status,
+            copied: 3,
+            updated: 0,
+            trashed: 0,
+            bytes: 10,
+            skipped: 0,
+            failed: 2,
+            excluded: 0,
+            duration_ms: 1,
+            planned: None,
+            deletions: None,
+            message: None,
+            issues: Vec::new(),
+            issues_total: 0,
+        }
+    }
+
+    fn report(jobs: Vec<JobReport>, dry: bool) -> RunReport {
+        let exit = RunReport::compute_exit(&jobs, false);
+        RunReport {
+            version: "0",
+            run_id: Some(1),
+            dry_run: dry,
+            scope: "run_all".into(),
+            exit_code: exit.code(),
+            deletes_confirmed: None,
+            summary: Summary {
+                files: 3,
+                trashed: 1,
+                ..Summary::default()
+            },
+            sources: Vec::new(),
+            targets: jobs,
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn ok_run() {
+        let n = report(vec![job(JobStatus::Ok, TargetKind::Local)], false).notice();
+        assert!(n.ok);
+        assert_eq!(n.title, "Backup finished");
+        assert_eq!(n.body, "3 files copied, 1 moved to trash");
+        let d = report(vec![job(JobStatus::Ok, TargetKind::Local)], true).notice();
+        assert_eq!(d.title, "Dry run finished");
+        assert_eq!(d.body, "3 files to copy, 1 to trash");
+    }
+
+    #[test]
+    fn problems_and_sign_in() {
+        let n = report(vec![job(JobStatus::Partial, TargetKind::Onedrive)], false).notice();
+        assert!(!n.ok);
+        assert_eq!(n.title, "Backup finished with problems");
+        assert_eq!(n.body, "Photos → OneDrive: 2 files failed");
+        let n = report(vec![job(JobStatus::SignInNeeded, TargetKind::Gdrive)], false).notice();
+        assert_eq!(n.title, "Backup: sign-in needed");
+        assert!(n.body.starts_with("Google Drive needs you to sign in again"));
+        let n = report(vec![job(JobStatus::Unavailable, TargetKind::Local)], false).notice();
+        assert_eq!(n.title, "Backup failed");
+    }
+}

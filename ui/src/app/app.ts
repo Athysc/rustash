@@ -1157,6 +1157,25 @@ const A: Record<string, Act> = {
   "export-config": () => void exportConfig(),
   "open-config-folder": () => api.openPath(dirOf(S.snap!.configPath)).catch((e) => toast(errText(e), "err")),
   "open-data-folder": () => api.openPath(S.info!.dataDir!).catch((e) => toast(errText(e), "err")),
+  "open-log-folder": () => api.openPath(S.info!.logDir!).catch((e) => toast(errText(e), "err")),
+  "check-update": () => {
+    api.checkUpdate().then(
+      (v) => {
+        if (!v) return toast("Rustash is up to date", "ok");
+        openModal({
+          title: `Rustash ${esc(v)} is available`,
+          body: () => `<p style="margin-top:0">Download and install it now? Rustash restarts when it is done. Runs in progress are stopped.</p>`,
+          foot: () => `<button class="btn" data-action="close-modal">Later</button><button class="btn primary" data-action="install-update">Install and restart</button>`,
+        });
+      },
+      (e) => toast(errText(e), "err"),
+    );
+  },
+  "install-update": () => {
+    closeModal();
+    toast("Downloading the update…", "info");
+    api.installUpdate().catch((e) => toast(errText(e), "err"));
+  },
   "view-config": () => {
     api.configText().then(
       (text) =>
@@ -1408,7 +1427,7 @@ const A: Record<string, Act> = {
   theme: (el) => {
     const v = el.dataset.v as Theme;
     applyTheme(v);
-    void mutate(api.setSetting("theme", v));
+    void mutate(api.setSetting("theme", v)).then(() => void api.applyDesktopSettings());
   },
   "setting-set": (el) => {
     const k = el.dataset.k as "deletionMode";
@@ -1490,6 +1509,13 @@ const C: Record<string, (el: HTMLInputElement) => void> = {
     void mutate(api.setSetting(k, v)).then(() => restoreFocus(el.id));
   },
   "setting-val": (el) => void mutate(api.setSetting("symlinks", el.value as "skip")),
+  "setting-bool": (el) => {
+    const k = el.dataset.k as "notifications" | "tray" | "closeToTray";
+    void mutate(api.setSetting(k, el.checked)).then(() => {
+      void api.applyDesktopSettings();
+      restoreFocus(el.id);
+    });
+  },
   "setting-compare": (el) => void mutate(api.setSetting("compare", el.checked ? "checksum" : "size-mtime")),
 };
 
@@ -1651,6 +1677,11 @@ export async function boot(): Promise<void> {
   void loadHistory();
   void loadAccounts();
   void poll();
+  // Tray menu: Run all / Dry run all go through the normal run view and dialogs.
+  api.onTrayAction((a) => {
+    if (a === "run-all") void startReal({ kind: "runAll" });
+    else if (a === "dry-run-all") void startDry({ kind: "runAll" });
+  });
   setInterval(() => void poll(), 3000);
   // Keep elapsed times ticking during runs.
   setInterval(() => {

@@ -569,6 +569,13 @@ pub fn doctor(cfg: Option<PathBuf>, output: Output) -> ExitCode {
         }
         Err(_) => add("error", "state".into(), "cannot open the state database".into()),
     }
+    if let Some(d) = rustash_core::logging::log_dir() {
+        add(
+            "ok",
+            "logs".into(),
+            format!("{} (rustash-cli.*.log, rustash-gui.*.log; kept 14 days)", d.display()),
+        );
+    }
     if let Some(c) = &cfg {
         let reg = Registry::new(c);
         for p in reg.statuses() {

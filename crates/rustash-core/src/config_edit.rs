@@ -327,7 +327,14 @@ impl ConfigDocument {
             ["settings", k]
                 if matches!(
                     *k,
-                    "compare" | "mtime_tolerance_s" | "concurrency" | "symlinks" | "theme"
+                    "compare"
+                        | "mtime_tolerance_s"
+                        | "concurrency"
+                        | "symlinks"
+                        | "theme"
+                        | "notifications"
+                        | "tray"
+                        | "close_to_tray"
                 ) =>
             {
                 set_keep_decor(&mut self.doc["settings"][*k], v);

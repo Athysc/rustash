@@ -435,3 +435,46 @@ fn tty_prompt_confirms_or_declines_once() {
     assert_eq!(out.matches("[y/N]").count(), 1, "asked exactly once");
     assert!(!exists(&e.p("Backup/Documents/t0.txt")));
 }
+
+#[test]
+fn notify_and_log_files() {
+    let e = Env::new();
+    e.setup();
+    let notes = e.p("notes.jsonl");
+    // Daily log files in <data>/logs by default for `run`.
+    e.cmd()
+        .args(["run", "-q", "--notify"])
+        .env("RUSTASH_TEST_NOTIFY", &notes)
+        .assert()
+        .success();
+    let n: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&notes).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(n["title"], "Backup finished");
+    assert_eq!(n["ok"], true);
+    assert!(n["body"].as_str().unwrap().contains("2 files copied"), "{n}");
+    let logs: Vec<_> = fs::read_dir(e.p("data/logs")).unwrap().flatten().collect();
+    assert_eq!(logs.len(), 1);
+    let name = logs[0].file_name().to_string_lossy().into_owned();
+    assert!(name.starts_with("rustash-cli.") && name.ends_with(".log"), "{name}");
+    let text = fs::read_to_string(logs[0].path()).unwrap();
+    assert!(text.contains("run finished"), "{text}");
+    assert!(text.contains("job finished"), "{text}");
+
+    // Exact --log-file; a run that cannot start still notifies.
+    let log = e.p("custom/run.log");
+    e.cmd()
+        .args(["run", "--notify", "--source", "Nope", "--log-file"])
+        .arg(&log)
+        .env("RUSTASH_TEST_NOTIFY", &notes)
+        .assert()
+        .code(2);
+    let last: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&notes).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(last["title"], "Backup could not start");
+    assert!(log.exists());
+
+    // Commands other than run/account do not create log files.
+    let before = fs::read_dir(e.p("data/logs")).unwrap().count();
+    e.cmd().args(["list"]).assert().success();
+    assert_eq!(fs::read_dir(e.p("data/logs")).unwrap().count(), before);
+}

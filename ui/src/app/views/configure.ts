@@ -264,6 +264,18 @@ export function viewSettings(): string {
           .join("")}</select></div>
     </div>
 
+    <div class="section-title"><h2>Desktop</h2></div>
+    <div class="card">
+      <div class="set-row"><div class="txt"><div class="t" id="lbl-notif">${icon("bell", 14)} Notifications</div><div class="d" id="desc-notif">When the window is in the background: run finished or failed, deletions waiting for your answer, a sign-in that expired, iCloud re-verify reminders.</div></div>
+        <label class="switch"><input type="checkbox" id="set-notif" data-change="setting-bool" data-k="notifications" ${st.notifications ? "checked" : ""} aria-labelledby="lbl-notif" aria-describedby="desc-notif"><span></span></label></div>
+      <div class="set-row"><div class="txt"><div class="t" id="lbl-tray">Tray icon</div><div class="d" id="desc-tray">Open Rustash, see the last run and start Run all from the ${isWin ? "notification area" : "tray (needs a tray in your panel, e.g. Waybar's)"}.</div></div>
+        <label class="switch"><input type="checkbox" id="set-tray" data-change="setting-bool" data-k="tray" ${st.tray ? "checked" : ""} aria-labelledby="lbl-tray" aria-describedby="desc-tray"><span></span></label></div>
+      <div class="set-row"><div class="txt"><div class="t" id="lbl-ctt">Keep running when the window is closed</div><div class="d" id="desc-ctt">Closing the window hides it to the tray; quit from the tray menu. Runs never start on their own: schedule them with the command line (see Automation).</div></div>
+        <label class="switch"><input type="checkbox" id="set-ctt" data-change="setting-bool" data-k="closeToTray" ${st.closeToTray ? "checked" : ""} ${st.tray ? "" : "disabled"} aria-labelledby="lbl-ctt" aria-describedby="desc-ctt"><span></span></label></div>
+      <div class="set-row"><div class="txt"><div class="t">Log files</div><div class="d mono">${esc(info.logDir ?? "not available")}</div><div class="d">${info.logError ? `<span style="color:var(--err)">${esc(info.logError)}</span>` : "One file per day for the app and for command-line runs, kept 14 days. Tokens and passwords are never written. Command line: <code>--log-file</code>; folder: <code>RUSTASH_LOG_DIR</code>; detail: <code>RUSTASH_LOG=debug</code>."}</div></div>
+        ${info.logDir ? `<button class="btn sm" data-action="open-log-folder">${icon("ext", 13)} Open folder</button>` : ""}</div>
+    </div>
+
     <div class="section-title"><h2>Configuration</h2></div>
     <div class="card">
       <div class="set-row"><div class="txt"><div class="t">Config file</div><div class="d mono">${esc(S.snap!.configPath)}</div></div>
@@ -281,8 +293,10 @@ export function viewSettings(): string {
         <div style="width:44px;height:44px">${brandMark(44)}</div>
         <div class="grow"><b>Rustash</b> ${esc(info.version)}<div class="muted small">One-way mirror backups for Windows and Linux. Built with Rust + Tauri.</div>
           <div class="muted small" style="margin-top:2px">Google Drive and OneDrive through their official APIs; iCloud Drive transfers run through a bundled rclone helper.</div></div>
+        ${info.updater ? `<button class="btn sm" data-action="check-update">${icon("download", 13)} Check for updates</button>` : ""}
         <button class="btn sm ghost" data-action="licenses">Licenses</button>
       </div>
+      ${info.updater ? "" : `<div class="card-body small muted" style="border-top:1px solid var(--border)">${isWin ? "Updates: download the new installer from the Rustash website; it keeps your settings." : "Updates come from your package manager (AUR) or a new AppImage."}</div>`}
     </div>
   </div>`;
 }

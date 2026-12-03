@@ -17,6 +17,7 @@ pub mod exec;
 pub mod exit;
 pub mod hash;
 pub mod lock;
+pub mod logging;
 pub mod model;
 pub mod names;
 pub mod paths;

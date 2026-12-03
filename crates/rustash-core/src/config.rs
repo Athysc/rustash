@@ -45,6 +45,13 @@ pub struct Settings {
     /// Parallel file operations per target.
     pub concurrency: u32,
     pub symlinks: SymlinkPolicy,
+    /// Desktop app: system notifications (run finished/failed, confirmation
+    /// needed, sign-in expired, iCloud re-verify).
+    pub notifications: bool,
+    /// Desktop app: icon in the system tray / status area.
+    pub tray: bool,
+    /// Desktop app: closing the window keeps Rustash running in the tray.
+    pub close_to_tray: bool,
     pub safety: Safety,
 }
 
@@ -56,6 +63,9 @@ impl Default for Settings {
             mtime_tolerance_s: 2,
             concurrency: 4,
             symlinks: SymlinkPolicy::Skip,
+            notifications: true,
+            tray: true,
+            close_to_tray: false,
             safety: Safety::default(),
         }
     }

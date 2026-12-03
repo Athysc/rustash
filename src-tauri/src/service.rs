@@ -221,6 +221,9 @@ const SETTING_KEYS: &[(&str, &str)] = &[
     ("maxDeletePercent", "settings.safety.max_delete_percent"),
     ("trashRetentionDays", "settings.safety.trash_retention_days"),
     ("deletionMode", "settings.safety.deletion_mode"),
+    ("notifications", "settings.notifications"),
+    ("tray", "settings.tray"),
+    ("closeToTray", "settings.close_to_tray"),
 ];
 
 /// Change one setting. `value` is a JSON string, number or bool.
@@ -514,6 +517,9 @@ pub fn app_info(ctx: Option<&Ctx>) -> AppInfo {
         },
         cli_path: cli.map(|p| p.display().to_string()),
         cli_on_path: on_path,
+        log_dir: rustash_core::logging::log_dir().map(|d| d.display().to_string()),
+        log_error: None,
+        updater: cfg!(feature = "updater"),
     }
 }
 

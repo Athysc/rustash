@@ -16,6 +16,11 @@ export interface AppInfo {
   cliCommand: string;
   cliPath: string | null;
   cliOnPath: boolean;
+  /** Folder of the log files (rustash-gui.*.log, rustash-cli.*.log). */
+  logDir: string | null;
+  logError: string | null;
+  /** This build can update itself (release builds with the updater feature). */
+  updater: boolean;
 }
 
 export interface Providers {
@@ -34,6 +39,9 @@ export interface Settings {
   maxDeleteCount: number;
   trashRetentionDays: number;
   deletionMode: "trash" | "permanent";
+  notifications: boolean;
+  tray: boolean;
+  closeToTray: boolean;
 }
 
 export interface ExcludeDto {

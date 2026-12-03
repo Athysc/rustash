@@ -52,6 +52,23 @@ impl AppState {
         Ok(c)
     }
 
+    /// Current settings (defaults when the config cannot be read).
+    pub fn settings(&self) -> rustash_core::config::Settings {
+        self.ctx
+            .as_ref()
+            .and_then(|c| c.config().ok())
+            .map(|c| c.settings)
+            .unwrap_or_default()
+    }
+
+    /// Accounts that need attention (desktop notifications).
+    pub fn sign_in_notices(&self) -> Vec<rustash_core::report::Notice> {
+        self.ctx
+            .as_ref()
+            .map(crate::desktop::sign_in_notices)
+            .unwrap_or_default()
+    }
+
     fn ctx(&self) -> GResult<Ctx> {
         self.ctx.clone().ok_or_else(|| {
             GuiError(
@@ -76,8 +93,23 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> GResult<T> + Send + 'st
 }
 
 #[tauri::command]
-pub fn app_info(state: State<'_, AppState>) -> AppInfo {
-    service::app_info(state.ctx.as_ref())
+pub fn app_info(state: State<'_, AppState>, desktop: State<'_, crate::desktop::Desktop>) -> AppInfo {
+    let mut info = service::app_info(state.ctx.as_ref());
+    let logs = desktop.logs.lock().unwrap_or_else(|p| p.into_inner());
+    info.log_dir = logs
+        .dir
+        .clone()
+        .or_else(rustash_core::logging::log_dir)
+        .map(|d| d.display().to_string());
+    info.log_error = logs.error.clone();
+    info
+}
+
+/// Re-apply desktop settings after the Settings page changed one (tray icon
+/// on/off, tray glyph for the theme).
+#[tauri::command]
+pub fn apply_desktop_settings(app: AppHandle) {
+    crate::desktop::apply_settings(&app);
 }
 
 #[tauri::command]
@@ -252,6 +284,7 @@ pub async fn run_events(state: State<'_, AppState>, run_id: i64) -> GResult<Vec<
 /// Start a run; progress arrives on `channel`, ending with `finished` or `failed`.
 #[tauri::command]
 pub async fn start_run(
+    app: AppHandle,
     state: State<'_, AppState>,
     selection: RunSelection,
     dry_run: bool,
@@ -261,6 +294,7 @@ pub async fn start_run(
     let runs = state.runs.clone();
     let cloud = state.cloud().ok();
     let sink = Arc::new(move |e: GuiEvent| {
+        crate::desktop::on_run_event(&app, &e);
         if let Err(err) = channel.send(e) {
             tracing::warn!("run event not delivered: {err}");
         }
@@ -460,4 +494,49 @@ pub fn dev_mark(name: String) {
         println!("RUSTASH_DEV_MARK {name}");
         let _ = std::io::stdout().flush();
     }
+}
+
+// ---------------------------------------------------------------- updates
+
+/// Check for a newer release (Windows / AppImage builds with the `updater`
+/// feature). Returns the new version, if any.
+#[cfg(feature = "updater")]
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> GResult<Option<String>> {
+    use tauri_plugin_updater::UpdaterExt;
+    let u = app.updater().map_err(|e| GuiError(e.to_string()))?;
+    let found = u.check().await.map_err(|e| GuiError(e.to_string()))?;
+    Ok(found.map(|x| x.version))
+}
+
+/// Download, verify (minisign signature) and install the update, then restart.
+#[cfg(feature = "updater")]
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> GResult<()> {
+    use tauri_plugin_updater::UpdaterExt;
+    let u = app.updater().map_err(|e| GuiError(e.to_string()))?;
+    let Some(update) = u.check().await.map_err(|e| GuiError(e.to_string()))? else {
+        return Err(GuiError("Rustash is up to date.".into()));
+    };
+    tracing::info!(version = %update.version, "installing update");
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| GuiError(e.to_string()))?;
+    rustash_rclone::kill_all_sidecars();
+    app.restart();
+}
+
+#[cfg(not(feature = "updater"))]
+#[tauri::command]
+pub async fn check_update() -> GResult<Option<String>> {
+    Err(GuiError(
+        "This build does not update itself. Update it with your package manager or download the new version.".into(),
+    ))
+}
+
+#[cfg(not(feature = "updater"))]
+#[tauri::command]
+pub async fn install_update() -> GResult<()> {
+    check_update().await.map(|_| ())
 }

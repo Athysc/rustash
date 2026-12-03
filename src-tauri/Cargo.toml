@@ -23,7 +23,10 @@ rustash-backends = { version = "0.1.0", path = "../crates/rustash-backends" }
 bytesize = "2.7.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tauri = { version = "2.13.0", features = [] }
+tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
+tauri-plugin-notification = "2"
+tauri-plugin-updater = { version = "2", optional = true }
+tauri-plugin-process = { version = "2", optional = true }
 tauri-plugin-dialog = "2.8.4"
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-single-instance = "2.5.5"
@@ -33,6 +36,12 @@ rustash-auth = { version = "0.1.0", path = "../crates/rustash-auth" }
 rustash-vault = { version = "0.1.0", path = "../crates/rustash-vault" }
 rustash-rclone = { version = "0.1.0", path = "../crates/rustash-rclone" }
 zeroize = "1"
+
+[features]
+# Self-update (Windows NSIS / AppImage release builds only). Off by default:
+# it needs the updater public key in tauri.updater.conf.json and signed
+# release artifacts (docs/release-checklist.md). AUR packages never enable it.
+updater = ["dep:tauri-plugin-updater", "dep:tauri-plugin-process"]
 
 [dev-dependencies]
 rustash-fakecloud = { path = "../crates/rustash-fakecloud" }

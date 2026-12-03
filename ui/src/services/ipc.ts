@@ -1,5 +1,6 @@
 // Typed wrappers over the Tauri commands in src-tauri/src/commands.rs.
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
   AccountsView,
   AppInfo,
@@ -33,7 +34,25 @@ export const api = {
   appInfo: (): Promise<AppInfo> =>
     inApp
       ? invoke("app_info")
-      : Promise.resolve({ version: "dev", platform: "browser", configPath: null, dataDir: null, cliCommand: "rustash", cliPath: null, cliOnPath: false }),
+      : Promise.resolve({
+          version: "dev",
+          platform: "browser",
+          configPath: null,
+          dataDir: null,
+          cliCommand: "rustash",
+          cliPath: null,
+          cliOnPath: false,
+          logDir: null,
+          logError: null,
+          updater: false,
+        }),
+  applyDesktopSettings: (): Promise<void> => (inApp ? invoke("apply_desktop_settings") : Promise.resolve()),
+  checkUpdate: (): Promise<string | null> => invoke("check_update"),
+  installUpdate: (): Promise<void> => invoke("install_update"),
+  /** Tray menu actions forwarded by the app ("run-all", "dry-run-all"). */
+  onTrayAction: (f: (action: string) => void): void => {
+    if (inApp) void listen<string>("tray-action", (e) => f(e.payload));
+  },
   snapshot: (): Promise<Snapshot> => invoke("snapshot"),
   poll: (): Promise<PollDto> => invoke("poll"),
   initConfig: (providers: Providers): Promise<void> => invoke("init_config", { providers }),

@@ -6,6 +6,7 @@
 
 mod cloud_cmds;
 mod cmds;
+mod notify;
 mod run_cmd;
 mod style;
 
@@ -27,7 +28,7 @@ use std::path::PathBuf;
 4 source locked, 5 safety guard, 6 nothing could run, 130 interrupted.\n\
 Environment: RUSTASH_CONFIG (config file), RUSTASH_DATA_DIR (state, locks, vault), \
 RUSTASH_PASSPHRASE_COMMAND (vault passphrase for unattended runs), RUSTASH_NO_KEYRING=1 (never use the \
-system keyring), NO_COLOR."
+system keyring), RUSTASH_LOG (log level, e.g. debug), RUSTASH_LOG_DIR (log folder), NO_COLOR."
 )]
 struct Cli {
     /// Use this config file instead of the default (also: RUSTASH_CONFIG).
@@ -38,6 +39,11 @@ struct Cli {
     /// on machines without a keyring; also: RUSTASH_PASSPHRASE_COMMAND).
     #[arg(long, global = true, value_name = "CMD", env = rustash_vault::unlock::PASSPHRASE_COMMAND_ENV)]
     passphrase_command: Option<String>,
+
+    /// Append the log to this file instead of the daily files in the log
+    /// folder (`run` and `account` log there by default; see `rustash doctor`).
+    #[arg(long, global = true, value_name = "FILE", env = "RUSTASH_LOG_FILE")]
+    log_file: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -132,7 +138,8 @@ struct RunArgs {
     /// No progress bars (automatic when output is not a terminal).
     #[arg(long)]
     no_progress: bool,
-    /// Desktop notification when the run finishes (not available yet).
+    /// Show a desktop notification when the run finishes (or cannot start,
+    /// or iCloud needs re-verifying soon). For scheduled runs.
     #[arg(long)]
     notify: bool,
     /// Only print problems and the summary.
@@ -314,23 +321,39 @@ fn main() -> std::process::ExitCode {
         Command::Run(a) => a.verbose,
         _ => 0,
     };
-    init_logging(verbose);
+    let daily = matches!(cli.command, Command::Run(_) | Command::Account(_));
+    init_logging(verbose, cli.log_file.clone(), daily);
     dispatch(cli).into()
 }
 
-fn init_logging(verbose: u8) {
-    let default = match verbose {
+/// stderr: warnings (`-vv` debug, `-vvv` trace). File: `info` (or
+/// `RUSTASH_LOG`), daily files for `run` and `account`, or `--log-file`.
+fn init_logging(verbose: u8, log_file: Option<PathBuf>, daily: bool) {
+    use rustash_core::logging::{self, FileLog, LogSetup};
+    let stderr = match verbose {
         0 | 1 => "warn",
         2 => "debug",
         _ => "trace",
     };
-    let filter = tracing_subscriber::EnvFilter::try_from_env("RUSTASH_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .without_time()
-        .try_init();
+    let file = match (log_file, daily) {
+        (Some(f), _) => FileLog::Exact(f),
+        (None, true) => logging::log_dir().map_or(FileLog::Off, FileLog::Daily),
+        (None, false) => FileLog::Off,
+    };
+    let explicit = matches!(file, FileLog::Exact(_));
+    let info = logging::init(&LogSetup {
+        app: "cli",
+        stderr_default: Some(stderr),
+        file,
+    });
+    if let Some(e) = info.error {
+        // A missing default log folder should not clutter scripted runs.
+        if explicit {
+            eprintln!("rustash: {e}");
+        } else {
+            tracing::warn!("{e}");
+        }
+    }
 }
 
 fn dispatch(cli: Cli) -> ExitCode {
@@ -475,9 +498,6 @@ fn run(explicit: Option<PathBuf>, a: RunArgs) -> ExitCode {
         Ok(s) => s,
         Err(code) => return code,
     };
-    if a.notify {
-        eprintln!("rustash: --notify is not available yet (planned for Phase 4); continuing without it.");
-    }
     let cancel = Cancel::new();
     {
         let c = cancel.clone();
@@ -516,18 +536,21 @@ fn run(explicit: Option<PathBuf>, a: RunArgs) -> ExitCode {
         Output::Json => &run_cmd::JsonUi,
         Output::Ndjson => &run_cmd::NdjsonUi,
     };
-    // iCloud trust-token reminder (§9.4 step 5): stderr, human output only.
-    if a.output == Output::Human
-        && !a.quiet
-        && cfg.providers.is_enabled(rustash_core::model::TargetKind::Icloud)
+    // iCloud trust-token reminder (§9.4 step 5): stderr for human output,
+    // and a notification with --notify.
+    let uses_icloud = cfg.providers.is_enabled(rustash_core::model::TargetKind::Icloud)
         && cfg.sources.iter().any(|s| {
             s.targets
                 .iter()
                 .any(|t| t.kind == rustash_core::model::TargetKind::Icloud)
-        })
-        && let Some(msg) = cloud_cmds::icloud_reminder()
-    {
-        eprintln!("⚠ {msg}");
+        });
+    if uses_icloud && let Some(msg) = cloud_cmds::icloud_reminder() {
+        if a.output == Output::Human && !a.quiet {
+            eprintln!("⚠ {msg}");
+        }
+        if a.notify {
+            notify::plain("iCloud Drive: re-verify", &msg, false);
+        }
     }
     let cloud = cloud_cmds::cloud(&cfg);
     let cloud_for_stop = cloud.clone();
@@ -553,9 +576,15 @@ fn run(explicit: Option<PathBuf>, a: RunArgs) -> ExitCode {
             if a.output == Output::Json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
             }
+            if a.notify {
+                notify::send(&report.notice());
+            }
             code_from(report.exit_code)
         }
         Err(e) => {
+            if a.notify {
+                notify::plain("Backup could not start", &e.to_string(), false);
+            }
             if a.output == Output::Json {
                 println!(
                     "{}",

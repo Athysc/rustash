@@ -27,6 +27,13 @@ pub struct AppInfo {
     /// Absolute path of the CLI binary, if found.
     pub cli_path: Option<String>,
     pub cli_on_path: bool,
+    /// Folder of the log files (`rustash-gui.*.log`, `rustash-cli.*.log`).
+    pub log_dir: Option<String>,
+    /// Why file logging is off, if it failed.
+    pub log_error: Option<String>,
+    /// This build can update itself (Windows / AppImage release builds with
+    /// the `updater` feature and a configured signing key).
+    pub updater: bool,
 }
 
 /// Cloud provider switches (D3). Local folders are always on.
@@ -51,6 +58,9 @@ pub struct SettingsDto {
     pub max_delete_count: u64,
     pub trash_retention_days: u32,
     pub deletion_mode: config::DeletionMode,
+    pub notifications: bool,
+    pub tray: bool,
+    pub close_to_tray: bool,
 }
 
 impl From<&config::Settings> for SettingsDto {
@@ -65,6 +75,9 @@ impl From<&config::Settings> for SettingsDto {
             max_delete_count: s.safety.max_delete_count,
             trash_retention_days: s.safety.trash_retention_days,
             deletion_mode: s.safety.deletion_mode,
+            notifications: s.notifications,
+            tray: s.tray,
+            close_to_tray: s.close_to_tray,
         }
     }
 }
