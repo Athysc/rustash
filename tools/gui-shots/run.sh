@@ -6,6 +6,12 @@
 #   tools/gui-shots/run.sh <work-dir> <out-dir>
 #   GUI_SHOTS=cloud tools/gui-shots/run.sh <work-dir> <out-dir>
 #   GUI_SHOTS=icloud tools/gui-shots/run.sh <work-dir> <out-dir>
+#   GUI_SHOTS=desktop tools/gui-shots/run.sh <work-dir> <out-dir>
+#
+# The desktop mode (Phase 4) shows Settings → Desktop, the editor save bar,
+# the deletion dialog with a long destination path, keyboard focus and the
+# tray's Dry run all, and records the run notifications through the
+# debug-only RUSTASH_TEST_NOTIFY hook (no real notification pops up).
 #
 # The cloud mode (Phase 2) drives the Accounts screen, the vault and the
 # editor's cloud destinations against the local fake cloud
@@ -65,6 +71,8 @@ for d in range(40):
 PY
 
 export RUSTASH_CONFIG="$work/config/config.toml" RUSTASH_DATA_DIR="$work/state"
+# Never the real browser: sign-in URLs are followed without one (debug builds).
+export RUSTASH_TEST_BROWSER=fetch
 mode=${GUI_SHOTS:-local}
 script="$here/drive.js"
 fake_pid=""
@@ -90,6 +98,17 @@ elif [ "$mode" = icloud ]; then
   RUSTASH_TEST_ICLOUD_RC=$(grep '^FAKEICLOUD ' "$work/fakeicloud.log" | cut -d' ' -f2)
   export RUSTASH_TEST_ICLOUD_RC RUSTASH_TEST_KEYRING_FILE="$work/test-keyring.json"
   echo "fake iCloud rc ready"
+fi
+if [ "$mode" = desktop ]; then
+  script="$here/drive-desktop.js"
+  rm -f "$docs"/Photos/*.HEIC "$docs/Archive/Old Scans/scan_001.tiff"
+  long="$work/backup/External drive (USB-C, 2 TB)/Rustash backups of this laptop/Documents and notes"
+  mkdir -p "$(dirname "$long")" # the "drive" is mounted; the job folder is created by the run
+  "$cli" config init >/dev/null
+  "$cli" config add-source Documents "$docs" >/dev/null
+  "$cli" config add-target Documents "$long" >/dev/null
+  "$cli" config set settings.safety.max_delete_count 25 >/dev/null
+  export RUSTASH_TEST_NOTIFY="$work/notifications.jsonl"
 fi
 fake_faults() { # $1 = JSON body for fake/faults
   curl -fsS -X POST -H 'Content-Type: application/json' -d "$1" "$RUSTASH_TEST_ICLOUD_RC/fake/faults" >/dev/null
@@ -177,6 +196,19 @@ PY
         expire-trust) fake_faults '{"trust_expired":true}'; echo "fake: trust token expired" ;;
         restore-trust) fake_faults '{}'; echo "fake: faults cleared" ;;
         web-access-off) fake_faults '{"web_access_off":true}'; echo "fake: web access off" ;;
+        tray-check) # the tray icon is registered with the panel's StatusNotifierWatcher (Waybar, quickshell, ...)
+          gp=$(pgrep -x rustash-gui | head -1 || true)
+          ids=$(busctl --user list 2>/dev/null | awk -v p="$gp" '$2==p{print $1}' || true)
+          items=$(busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher \
+            org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems 2>/dev/null | tr ' ' '\n' || true)
+          hit=""; for i in $ids; do hit="$hit$(printf '%s\n' "$items" | grep -F "\"$i/" || true)"; done
+          echo "tray item registered for pid $gp: ${hit:-no}" | tee "$work/tray-items.txt" ;;
+        close-window) # close-to-tray: closing hides the window, the app keeps running
+          addr=$(hyprctl clients -j | python3 -c 'import json,sys; print(next((c["address"] for c in json.load(sys.stdin) if c["class"]=="rustash-gui"), ""))' || true)
+          hyprctl eval "hl.dispatch(hl.dsp.window.close({ window = 'address:$addr' }))" >/dev/null 2>&1 || true
+          sleep 1.5
+          visible=$(hyprctl clients -j | python3 -c 'import json,sys; print(sum(1 for c in json.load(sys.stdin) if c["class"]=="rustash-gui"))')
+          echo "close-to-tray: windows mapped after close: $visible; process alive: $(pgrep -x rustash-gui >/dev/null && echo yes || echo no)" | tee "$work/close-to-tray.txt" ;;
         start-cli)
           (RUSTASH_CONFIG="$RUSTASH_CONFIG" RUSTASH_DATA_DIR="$RUSTASH_DATA_DIR" "$cli" run --source Bulk --no-progress >"$work/cli.log" 2>&1; echo "cli exit $?" >>"$work/cli.log") &
           echo "cli started" ;;
@@ -207,6 +239,12 @@ cleanup_gui() {
 
 pass light
 pass dark
+if [ "$mode" = desktop ]; then
+  echo "--- notifications recorded (RUSTASH_TEST_NOTIFY)"; cat "$work/notifications.jsonl" 2>/dev/null || echo "(none)"
+  echo "--- log files"; ls -l "$RUSTASH_DATA_DIR/logs" 2>/dev/null || true
+  echo "--- GUI log excerpt"; grep -h "run finished\|notification\|job finished" "$RUSTASH_DATA_DIR"/logs/rustash-gui.*.log 2>/dev/null | head -12 || true
+  exit 0
+fi
 if [ "$mode" = icloud ]; then
   echo "--- CLI account status (same files, same fake iCloud)"
   "$cli" account status || true

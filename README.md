@@ -10,7 +10,7 @@ asks once before large deletes.
 - Design and roadmap: [`implementation_plan.md`](implementation_plan.md)
 - Approved UI mockup: [`mockup/`](mockup/) (open `mockup/index.html` in a browser)
 
-## Status: Phase 3 (iCloud Drive), on branch `phase-3`
+## Status: Phase 4 (packaging and polish), on branch `phase-4`
 
 Rustash backs up folders to local and mounted folders (external drives, NAS mounts), **iCloud
 Drive** (through a bundled, feature-trimmed rclone helper), **OneDrive** (the `Apps/Rustash`
@@ -24,12 +24,21 @@ live checks are in [`docs/phase-2-live-checks.md`](docs/phase-2-live-checks.md) 
 secrets (Desktop client for the browser, "TVs and Limited Input" client for `--device-code`)
 supplied at build time from git-ignored files ([`docs/oauth-runbook.md`](docs/oauth-runbook.md) §2.7).
 
+Phase 4 adds installers and packages (Windows NSIS, AppImage, .deb, portable tarball, AUR
+`rustash` / `rustash-bin`; nothing is published yet), a tray icon, system notifications, log
+files, a user guide and troubleshooting page. Installing and using Rustash:
+[`docs/user-guide.md`](docs/user-guide.md); problems: [`docs/troubleshooting.md`](docs/troubleshooting.md);
+cutting a release: [`docs/release-checklist.md`](docs/release-checklist.md). The Windows
+installer has not been built or tried on Windows yet.
+
 | Engine (`rustash-core`) | Scan → plan → guards → one confirmation → execute. Exclusions with live preview, case/Unicode-aware planner, atomic copies, trash folder with 30-day pruning, deletion limit, empty-source guard, per-source locks, cancellation, SQLite history |
 | Local backend (`rustash-backends`) | Atomic temp+rename writes, mtime and permissions kept, case-sensitivity probe, BLAKE3 for `checksum` mode |
 | OneDrive / Google Drive (`rustash-backends::cloud`) | Microsoft Graph app folder (upload sessions, quickXorHash, delta listing) and Drive v3 `drive.file` (path↔id cache, resumable uploads, md5); server-side trash moves; retries with backoff and `Retry-After`; uploads resume after an interruption (SQLite); hashes verified after upload |
 | iCloud Drive (`rustash-rclone`, `rustash-backends::cloud::icloud`) | Slim rclone `rcd` on loopback with random rc credentials, its config encrypted with a key from the vault, user `RCLONE_*` variables stripped, restarted if it crashes; Apple ID + password + 2FA (or SMS) sign-in, re-verify, ~30-day countdown with reminders, 412/421/expired/ADP explained; size+mtime comparison, folder tree created once, parallel transfers and trash moves, whole folders trashed in one move |
 | Vault + sign-in (`rustash-vault`, `rustash-auth`) | XChaCha20-Poly1305 `vault.bin`, key in the OS keyring (Windows Credential Manager / Secret Service) and/or an Argon2id recovery passphrase, `--passphrase-command` for headless runs, encrypted export; OAuth PKCE with a loopback redirect or device code, automatic refresh, tokens only in the vault |
 | `rustash` CLI | `run`, `preview`, `list`, `status`, `history`, `doctor`, `config` (comment-preserving edits), `account login/logout/status` (incl. iCloud), `vault …`, `completions`; human/json/ndjson output; exit codes 0–6, 130 (3 = sign-in needed). Guide: [`docs/cli.md`](docs/cli.md) |
+| Desktop integration | Tray (status, Open, Run all, Dry run all, Quit), close-to-tray, system notifications (run finished/failed, deletion confirmation, iCloud re-verify, sign-in expired), daily log files with secrets redacted, `--log-file`, CLI `--notify`; updater wired but off until signing keys exist |
+| Packaging | [`packaging/`](packaging/): AUR PKGBUILDs, `.desktop` file, tarball and CLI staging scripts; NSIS installer hooks in `src-tauri/windows/`; [`release.yml`](.github/workflows/release.yml) builds a draft release on a tag |
 | Shell helpers | [`shell/`](shell/): PowerShell module, bash and fish functions |
 | `rustash-gui` | Tauri 2 app on the engine: onboarding, sources with Run-all switches, local and cloud destinations, exclusion editor with live preview, run view with progress/cancel and the single deletion confirmation, dry runs, history, Accounts (sign-in in the browser, iCloud Apple ID + code dialog with re-verify, sign out, re-auth, quota) and the vault card, re-verify reminder on the dashboard, settings (light/dark/system), automation script builder; shows sources a CLI run is holding |
 | iCloud spike | GO on Arch (D13): [`spike/icloud/README.md`](spike/icloud/README.md) |
@@ -64,10 +73,13 @@ mockup/                 approved clickable mockup (reference, do not edit)
 tools/rclone-build/     pinned slim rclone build (local + iclouddrive only), bundle staging + notices
 spike/icloud/           Phase 0 iCloud spike: harness + run instructions
 shell/                  PowerShell, bash and fish helpers
+packaging/              AUR PKGBUILDs (rustash, rustash-bin), .desktop file, tarball + CLI staging scripts
+tools/gui-shots/        Hyprland screenshot harness (headless output, fake clouds)
+tools/perf/             100k-file performance script
 site/                   static website (deployed to the VPS under /rustash/)
-docs/                   CLI guide, runbooks (OAuth registration, site deploy), Phase 2 and 3 live checks
+docs/                   user guide, CLI guide, troubleshooting, release checklist, runbooks, live checks
 secrets/                git-ignored: google-client-secret.txt, google-device-client-secret.txt (never committed)
-.github/workflows/      ci.yml, rclone-sidecar.yml
+.github/workflows/      ci.yml, rclone-sidecar.yml, release.yml
 ```
 
 ## Building
@@ -109,7 +121,10 @@ Slim rclone sidecar (needed for iCloud; development builds find it in `target/rc
 unless `RUSTASH_REQUIRE_RCLONE=1`. App bundle with the sidecar and its licence notices:
 `tools/rclone-build/stage-sidecar.sh` then `npx tauri build --config src-tauri/tauri.bundle.conf.json`;
 see [`tools/rclone-build/README.md`](tools/rclone-build/README.md). iCloud GUI screenshots against the
-fake: `GUI_SHOTS=icloud tools/gui-shots/run.sh <work-dir> <out-dir>`.
+fake: `GUI_SHOTS=icloud tools/gui-shots/run.sh <work-dir> <out-dir>`; desktop features (Settings →
+Desktop, tray, close-to-tray, recorded notifications): `GUI_SHOTS=desktop`. Release bundles with the
+CLI: `packaging/stage-cli.sh` before the bundle build; tarball: `packaging/linux/make-tarball.sh`.
+Performance: `python3 tools/perf/perf.py --work target/perf`.
 
 ## Licence
 

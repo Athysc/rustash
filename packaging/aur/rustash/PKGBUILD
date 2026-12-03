@@ -45,7 +45,8 @@ prepare() {
 build() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
+  export CARGO_TARGET_DIR="$srcdir/$pkgname-$pkgver/target"   # absolute: tauri runs cargo in src-tauri/
+  unset GOROOT   # use the system Go (a version manager's GOROOT may not match it)
   export GOFLAGS="-buildmode=pie -trimpath -mod=readonly -modcacherw"
   tools/rclone-build/build-slim-rclone.sh
   # The desktop app (bundling is done below by hand) and the CLI.
