@@ -520,6 +520,15 @@ mod tests {
         fs::write(d.path().join("big.bin"), vec![0u8; 2048]).unwrap();
         fs::write(d.path().join("small.bin"), vec![0u8; 10]).unwrap();
         fs::write(d.path().join(".hidden"), "h").unwrap();
+        // Windows: "hidden" is the Hidden attribute, not a leading dot.
+        if cfg!(windows) {
+            let ok = std::process::Command::new("attrib")
+                .arg("+h")
+                .arg(d.path().join(".hidden"))
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        }
         let m = matcher(|e| {
             e.max_file_size = Some(bytesize::ByteSize::kib(1));
             e.exclude_hidden = Some(true);
@@ -528,9 +537,7 @@ mod tests {
         let rels: Vec<_> = s.entries.iter().map(|e| e.rel.as_str()).collect();
         assert_eq!(rels, ["small.bin"]);
         assert!(s.excluded.iter().any(|e| matches!(e.reason, Reason::TooLarge { .. })));
-        if cfg!(unix) {
-            assert!(s.excluded.iter().any(|e| e.reason == Reason::Hidden));
-        }
+        assert!(s.excluded.iter().any(|e| e.reason == Reason::Hidden));
     }
 
     #[test]
@@ -625,7 +632,13 @@ mod tests {
 
     #[test]
     fn time_conversions_roundtrip() {
-        for ns in [0i64, 1, 1_700_000_000_123_456_789, -5_000_000_000] {
+        // Windows SystemTime has 100 ns resolution.
+        let values: &[i64] = if cfg!(windows) {
+            &[0, 100, 1_700_000_000_123_456_700, -5_000_000_000]
+        } else {
+            &[0, 1, 1_700_000_000_123_456_789, -5_000_000_000]
+        };
+        for &ns in values {
             assert_eq!(system_time_ns(ns_to_system_time(ns)), ns);
         }
     }

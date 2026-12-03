@@ -579,13 +579,21 @@ fn unicode_and_case_collisions() {
     assert_eq!(r.exit_code, 0);
     let j = &r.targets[0];
     assert_eq!(j.copied, 2);
-    assert!(
-        j.issues
-            .iter()
-            .any(|i| i.kind == "case_conflict" && i.path.as_deref() == Some("report.txt"))
-    );
-    assert_eq!(fs::read_to_string(f.dst.join("Report.txt")).unwrap(), "upper");
-    assert!(!f.dst.join("report.txt").exists());
+    // A case-insensitive source (NTFS default) cannot hold both names: the
+    // second write replaced the first, so there is no collision to report.
+    let source_case_sensitive = fs::read_dir(&f.src).unwrap().count() == 3;
+    if source_case_sensitive {
+        assert!(
+            j.issues
+                .iter()
+                .any(|i| i.kind == "case_conflict" && i.path.as_deref() == Some("report.txt"))
+        );
+        assert_eq!(fs::read_to_string(f.dst.join("Report.txt")).unwrap(), "upper");
+        assert!(!user_tree(&f.dst).contains(&"report.txt".to_string()));
+    } else {
+        assert!(j.issues.iter().all(|i| i.kind != "case_conflict"), "{:?}", j.issues);
+        assert_eq!(fs::read_to_string(f.dst.join("Report.txt")).unwrap(), "lower");
+    }
 
     // A target holding the decomposed (NFD) spelling is renamed, not duplicated.
     let mut g = Fixture::new();
