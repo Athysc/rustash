@@ -76,6 +76,9 @@ pub struct Faults {
     pub device_pending_polls: u32,
     /// Device-code start answers `unauthorized_client` (Google desktop clients).
     pub google_device_unsupported: bool,
+    /// Google device-code start only accepts this client ID (like Google,
+    /// which only allows "TVs and Limited Input devices" clients).
+    pub google_device_client: Option<String>,
 }
 
 /// Counters for assertions.
@@ -120,6 +123,7 @@ struct Upload {
 
 struct Device {
     svc: Svc,
+    client_id: String,
     polls: u32,
 }
 
@@ -132,7 +136,8 @@ pub struct World {
     pub quota_total: u64,
     items: HashMap<String, Item>,
     access: HashMap<String, (Svc, Instant)>,
-    refresh: HashMap<String, Svc>,
+    /// Refresh token → (service, issuing client ID; empty = any client).
+    refresh: HashMap<String, (Svc, String)>,
     codes: HashMap<String, Code>,
     uploads: HashMap<String, Upload>,
     devices: HashMap<String, Device>,
@@ -296,7 +301,7 @@ impl World {
         self.items.values().map(|i| i.data.len() as u64).sum::<u64>() + 1024 * 1024 * 1024
     }
 
-    fn issue(&mut self, svc: Svc, with_refresh: bool) -> Value {
+    fn issue(&mut self, svc: Svc, with_refresh: bool, client_id: &str) -> Value {
         let at = format!("at-{}", self.id(""));
         self.access.insert(
             at.clone(),
@@ -310,7 +315,7 @@ impl World {
         });
         if with_refresh {
             let rt = format!("rt-{}", self.id(""));
-            self.refresh.insert(rt.clone(), svc);
+            self.refresh.insert(rt.clone(), (svc, client_id.to_owned()));
             v["refresh_token"] = json!(rt);
         }
         v
@@ -391,7 +396,7 @@ impl FakeCloud {
     /// Issue tokens directly, as if the user had signed in (returns the
     /// token-endpoint JSON with `access_token`, `refresh_token`, `expires_in`).
     pub fn issue_tokens(&self, svc: Svc) -> Value {
-        self.world().issue(svc, true)
+        self.world().issue(svc, true, "")
     }
 }
 
@@ -544,8 +549,8 @@ fn route(w: &mut World, r: &Req, base: &str) -> Reply {
         (Method::Get, "/google/o/oauth2/v2/auth") => return authorize(w, r, Svc::Google),
         (Method::Post, "/ms/oauth2/v2.0/token") => return token(w, r, Svc::Ms),
         (Method::Post, "/google/token") => return token(w, r, Svc::Google),
-        (Method::Post, "/ms/oauth2/v2.0/devicecode") => return device_start(w, Svc::Ms),
-        (Method::Post, "/google/device/code") => return device_start(w, Svc::Google),
+        (Method::Post, "/ms/oauth2/v2.0/devicecode") => return device_start(w, r, Svc::Ms),
+        (Method::Post, "/google/device/code") => return device_start(w, r, Svc::Google),
         _ => {}
     }
     // Pre-authenticated URLs (no bearer token).
@@ -693,19 +698,25 @@ fn token(w: &mut World, r: &Req, svc: Svc) -> Reply {
             {
                 return oauth_error("invalid_grant");
             }
-            Reply::json(200, w.issue(svc, true))
+            Reply::json(200, w.issue(svc, true, get("client_id")))
         }
         "refresh_token" => {
             let rt = get("refresh_token").to_owned();
-            if w.faults.revoke_refresh || w.refresh.get(&rt) != Some(&svc) {
+            let client = get("client_id").to_owned();
+            let ok = match w.refresh.get(&rt) {
+                // A refresh token only works with the client it was issued to.
+                Some((s, c)) => *s == svc && (c.is_empty() || *c == client),
+                None => false,
+            };
+            if w.faults.revoke_refresh || !ok {
                 return oauth_error("invalid_grant");
             }
             if svc == Svc::Ms {
                 // Microsoft rotates: the old refresh token stops working.
                 w.refresh.remove(&rt);
-                Reply::json(200, w.issue(svc, true))
+                Reply::json(200, w.issue(svc, true, &client))
             } else {
-                Reply::json(200, w.issue(svc, false))
+                Reply::json(200, w.issue(svc, false, &client))
             }
         }
         "urn:ietf:params:oauth:grant-type:device_code" => {
@@ -714,29 +725,39 @@ fn token(w: &mut World, r: &Req, svc: Svc) -> Reply {
             let Some(d) = w.devices.get_mut(&dc) else {
                 return oauth_error("expired_token");
             };
-            if d.svc != svc {
+            if d.svc != svc || d.client_id != get("client_id") {
                 return oauth_error("invalid_grant");
             }
             d.polls += 1;
             if d.polls <= pending {
                 return oauth_error("authorization_pending");
             }
+            let client = d.client_id.clone();
             w.devices.remove(&dc);
-            Reply::json(200, w.issue(svc, true))
+            Reply::json(200, w.issue(svc, true, &client))
         }
         _ => oauth_error("unsupported_grant_type"),
     }
 }
 
-fn device_start(w: &mut World, svc: Svc) -> Reply {
-    if svc == Svc::Google && w.faults.google_device_unsupported {
+fn device_start(w: &mut World, r: &Req, svc: Svc) -> Reply {
+    let client = r.form().get("client_id").cloned().unwrap_or_default();
+    let wrong_client = w.faults.google_device_client.as_ref().is_some_and(|c| *c != client);
+    if svc == Svc::Google && (w.faults.google_device_unsupported || wrong_client) {
         return Reply::json(
             401,
             json!({"error": "invalid_client", "error_description": "Invalid client type."}),
         );
     }
     let dc = format!("dc-{}", w.id(""));
-    w.devices.insert(dc.clone(), Device { svc, polls: 0 });
+    w.devices.insert(
+        dc.clone(),
+        Device {
+            svc,
+            client_id: client,
+            polls: 0,
+        },
+    );
     let uri = match svc {
         Svc::Ms => "https://microsoft.com/devicelogin",
         Svc::Google => "https://www.google.com/device",

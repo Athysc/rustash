@@ -172,6 +172,12 @@ impl Cloud {
         OAuthClient::shipped(p, over, self.endpoints(p))
     }
 
+    /// The OAuth client for device-code sign-in (Google: the separate
+    /// "TVs and Limited Input" client, decision 21).
+    pub fn device_client(&self, p: Provider) -> Result<OAuthClient, AuthError> {
+        OAuthClient::shipped_device(p, self.endpoints(p))
+    }
+
     fn unlocker(&self) -> Unlocker<'_> {
         let mut u = Unlocker::from_env(&*self.opts.keystore, self.opts.passphrase_command.clone());
         u.env_passphrase = self.opts.env_passphrase;
@@ -254,7 +260,12 @@ impl Cloud {
                 return Err(AuthError::NotSignedIn);
             }
         }
-        let t = Arc::new(TokenSource::new(self.client(p)?, vault));
+        let mut src = TokenSource::new(self.client(p)?, vault);
+        // Tokens from a device-code sign-in are refreshed with the device client.
+        if let Ok(d) = self.device_client(p) {
+            src = src.with_other_client(d);
+        }
+        let t = Arc::new(src);
         self.tokens
             .lock()
             .unwrap_or_else(|p| p.into_inner())

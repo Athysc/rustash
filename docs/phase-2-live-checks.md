@@ -24,20 +24,33 @@ Notes for each step: what you run, what you should see, what to report if it dif
 3. Make sure none of the test-only variables are set: `env | grep RUSTASH_TEST` must print
    nothing. (They only exist in debug builds and point Rustash at the fake cloud.)
 
-## 1. Supply the Google client secret (local only, never committed)
+## 1. Supply the Google client secrets (local only, never committed)
 
-Google's token endpoint wants the Desktop client's secret even with PKCE. It is **not** in the
-repository. Pick one:
+Rustash uses **two Google clients** in the same Cloud project (decisions 21 and 22):
+
+| Sign-in | Client type | Client ID | Secret file | Variable |
+|---|---|---|---|---|
+| Browser (PKCE) | Desktop app | `515114636516-douq9b1usk4ene3ick2b0vuti95j4ovr…` | `secrets/google-client-secret.txt` | `RUSTASH_GOOGLE_CLIENT_SECRET` |
+| `--device-code` | TVs and Limited Input | `515114636516-qsklua0f4hgejhlbigdrrps6kfjfk5un…` | `secrets/google-device-client-secret.txt` | `RUSTASH_GOOGLE_DEVICE_CLIENT_SECRET` |
+
+Google's token endpoint wants each client's secret even with PKCE / device code. Neither is in
+the repository. Pick one way per secret:
 
 - **File (recommended for local builds):**
   ```sh
-  mkdir -p secrets && printf '%s\n' 'GOCSPX-…your secret…' > secrets/google-client-secret.txt
-  chmod 600 secrets/google-client-secret.txt
-  git status --short secrets/      # must print nothing: /secrets/ is git-ignored
+  mkdir -p secrets && chmod 700 secrets
+  printf '%s\n' 'GOCSPX-…desktop secret…' > secrets/google-client-secret.txt
+  printf '%s\n' 'GOCSPX-…device secret…'  > secrets/google-device-client-secret.txt
+  chmod 600 secrets/*.txt
+  git status --short --ignored secrets/   # shows them as ignored ("!!"), never as untracked
   ```
   Then rebuild: `cargo build -p rustash-cli` (and `npx tauri build --debug --no-bundle` for the GUI).
-- **Environment at build time:** `RUSTASH_GOOGLE_CLIENT_SECRET='GOCSPX-…' cargo build -p rustash-cli`
+- **Environment at build time:** `RUSTASH_GOOGLE_CLIENT_SECRET='GOCSPX-…' RUSTASH_GOOGLE_DEVICE_CLIENT_SECRET='GOCSPX-…' cargo build -p rustash-cli`
 - **Environment at run time (no rebuild):** `RUSTASH_GOOGLE_CLIENT_SECRET='GOCSPX-…' rustash account login gdrive`
+  (and `RUSTASH_GOOGLE_DEVICE_CLIENT_SECRET='GOCSPX-…' rustash account login gdrive --device-code`)
+
+Never save a secret anywhere else in the repository: `.gitignore` also ignores any
+`*client-secret*` / `*client_secret*` file, but `secrets/` is the intended place.
 
 Check: `target/debug/rustash account status` lists Google Drive as "not signed in" (not "not
 configured"). Without a secret, `rustash account login gdrive` must exit 2 with "not configured
@@ -89,9 +102,18 @@ Requires step 1.
 5. Duplicate names: in Drive web, upload a second `a.txt` into `Rustash/Live`; change local
    `a.txt`; run → exit 1 with "2 items share this name in Google Drive; left alone"; both copies
    untouched. Delete the extra one; run → normal again.
-6. Device code (optional): `target/debug/rustash account login gdrive --device-code`. Google only
-   allows this with a "TVs and Limited Input" client; with the Desktop client it is expected to
-   fail with a clear "not enabled for this client" message. Report what you see.
+6. Device code: `target/debug/rustash account logout gdrive`, then
+   `target/debug/rustash account login gdrive --device-code`. This uses the separate
+   "TVs and Limited Input" client. Open the shown address (`google.com/device`) on your phone,
+   enter the code, approve → signed in. Then:
+   - `run` works, and **the files uploaded earlier with the browser sign-in are still seen**
+     (nothing is re-uploaded). Both clients live in the same Cloud project, so `drive.file`
+     access should be shared; **report if a re-upload or duplicate appears** (that would mean
+     Google scopes `drive.file` per client, and device sign-in would need its own folder).
+   - Wait > 1 hour (or `account status --check` the next day) → still signed in: the refresh
+     uses the device client's secret.
+   - Without the device secret in the build, `--device-code` exits 2 with "device-code sign-in
+     is not configured in this build"; browser sign-in still works.
 7. Revocation: <https://myaccount.google.com/permissions> → Rustash → Remove access; run → exit 3,
    `needs_reauth`; sign in again.
 
@@ -131,7 +153,7 @@ rm -rf ~/rustash-live            # local test data, config, history and vault
 ```
 Delete `Apps/Rustash/Live` (OneDrive) and `Rustash/Live` (Drive) in the web UIs, and remove the
 test keyring entry if it is still there (`secret-tool clear service dev.rustash.vault` /
-Credential Manager). Keep `secrets/google-client-secret.txt` only if you build locally again.
+Credential Manager). Keep `secrets/google-*client-secret.txt` only if you build locally again.
 
 ## What to send back
 

@@ -34,6 +34,9 @@ pub fn has_tokens(vault: &Vault, p: Provider) -> bool {
 /// Access tokens for one provider, shared by a run's worker threads.
 pub struct TokenSource {
     client: OAuthClient,
+    /// Other clients whose tokens this source may hold (Google: the device
+    /// client). Refreshes use the client that issued the stored tokens.
+    others: Vec<OAuthClient>,
     vault: Arc<Mutex<Vault>>,
     cache: Mutex<Option<TokenSet>>,
 }
@@ -50,8 +53,38 @@ impl TokenSource {
     pub fn new(client: OAuthClient, vault: Arc<Mutex<Vault>>) -> Self {
         Self {
             client,
+            others: Vec::new(),
             vault,
             cache: Mutex::new(None),
+        }
+    }
+
+    /// Also accept tokens issued to `other` (refreshed with it).
+    #[must_use]
+    pub fn with_other_client(mut self, other: OAuthClient) -> Self {
+        if other.client_id != self.client.client_id {
+            self.others.push(other);
+        }
+        self
+    }
+
+    /// The client that must refresh `t`: the one that issued it. Tokens
+    /// issued to a client this build does not know cannot be refreshed.
+    fn client_for(&self, t: &TokenSet) -> Result<&OAuthClient, AuthError> {
+        match t.client_id.as_deref() {
+            None => Ok(&self.client),
+            Some(id) if id == self.client.client_id => Ok(&self.client),
+            Some(id) => self.others.iter().find(|c| c.client_id == id).ok_or_else(|| {
+                AuthError::NotConfigured(format!(
+                    "this {} sign-in was made with an OAuth client this build cannot refresh. \
+                     Sign in again (rustash account login {}).",
+                    self.client.provider.display_name(),
+                    match self.client.provider {
+                        Provider::Google => "gdrive",
+                        Provider::Microsoft => "onedrive",
+                    }
+                ))
+            }),
         }
     }
 
@@ -105,7 +138,7 @@ impl TokenSource {
                 if stored.fresh(REFRESH_MARGIN_S) && rejected != Some(stored.access_token.as_str()) {
                     return Ok(stored);
                 }
-                let new = self.client.refresh(&stored)?;
+                let new = self.client_for(&stored)?.refresh(&stored)?;
                 entries.set(key, new.to_secret());
                 Ok(new)
             })

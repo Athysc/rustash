@@ -21,8 +21,8 @@ Microsoft and Google services, and for iCloud the real slim rclone writing to a 
 plus a fake of Apple's side of the sign-in. Nobody has signed in to a real account yet; the
 live checks are in [`docs/phase-2-live-checks.md`](docs/phase-2-live-checks.md) and
 [`docs/phase-3-live-checks.md`](docs/phase-3-live-checks.md). Google sign-in needs the client
-secret supplied at build time from a git-ignored file
-([`docs/oauth-runbook.md`](docs/oauth-runbook.md) §2.7).
+secrets (Desktop client for the browser, "TVs and Limited Input" client for `--device-code`)
+supplied at build time from git-ignored files ([`docs/oauth-runbook.md`](docs/oauth-runbook.md) §2.7).
 
 | Engine (`rustash-core`) | Scan → plan → guards → one confirmation → execute. Exclusions with live preview, case/Unicode-aware planner, atomic copies, trash folder with 30-day pruning, deletion limit, empty-source guard, per-source locks, cancellation, SQLite history |
 | Local backend (`rustash-backends`) | Atomic temp+rename writes, mtime and permissions kept, case-sensitivity probe, BLAKE3 for `checksum` mode |
@@ -66,7 +66,7 @@ spike/icloud/           Phase 0 iCloud spike: harness + run instructions
 shell/                  PowerShell, bash and fish helpers
 site/                   static website (deployed to the VPS under /rustash/)
 docs/                   CLI guide, runbooks (OAuth registration, site deploy), Phase 2 and 3 live checks
-secrets/                git-ignored: google-client-secret.txt for local builds (never committed)
+secrets/                git-ignored: google-client-secret.txt, google-device-client-secret.txt (never committed)
 .github/workflows/      ci.yml, rclone-sidecar.yml
 ```
 

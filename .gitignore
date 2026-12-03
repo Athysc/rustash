@@ -45,10 +45,13 @@ logs/
 *.key
 rustash.local.toml
 credentials*.json
-client_secret*.json
-# Google Desktop OAuth client secret (embedded at build time, docs/oauth-runbook.md)
+# OAuth client secrets (embedded at build time from secrets/, docs/oauth-runbook.md §2.7).
+# Ignore any file named like a client secret anywhere in the tree, not only in /secrets/.
 /secrets/
-google-client-secret*
+*client-secret*
+*client_secret*
+*Client-Secret*
+*CLIENT_SECRET*
 
 # --- Editors / OS ---
 .idea/

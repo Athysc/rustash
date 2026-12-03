@@ -147,7 +147,11 @@ pub fn login(cfg: Option<PathBuf>, p: ProviderArg, device_code: bool, no_browser
         Ok(x) => x,
         Err(e) => return e,
     };
-    let client = match cloud.client(p) {
+    let client = match if device_code {
+        cloud.device_client(p)
+    } else {
+        cloud.client(p)
+    } {
         Ok(x) => x,
         Err(e) => {
             eprintln!("rustash: {e}");

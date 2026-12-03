@@ -21,7 +21,12 @@ The resulting **client IDs are not secrets**; they go into
 | Microsoft app registration | No. URLs are optional fields |
 | Microsoft publisher-domain verification (optional) | Yes: `.well-known` file at the domain root (§3.5) |
 
-Status 2026-12-03: Google Desktop client created (Testing mode); Microsoft registration pending.
+Status 2026-12-03: Google Desktop client **replaced** (the first one's secret was lost;
+new ID `515114636516-douq9b1usk4ene3ick2b0vuti95j4ovr.apps.googleusercontent.com`, decision 22)
+and a Google **TVs and Limited Input** client created for device-code sign-in
+(`515114636516-qsklua0f4hgejhlbigdrrps6kfjfk5un.apps.googleusercontent.com`, decision 21), both in
+Testing mode; Microsoft app registered (`8a88e3e3-b789-4f23-886c-86db0a3d153d`, decision 19).
+No real Drive upload was ever made with the old Desktop client, so replacing it lost nothing.
 
 ## 0. Prerequisites
 
@@ -88,9 +93,22 @@ Google Auth Platform → **Branding**:
    - For Desktop clients Google documents the secret as **not confidential**; Rustash embeds it
      like the ID and uses PKCE. Whether the token endpoint still requires it with PKCE is a Phase 2 check (plan §9.1).
    - Desktop clients accept loopback redirects `http://127.0.0.1:<any port>` without registering them **(verify in console)**.
-3. Optional, for headless Linux (`rustash auth login gdrive --device-code`): the device flow needs a
-   separate client of type **TVs and Limited Input devices**, and `drive.file` must be on Google's
-   allowed device-flow scope list **(verify in console / Google's device-flow docs before relying on it)**.
+3. For headless machines (`rustash account login gdrive --device-code`): Google does not allow the
+   device flow for Desktop clients, so create a **second** client in the **same project**:
+   Clients → Create client → **TVs and Limited Input devices** → name `Rustash device sign-in`.
+   Copy its client ID and secret. `drive.file` is on Google's list of scopes allowed for the
+   device flow. Because both clients are in one project, files uploaded after a browser sign-in
+   should stay visible after a device sign-in and vice versa **(verify live: phase-2-live-checks §3.6)**.
+
+| Client | Used for | Client ID (public, in `clients.rs`) | Secret (never committed) |
+|---|---|---|---|
+| Desktop app | browser sign-in (PKCE, loopback redirect) | `GOOGLE_CLIENT_ID` | `RUSTASH_GOOGLE_CLIENT_SECRET` / `secrets/google-client-secret.txt` |
+| TVs and Limited Input | `--device-code` sign-in | `GOOGLE_DEVICE_CLIENT_ID` | `RUSTASH_GOOGLE_DEVICE_CLIENT_SECRET` / `secrets/google-device-client-secret.txt` |
+
+A refresh token only works with the client that issued it: Rustash stores the issuing client ID
+next to the tokens in the vault and refreshes with that client. If you ever **replace** a Google
+client, users signed in with the old one must sign in again, and with `drive.file` the new client
+may not see the old client's uploads if it lives in another project (keep one project for life).
 
 ### 2.6 Brand verification
 0. Deploy the site first and run the checklist in [`site-deploy.md`](site-deploy.md) §5.
@@ -100,19 +118,28 @@ Google Auth Platform → **Branding**:
 3. After approval: Audience → **Publish app** (In production).
 
 ### 2.7 Record the values
-- `crates/rustash-auth/src/clients.rs`: `GOOGLE_CLIENT_ID` (public; committed).
-- The **client secret is never committed** (not even though Google calls a Desktop secret
-  non-confidential). Builds read it from a git-ignored source, in this order:
-  1. environment variable `RUSTASH_GOOGLE_CLIENT_SECRET` **at build time** (`cargo build`,
-     `npx tauri build`): embedded into that build by `crates/rustash-auth/build.rs`;
-  2. otherwise the first line of `secrets/google-client-secret.txt` at the repository root
-     (`/secrets/` and `google-client-secret*` are in `.gitignore`), also at build time;
-  3. at **run time**, `RUSTASH_GOOGLE_CLIENT_SECRET` in the environment overrides what was
-     embedded (useful for a quick test without rebuilding).
+- `crates/rustash-auth/src/clients.rs`: `GOOGLE_CLIENT_ID` and `GOOGLE_DEVICE_CLIENT_ID` (public; committed).
+- The **client secrets are never committed** (not even though Google calls them
+  non-confidential for installed apps). Builds read each one from a git-ignored source, in this order
+  (Desktop / device):
+  1. environment variable `RUSTASH_GOOGLE_CLIENT_SECRET` / `RUSTASH_GOOGLE_DEVICE_CLIENT_SECRET`
+     **at build time** (`cargo build`, `npx tauri build`): embedded into that build by
+     `crates/rustash-auth/build.rs`;
+  2. otherwise the first line of `secrets/google-client-secret.txt` /
+     `secrets/google-device-client-secret.txt` at the repository root, also at build time;
+  3. at **run time**, the same environment variable overrides what was embedded (useful for a
+     quick test without rebuilding).
 
-  A build without any of these shows Google Drive as "not configured in this build" (Accounts
-  screen, `rustash account login gdrive` exits 2 with that message); OneDrive is unaffected.
-  Release builds (CI) must set `RUSTASH_GOOGLE_CLIENT_SECRET` from a CI secret.
+  `.gitignore` ignores `/secrets/` and any file whose name contains `client-secret` or
+  `client_secret` anywhere in the tree (a secret saved in the wrong folder by accident is
+  still not picked up by `git add`).
+
+  A build without the Desktop secret shows Google Drive as "not configured in this build"
+  (Accounts screen; `rustash account login gdrive` exits 2 with that message). A build without
+  the device secret still signs in with the browser; only `--device-code` exits 2. OneDrive is
+  unaffected by either.
+  Release builds (CI) set both from the repository secrets `RUSTASH_GOOGLE_CLIENT_SECRET` and
+  `RUSTASH_GOOGLE_DEVICE_CLIENT_SECRET` (`.github/workflows/release.yml`).
   Before every commit: `git diff --cached | grep GOCSPX-` must print nothing.
 - Note the project ID and owning account in your password manager. Add a second owner to the project so it cannot be lost with one account.
 
@@ -161,7 +188,8 @@ No admin consent is needed for personal accounts. Remove any other default permi
 ## 4. After registration
 
 - [x] Both client IDs committed in `clients.rs` (wired up in Phase 2).
-- [ ] Google client secret kept outside git (password manager + CI secret), see §2.7.
+- [x] Google device client ID committed in `clients.rs` (Phase 4).
+- [ ] Both Google client secrets kept outside git (password manager + CI secrets), see §2.7.
 - [ ] Google consent screen shows "Rustash", logo, and the domain; status In production.
 - [ ] Microsoft consent screen shows "Rustash" and the verified publisher domain.
 - [ ] Privacy policy re-read against the final scopes.

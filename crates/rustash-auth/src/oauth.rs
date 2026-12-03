@@ -68,6 +68,11 @@ pub struct TokenSet {
     pub expires_at: u64,
     #[serde(default)]
     pub scope: String,
+    /// The OAuth client that issued these tokens. A refresh token only
+    /// works with its own client (Google: Desktop vs device client).
+    /// `None` for tokens saved before Phase 4 (= the provider's main client).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 impl fmt::Debug for TokenSet {
@@ -77,6 +82,7 @@ impl fmt::Debug for TokenSet {
             .field("refresh_token", &"[redacted]")
             .field("expires_at", &self.expires_at)
             .field("scope", &self.scope)
+            .field("client_id", &self.client_id)
             .finish()
     }
 }
@@ -186,6 +192,35 @@ impl OAuthClient {
     /// [`AuthError::NotConfigured`].
     pub fn for_provider(provider: Provider, client_id_override: Option<&str>) -> Result<Self, AuthError> {
         Self::shipped(provider, client_id_override, Endpoints::for_provider(provider))
+    }
+
+    /// The shipped client for **device-code** sign-in. Microsoft uses its one
+    /// public client; Google needs the separate "TVs and Limited Input
+    /// devices" client and its secret (decision 21). A config client-ID
+    /// override does not apply here: it is for the browser flow.
+    pub fn shipped_device(provider: Provider, endpoints: Endpoints) -> Result<Self, AuthError> {
+        match provider {
+            Provider::Microsoft => Self::shipped(provider, None, endpoints),
+            Provider::Google => {
+                let fake = endpoints != Endpoints::production(provider);
+                let secret =
+                    clients::google_device_client_secret().or_else(|| fake.then(|| "fake-device-secret".to_owned()));
+                let Some(secret) = secret else {
+                    return Err(AuthError::NotConfigured(
+                        "Google Drive device-code sign-in is not configured in this build (no secret for the \
+                         \"TVs and Limited Input\" client). Sign in with the browser instead, or see \
+                         docs/oauth-runbook.md §2.7 (RUSTASH_GOOGLE_DEVICE_CLIENT_SECRET)."
+                            .into(),
+                    ));
+                };
+                Ok(Self::new(
+                    provider,
+                    clients::GOOGLE_DEVICE_CLIENT_ID.to_owned(),
+                    Some(SecretString::from(secret)),
+                    endpoints,
+                ))
+            }
+        }
     }
 
     /// The shipped client against given endpoints. Against a fake server
@@ -299,6 +334,7 @@ impl OAuthClient {
             refresh_token,
             expires_at: now_secs() + r.expires_in.unwrap_or(3600),
             scope: r.scope.unwrap_or_default(),
+            client_id: Some(self.client_id.clone()),
         })
     }
 
@@ -348,8 +384,8 @@ impl OAuthClient {
             if self.provider == Provider::Google && matches!(e.error.as_str(), "invalid_client" | "unauthorized_client")
             {
                 return Err(AuthError::NotConfigured(
-                    "Google does not allow device sign-in for this client (it needs a separate \
-                     \"TVs and Limited Input devices\" client). Sign in with the browser instead."
+                    "Google rejected device sign-in for this client (it must be a \
+                     \"TVs and Limited Input devices\" client with its secret). Sign in with the browser instead."
                         .into(),
                 ));
             }
@@ -442,12 +478,32 @@ mod tests {
             refresh_token: "RT-secret".into(),
             expires_at: 1,
             scope: String::new(),
+            client_id: None,
         };
         let s = format!("{t:?}");
         assert!(!s.contains("secret"), "{s}");
         assert!(!t.fresh(0));
         let back = TokenSet::from_secret(&t.to_secret()).unwrap();
         assert_eq!(back.refresh_token, "RT-secret");
+        // Tokens saved before Phase 4 have no client_id and still load.
+        let old = r#"{"access_token":"a","refresh_token":"r","expires_at":5,"scope":""}"#;
+        let old = TokenSet::from_secret(&SecretString::from(old.to_owned())).unwrap();
+        assert_eq!(old.client_id, None);
+    }
+
+    #[test]
+    fn device_client_is_separate_for_google() {
+        let fake = Endpoints::fake(Provider::Google, "http://127.0.0.1:1");
+        let d = OAuthClient::shipped_device(Provider::Google, fake.clone()).unwrap();
+        assert_eq!(d.client_id, clients::GOOGLE_DEVICE_CLIENT_ID);
+        let b = OAuthClient::shipped(Provider::Google, None, fake).unwrap();
+        assert_eq!(b.client_id, clients::GOOGLE_CLIENT_ID);
+        let m = OAuthClient::shipped_device(
+            Provider::Microsoft,
+            Endpoints::fake(Provider::Microsoft, "http://127.0.0.1:1"),
+        )
+        .unwrap();
+        assert_eq!(m.client_id, clients::MICROSOFT_CLIENT_ID);
     }
 
     #[test]

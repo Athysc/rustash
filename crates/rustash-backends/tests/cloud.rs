@@ -44,6 +44,7 @@ fn tokens_from(v: &serde_json::Value) -> TokenSet {
         refresh_token: v["refresh_token"].as_str().unwrap().to_owned(),
         expires_at: rustash_auth::oauth::now_secs() + v["expires_in"].as_u64().unwrap(),
         scope: v["scope"].as_str().unwrap_or("").to_owned(),
+        client_id: None,
     }
 }
 
@@ -504,13 +505,32 @@ fn device_code_sign_in() {
     for p in [Provider::Microsoft, Provider::Google] {
         let fx = Fx::new();
         fx.fake.world().faults.device_pending_polls = 2;
-        let client = fx.cloud.client(p).unwrap();
+        // Like Google: only the "TVs and Limited Input" client may start a device flow.
+        fx.fake.world().faults.google_device_client = Some(rustash_auth::clients::GOOGLE_DEVICE_CLIENT_ID.into());
+        let client = fx.cloud.device_client(p).unwrap();
         let dc = client.device_start().unwrap();
         assert!(!dc.user_code.is_empty());
         let t = client.device_poll(&dc, &|| false).unwrap();
+        assert_eq!(t.client_id.as_deref(), Some(client.client_id.as_str()));
         accounts::complete_sign_in(&fx.cloud, p, &t).unwrap();
         assert!(fx.cloud.api(p).is_ok());
+        // Refreshing must use the client that issued the tokens (the fake
+        // rejects a refresh token presented by another client).
+        fx.fake.world().expire_access_tokens();
+        fx.cloud.forget_tokens(p);
+        let src = fx.cloud.token_source(p).unwrap();
+        let old = t.access_token.clone();
+        let new = src.after_unauthorized(&old).unwrap();
+        assert_ne!(new, old);
     }
+}
+
+#[test]
+fn google_desktop_client_cannot_start_device_flow() {
+    let fx = Fx::new();
+    fx.fake.world().faults.google_device_client = Some(rustash_auth::clients::GOOGLE_DEVICE_CLIENT_ID.into());
+    let err = fx.cloud.client(Provider::Google).unwrap().device_start().unwrap_err();
+    assert!(matches!(err, rustash_auth::AuthError::NotConfigured(_)), "{err:?}");
 }
 
 #[test]
