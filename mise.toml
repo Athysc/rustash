@@ -1,0 +1,4 @@
+# Toolchains besides Rust (Rust is pinned in rust-toolchain.toml).
+[tools]
+node = "26"
+go = "1.27"   # slim rclone sidecar; rclone v1.76.0 requires go >= 1.26

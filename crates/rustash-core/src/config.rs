@@ -1,0 +1,739 @@
+//! `config.toml` schema, loading and validation (plan §7.1, §7.3, §7.4).
+//!
+//! Reading uses `toml` + serde. Comment-preserving writes through `toml_edit`
+//! (so GUI saves keep hand edits) arrive with the settings UI.
+//! TODO(phase-1): `toml_edit` writer, config migrations keyed on `version`,
+//! merging `[defaults.exclude]` into each source's rules.
+
+use crate::model::TargetKind;
+use bytesize::ByteSize;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// Config schema version this build reads and writes.
+pub const CURRENT_VERSION: u32 = 1;
+
+/// Root of `config.toml`.
+///
+/// Unknown keys are rejected so typos (e.g. `exclud`) fail loudly instead of
+/// silently changing what gets backed up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Schema version; must equal [`CURRENT_VERSION`].
+    pub version: u32,
+    #[serde(default)]
+    pub settings: Settings,
+    #[serde(default)]
+    pub providers: Providers,
+    #[serde(default)]
+    pub defaults: Defaults,
+    #[serde(default)]
+    pub sources: Vec<Source>,
+}
+
+/// `[settings]`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub theme: Theme,
+    pub compare: CompareMode,
+    /// Allowed mtime difference in seconds (2 s covers FAT/exFAT).
+    pub mtime_tolerance_s: u32,
+    /// Parallel file operations per target.
+    pub concurrency: u32,
+    pub symlinks: SymlinkPolicy,
+    pub safety: Safety,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::System,
+            compare: CompareMode::SizeMtime,
+            mtime_tolerance_s: 2,
+            concurrency: 4,
+            symlinks: SymlinkPolicy::Skip,
+            safety: Safety::default(),
+        }
+    }
+}
+
+/// `[settings.safety]`: deletion limit (D5) and trash retention (D1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Safety {
+    /// A job is tripped when it would trash more than this percent of the target's files.
+    pub max_delete_percent: u8,
+    /// ... or more than this many files.
+    pub max_delete_count: u64,
+    pub trash_retention_days: u32,
+    pub deletion_mode: DeletionMode,
+}
+
+impl Default for Safety {
+    fn default() -> Self {
+        Self {
+            max_delete_percent: 25,
+            max_delete_count: 1000,
+            trash_retention_days: 30,
+            deletion_mode: DeletionMode::Trash,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Theme {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompareMode {
+    SizeMtime,
+    Checksum,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SymlinkPolicy {
+    Skip,
+    CopyLink,
+    Follow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeletionMode {
+    Trash,
+    Permanent,
+}
+
+/// `[providers.*]`: global cloud provider switches (D3).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Providers {
+    pub icloud: ProviderSettings,
+    pub gdrive: ProviderSettings,
+    pub onedrive: ProviderSettings,
+}
+
+impl Providers {
+    /// Settings for a cloud kind; `None` for `local`, which cannot be disabled.
+    pub fn get(&self, kind: TargetKind) -> Option<&ProviderSettings> {
+        match kind {
+            TargetKind::Local => None,
+            TargetKind::Icloud => Some(&self.icloud),
+            TargetKind::Gdrive => Some(&self.gdrive),
+            TargetKind::Onedrive => Some(&self.onedrive),
+        }
+    }
+
+    /// Whether targets of this kind are runnable/visible. Local is always enabled.
+    pub fn is_enabled(&self, kind: TargetKind) -> bool {
+        self.get(kind).is_none_or(|p| p.enabled)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderSettings {
+    /// When false the provider is hidden everywhere except its Settings toggle,
+    /// and its targets are skipped (not deleted) during runs (§7.4).
+    pub enabled: bool,
+    /// Advanced: override the shipped OAuth client ID (Google Drive / OneDrive only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+impl Default for ProviderSettings {
+    fn default() -> Self {
+        // A provider section that is absent counts as enabled, so a hand-written
+        // config with a cloud target does not silently skip it.
+        Self {
+            enabled: true,
+            client_id: None,
+        }
+    }
+}
+
+/// `[defaults]`: rules applied to every source.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Defaults {
+    pub exclude: Exclude,
+}
+
+/// Exclusion rules (plan §6.1). `None` options inherit from `[defaults.exclude]`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Exclude {
+    pub folders: Vec<String>,
+    pub files: Vec<String>,
+    /// Without a leading dot.
+    pub extensions: Vec<String>,
+    /// Gitignore syntax, including `**` and `!` negation.
+    pub patterns: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_file_size: Option<ByteSize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_hidden: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_junk: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub respect_gitignore: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub case_insensitive: Option<CaseMode>,
+}
+
+/// `case_insensitive = "auto" | true | false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseMode {
+    /// Insensitive on Windows, sensitive on Linux.
+    Auto,
+    Insensitive,
+    Sensitive,
+}
+
+impl CaseMode {
+    /// Resolve `Auto` for the platform this build runs on.
+    pub fn is_insensitive(self) -> bool {
+        match self {
+            Self::Auto => cfg!(windows),
+            Self::Insensitive => true,
+            Self::Sensitive => false,
+        }
+    }
+}
+
+impl Serialize for CaseMode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => s.serialize_str("auto"),
+            Self::Insensitive => s.serialize_bool(true),
+            Self::Sensitive => s.serialize_bool(false),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CaseMode {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(Self::Insensitive),
+            Raw::Bool(false) => Ok(Self::Sensitive),
+            Raw::Str(s) if s == "auto" => Ok(Self::Auto),
+            Raw::Str(s) => Err(serde::de::Error::custom(format!(
+                "invalid case_insensitive value {s:?}: expected \"auto\", true or false"
+            ))),
+        }
+    }
+}
+
+/// `[[sources]]`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    /// Stable generated id (short ULID), so renames keep history.
+    pub id: String,
+    pub name: String,
+    /// Absolute path of the folder to back up.
+    pub path: PathBuf,
+    /// D9: the only per-source on/off concept. Single-source runs ignore it.
+    #[serde(default = "default_true")]
+    pub include_in_run_all: bool,
+    #[serde(default)]
+    pub exclude: Exclude,
+    #[serde(default)]
+    pub targets: Vec<Target>,
+    /// Reserved for a per-source deletion-limit override (§5.4). Accepted so
+    /// configs written by later versions still load, but not honoured in v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<toml::Table>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `[[sources.targets]]`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    pub id: String,
+    pub kind: TargetKind,
+    /// Local: absolute folder path. Cloud: path relative to the provider root
+    /// (iCloud Drive root, Google Drive root folder, OneDrive `Apps/Rustash/`).
+    pub path: String,
+}
+
+/// A validation problem (plan §7.3). All issues are collected, not just the first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigIssue {
+    UnsupportedVersion {
+        found: u32,
+    },
+    InvalidSetting {
+        key: &'static str,
+        message: String,
+    },
+    EmptyField {
+        what: String,
+    },
+    DuplicateId {
+        id: String,
+    },
+    NoTargets {
+        source: String,
+    },
+    DuplicateCloudKind {
+        source: String,
+        kind: TargetKind,
+    },
+    PathNotAbsolute {
+        source: String,
+        path: String,
+    },
+    CloudPathInvalid {
+        source: String,
+        target: String,
+        path: String,
+    },
+    TargetInsideSource {
+        source: String,
+        target: String,
+    },
+    SourceInsideTarget {
+        source: String,
+        target: String,
+    },
+}
+
+impl fmt::Display for ConfigIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedVersion { found } => write!(
+                f,
+                "config version {found} is not supported by this Rustash (expected {CURRENT_VERSION})"
+            ),
+            Self::InvalidSetting { key, message } => write!(f, "{key}: {message}"),
+            Self::EmptyField { what } => write!(f, "{what} must not be empty"),
+            Self::DuplicateId { id } => write!(f, "id {id:?} is used more than once"),
+            Self::NoTargets { source } => write!(f, "source {source:?} has no targets (at least one is required)"),
+            Self::DuplicateCloudKind { source, kind } => write!(
+                f,
+                "source {source:?} has more than one {} target (at most one per cloud provider)",
+                kind.display_name()
+            ),
+            Self::PathNotAbsolute { source, path } => {
+                write!(f, "source {source:?}: path {path:?} must be absolute")
+            }
+            Self::CloudPathInvalid { source, target, path } => write!(
+                f,
+                "source {source:?}, target {target:?}: cloud path {path:?} must be relative to the provider root and must not contain '..'"
+            ),
+            Self::TargetInsideSource { source, target } => {
+                write!(f, "source {source:?}: target {target:?} lies inside the source folder")
+            }
+            Self::SourceInsideTarget { source, target } => {
+                write!(f, "source {source:?}: the source folder lies inside target {target:?}")
+            }
+        }
+    }
+}
+
+/// Errors from [`load`].
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    Io { path: PathBuf, source: std::io::Error },
+    /// The message includes the line and column of the problem.
+    #[error("{path}: {source}")]
+    Parse {
+        path: PathBuf,
+        source: Box<toml::de::Error>,
+    },
+    #[error("{path} has {} problem(s):\n{}", issues.len(), format_issues(issues))]
+    Invalid { path: PathBuf, issues: Vec<ConfigIssue> },
+}
+
+fn format_issues(issues: &[ConfigIssue]) -> String {
+    issues.iter().map(|i| format!("  - {i}")).collect::<Vec<_>>().join("\n")
+}
+
+/// Parse TOML text without validating it.
+pub fn parse_str(text: &str) -> Result<Config, toml::de::Error> {
+    toml::from_str(text)
+}
+
+/// Read, parse and validate a config file.
+pub fn load(path: &Path) -> Result<Config, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let config = parse_str(&text).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source: Box::new(source),
+    })?;
+    let issues = config.validate();
+    if issues.is_empty() {
+        Ok(config)
+    } else {
+        Err(ConfigError::Invalid {
+            path: path.to_path_buf(),
+            issues,
+        })
+    }
+}
+
+impl Config {
+    /// Check the rules from plan §7.3. Returns every problem found.
+    ///
+    /// Path containment is checked lexically (paths may not exist yet, e.g.
+    /// an unplugged drive). TODO(phase-1): case-insensitive comparison on
+    /// Windows and symlink-aware checks in `rustash doctor`.
+    pub fn validate(&self) -> Vec<ConfigIssue> {
+        let mut issues = Vec::new();
+        if self.version != CURRENT_VERSION {
+            issues.push(ConfigIssue::UnsupportedVersion { found: self.version });
+        }
+        let s = &self.settings;
+        if s.concurrency == 0 {
+            issues.push(ConfigIssue::InvalidSetting {
+                key: "settings.concurrency",
+                message: "must be at least 1".into(),
+            });
+        }
+        if s.safety.max_delete_percent > 100 {
+            issues.push(ConfigIssue::InvalidSetting {
+                key: "settings.safety.max_delete_percent",
+                message: format!("must be between 0 and 100, got {}", s.safety.max_delete_percent),
+            });
+        }
+
+        let mut ids = HashSet::new();
+        let mut check_id = |id: &str, what: String, issues: &mut Vec<ConfigIssue>| {
+            if id.trim().is_empty() {
+                issues.push(ConfigIssue::EmptyField { what });
+            } else if !ids.insert(id.to_owned()) {
+                issues.push(ConfigIssue::DuplicateId { id: id.to_owned() });
+            }
+        };
+
+        for src in &self.sources {
+            let label = if src.name.is_empty() {
+                src.id.clone()
+            } else {
+                src.name.clone()
+            };
+            check_id(&src.id, format!("id of source {label:?}"), &mut issues);
+            if src.name.trim().is_empty() {
+                issues.push(ConfigIssue::EmptyField {
+                    what: format!("name of source {:?}", src.id),
+                });
+            }
+            let source_abs = src.path.is_absolute();
+            if !source_abs {
+                issues.push(ConfigIssue::PathNotAbsolute {
+                    source: label.clone(),
+                    path: src.path.display().to_string(),
+                });
+            }
+            if src.targets.is_empty() {
+                issues.push(ConfigIssue::NoTargets { source: label.clone() });
+            }
+
+            let mut cloud_seen = HashSet::new();
+            for t in &src.targets {
+                check_id(&t.id, format!("id of a target in source {label:?}"), &mut issues);
+                if t.kind.is_cloud() {
+                    if !cloud_seen.insert(t.kind) {
+                        issues.push(ConfigIssue::DuplicateCloudKind {
+                            source: label.clone(),
+                            kind: t.kind,
+                        });
+                    }
+                    if !is_valid_cloud_path(&t.path) {
+                        issues.push(ConfigIssue::CloudPathInvalid {
+                            source: label.clone(),
+                            target: t.id.clone(),
+                            path: t.path.clone(),
+                        });
+                    }
+                    continue;
+                }
+                let tpath = Path::new(&t.path);
+                if t.path.trim().is_empty() || !tpath.is_absolute() {
+                    issues.push(ConfigIssue::PathNotAbsolute {
+                        source: label.clone(),
+                        path: t.path.clone(),
+                    });
+                    continue;
+                }
+                if source_abs {
+                    if tpath.starts_with(&src.path) {
+                        issues.push(ConfigIssue::TargetInsideSource {
+                            source: label.clone(),
+                            target: t.id.clone(),
+                        });
+                    } else if src.path.starts_with(tpath) {
+                        issues.push(ConfigIssue::SourceInsideTarget {
+                            source: label.clone(),
+                            target: t.id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        issues
+    }
+
+    /// Sources processed by a plain `rustash run` / GUI *Run all* (D9).
+    pub fn run_all_sources(&self) -> impl Iterator<Item = &Source> {
+        self.sources.iter().filter(|s| s.include_in_run_all)
+    }
+}
+
+/// Cloud paths are `/`-separated and relative to the provider root.
+fn is_valid_cloud_path(p: &str) -> bool {
+    !p.trim().is_empty()
+        && !p.starts_with('/')
+        && !p.starts_with('\\')
+        && !p.contains(':')
+        && p.split(['/', '\\']).all(|seg| seg != "..")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAN_SAMPLE: &str = include_str!("../fixtures/plan_sample_config.toml");
+
+    #[test]
+    fn parses_plan_sample_config() {
+        let c = parse_str(PLAN_SAMPLE).expect("plan §7.3 sample must parse");
+        assert_eq!(c.version, 1);
+        assert_eq!(c.settings.theme, Theme::System);
+        assert_eq!(c.settings.compare, CompareMode::SizeMtime);
+        assert_eq!(c.settings.mtime_tolerance_s, 2);
+        assert_eq!(c.settings.concurrency, 4);
+        assert_eq!(c.settings.symlinks, SymlinkPolicy::Skip);
+        assert_eq!(c.settings.safety, Safety::default());
+        assert!(c.providers.icloud.enabled);
+        assert!(c.providers.gdrive.enabled);
+        assert!(!c.providers.onedrive.enabled);
+        assert!(c.providers.is_enabled(TargetKind::Local));
+        assert!(!c.providers.is_enabled(TargetKind::Onedrive));
+        assert_eq!(c.defaults.exclude.exclude_junk, Some(true));
+        assert_eq!(c.defaults.exclude.patterns, ["*.tmp", "~$*"]);
+
+        assert_eq!(c.sources.len(), 1);
+        let s = &c.sources[0];
+        assert_eq!(s.id, "src_01JE8R2K");
+        assert_eq!(s.name, "Documents");
+        assert_eq!(s.path, PathBuf::from("/home/athy/Documents"));
+        assert!(s.include_in_run_all);
+        assert_eq!(s.exclude.folders, ["node_modules", ".venv", "Archive/Old"]);
+        assert_eq!(s.exclude.extensions, ["iso"]);
+        assert_eq!(s.exclude.patterns, ["*.log", "!keep.log"]);
+        let kinds: Vec<_> = s.targets.iter().map(|t| t.kind).collect();
+        assert_eq!(kinds, [TargetKind::Local, TargetKind::Icloud, TargetKind::Onedrive]);
+        assert_eq!(s.targets[1].path, "Rustash/Documents");
+        assert_eq!(c.run_all_sources().count(), 1);
+    }
+
+    // The sample uses Linux paths, which are not absolute on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn plan_sample_config_is_valid() {
+        let c = parse_str(PLAN_SAMPLE).unwrap();
+        assert_eq!(c.validate(), vec![]);
+    }
+
+    #[test]
+    fn roundtrips_through_toml() {
+        let c = parse_str(PLAN_SAMPLE).unwrap();
+        let text = toml::to_string(&c).unwrap();
+        assert_eq!(parse_str(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn minimal_config_gets_defaults() {
+        let c = parse_str("version = 1").unwrap();
+        assert_eq!(c.settings, Settings::default());
+        assert!(c.providers.icloud.enabled);
+        assert!(c.sources.is_empty());
+        assert!(c.validate().is_empty());
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_with_location() {
+        let err = parse_str("version = 1\n[settings]\nthme = \"dark\"\n").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("thme"), "{msg}");
+        assert!(msg.contains("line 3"), "{msg}");
+    }
+
+    #[test]
+    fn case_insensitive_accepts_auto_and_bools() {
+        for (v, want) in [
+            ("\"auto\"", CaseMode::Auto),
+            ("true", CaseMode::Insensitive),
+            ("false", CaseMode::Sensitive),
+        ] {
+            let c = parse_str(&format!("version = 1\n[defaults.exclude]\ncase_insensitive = {v}\n")).unwrap();
+            assert_eq!(c.defaults.exclude.case_insensitive, Some(want));
+        }
+        assert!(parse_str("version = 1\n[defaults.exclude]\ncase_insensitive = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn max_file_size_parses_human_units() {
+        let c = parse_str("version = 1\n[defaults.exclude]\nmax_file_size = \"4 GiB\"\n").unwrap();
+        assert_eq!(c.defaults.exclude.max_file_size, Some(ByteSize::gib(4)));
+    }
+
+    fn abs(rel: &str) -> PathBuf {
+        std::env::temp_dir().join("rustash-config-test").join(rel)
+    }
+
+    fn source(id: &str, path: PathBuf, targets: Vec<Target>) -> Source {
+        Source {
+            id: id.into(),
+            name: id.into(),
+            path,
+            include_in_run_all: true,
+            exclude: Exclude::default(),
+            targets,
+            safety: None,
+        }
+    }
+
+    fn target(id: &str, kind: TargetKind, path: impl Into<String>) -> Target {
+        Target {
+            id: id.into(),
+            kind,
+            path: path.into(),
+        }
+    }
+
+    fn with_sources(sources: Vec<Source>) -> Config {
+        Config {
+            version: 1,
+            settings: Settings::default(),
+            providers: Providers::default(),
+            defaults: Defaults::default(),
+            sources,
+        }
+    }
+
+    #[test]
+    fn validation_catches_each_rule() {
+        let docs = abs("docs");
+        let c = with_sources(vec![
+            source("a", docs.clone(), vec![]),
+            source(
+                "b",
+                abs("pics"),
+                vec![
+                    target("t1", TargetKind::Icloud, "Rustash/Pics"),
+                    target("t2", TargetKind::Icloud, "Rustash/Pics2"),
+                    target("t3", TargetKind::Gdrive, "/abs"),
+                    target("t4", TargetKind::Onedrive, "a/../b"),
+                    target("t5", TargetKind::Local, "relative/dir"),
+                    target("t6", TargetKind::Local, abs("pics/inner").display().to_string()),
+                    target("t7", TargetKind::Local, abs("").display().to_string()),
+                    target("a", TargetKind::Local, abs("elsewhere").display().to_string()),
+                ],
+            ),
+            source(
+                "c",
+                PathBuf::from("relative"),
+                vec![target("t8", TargetKind::Local, abs("x").display().to_string())],
+            ),
+        ]);
+        let issues = c.validate();
+        let has = |pred: &dyn Fn(&ConfigIssue) -> bool| issues.iter().any(pred);
+        assert!(has(
+            &|i| matches!(i, ConfigIssue::NoTargets { source } if source == "a")
+        ));
+        assert!(has(&|i| matches!(
+            i,
+            ConfigIssue::DuplicateCloudKind {
+                kind: TargetKind::Icloud,
+                ..
+            }
+        )));
+        assert!(has(
+            &|i| matches!(i, ConfigIssue::CloudPathInvalid { target, .. } if target == "t3")
+        ));
+        assert!(has(
+            &|i| matches!(i, ConfigIssue::CloudPathInvalid { target, .. } if target == "t4")
+        ));
+        assert!(has(
+            &|i| matches!(i, ConfigIssue::PathNotAbsolute { path, .. } if path == "relative/dir")
+        ));
+        assert!(has(
+            &|i| matches!(i, ConfigIssue::TargetInsideSource { target, .. } if target == "t6")
+        ));
+        assert!(has(
+            &|i| matches!(i, ConfigIssue::SourceInsideTarget { target, .. } if target == "t7")
+        ));
+        assert!(has(&|i| matches!(i, ConfigIssue::DuplicateId { id } if id == "a")));
+        assert!(has(
+            &|i| matches!(i, ConfigIssue::PathNotAbsolute { source, .. } if source == "c")
+        ));
+        assert_eq!(issues.len(), 9, "{issues:#?}");
+    }
+
+    #[test]
+    fn validation_checks_settings_and_version() {
+        let mut c = with_sources(vec![]);
+        c.version = 2;
+        c.settings.concurrency = 0;
+        c.settings.safety.max_delete_percent = 101;
+        assert_eq!(c.validate().len(), 3);
+    }
+
+    #[test]
+    fn run_all_respects_toggle() {
+        let t = || vec![target("x", TargetKind::Icloud, "R")];
+        let mut off = source("off", abs("o"), t());
+        off.include_in_run_all = false;
+        let mut on = source("on", abs("n"), t());
+        on.targets[0].id = "y".into();
+        let c = with_sources(vec![off, on]);
+        let names: Vec<_> = c.run_all_sources().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["on"]);
+    }
+
+    #[test]
+    fn load_reports_parse_and_validation_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.toml");
+        std::fs::write(&bad, "version = ").unwrap();
+        assert!(matches!(load(&bad), Err(ConfigError::Parse { .. })));
+
+        let invalid = dir.path().join("invalid.toml");
+        std::fs::write(&invalid, "version = 9").unwrap();
+        let err = load(&invalid).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid { .. }));
+        assert!(err.to_string().contains("version 9"));
+
+        assert!(matches!(
+            load(&dir.path().join("missing.toml")),
+            Err(ConfigError::Io { .. })
+        ));
+    }
+}

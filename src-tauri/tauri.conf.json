@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Rustash",
+  "version": "0.1.0",
+  "identifier": "dev.rustash.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Rustash",
+        "width": 1240,
+        "height": 820,
+        "minWidth": 900,
+        "minHeight": 600
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "targets": ["nsis", "appimage"],
+    "category": "Utility",
+    "publisher": "Rustash",
+    "shortDescription": "One-way mirror backups",
+    "longDescription": "Rustash mirrors folders to local drives, iCloud Drive, Google Drive and OneDrive, from a desktop app or the command line.",
+    "copyright": "Copyright (c) Rustash contributors. MIT OR Apache-2.0.",
+    "license": "MIT OR Apache-2.0",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png", "icons/icon.ico"]
+  }
+}

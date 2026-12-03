@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rustash-core",
+    "crates/rustash-backends",
+    "crates/rustash-rclone",
+    "crates/rustash-vault",
+    "crates/rustash-auth",
+    "crates/rustash-cli",
+    "src-tauri",
+    "spike/icloud/harness",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Rustash contributors"]
+repository = "https://github.com/Athysc/rustash"
+rust-version = "1.92"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rustash</title>
+</head>
+<body>
+  <!-- Window shell from the approved mockup (mockup/index.html), minus the fake
+       title bar: the real window uses native decorations. -->
+  <div class="window" id="window">
+    <div class="app">
+      <nav class="sidebar" id="sidebar" aria-label="Main navigation"></nav>
+      <main class="main" id="main" tabindex="-1"></main>
+    </div>
+  </div>
+  <div id="modal-root"></div>
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

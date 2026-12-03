@@ -1,6 +1,6 @@
 # Rustash — Implementation Plan
 
-> **Status:** Revision 2, updated with Athy's 2026-12-02 decisions · **Author:** Zoe (Senior Frontend Developer) · **Date:** 2026-12-02
+> **Status:** Revision 3: Athy's 2026-12-02 decisions plus the Phase 0 iCloud spike results (2026-12-03) · **Author:** Zoe (Senior Frontend Developer) · **Date:** 2026-12-03
 > **Scope of this document:** architecture, technology choices, and a phased roadmap. No application code exists yet. The clickable HTML mockup lives separately in `mockup/`.
 > **Platforms:** **Windows and Linux only** (Arch Linux primary). macOS is out of scope.
 
@@ -22,6 +22,7 @@
 | D10 | 2026-12-02 | **Advanced Data Protection is OFF** on Athy's Apple ID, so the iCloud path is viable for Athy. The ADP check at sign-in stays for other users | §9.4, §17 |
 | D11 | 2026-12-02 | **A GitHub Pages site on Athy's own domain** (homepage, privacy policy, terms) is acceptable for Google/Microsoft brand verification. Publisher name: **"Rustash"** | §9.3, §16 Phase 0 |
 | D12 | 2026-12-02 | **Windows ships unsigned for now** (as RecallStack does). User docs explain SmartScreen's *More info → Run anyway*. Code signing remains a future option | §9.4, §11, §16, §17 |
+| D13 | 2026-12-03 | **iCloud via the slim rclone sidecar is GO on Linux** (Arch spike passed all checks). Windows run pending | §9.4, §16 Phase 0, `spike/icloud/README.md` |
 
 ---
 
@@ -318,10 +319,12 @@ Rustash **only manages its own job root at the target.** Every job root holds a 
 | Mode | How | Default |
 |---|---|---|
 | `size-mtime` | Equal if size equals and \|mtime diff\| ≤ tolerance (default 2 s, which covers FAT/exFAT on external drives) | **Yes** |
-| `checksum` | BLAKE3 for local. Cloud compares with provider hashes where available: Drive `md5Checksum`, OneDrive `quickXorHash`. iCloud via rclone exposes no hash we can rely on, so it uses the index | Opt-in per source |
+| `checksum` | BLAKE3 for local. Cloud compares with provider hashes where available: Drive `md5Checksum`, OneDrive `quickXorHash`. iCloud via rclone exposes **no hashes at all** (spike-confirmed: `Hashes []`), so iCloud targets always use `size-mtime` against the index, even when the source is set to `checksum` | Opt-in per source |
 | `verify-after-copy` | Re-read the written file and compare hashes (local targets) | Opt-in |
 
 Mtime precision is normalised per backend through `capabilities()`. All mtimes are compared as UTC nanoseconds.
+
+- **iCloud (spike, 2026-12-03):** rclone reports **1 s** mtime precision and stores uploads truncated to whole seconds (sub-second part dropped). The effective tolerance for an iCloud target is therefore `max(mtime_tolerance_s, 1 s)`; with the default 2 s nothing changes, but a user-set tolerance of 0 must not cause endless re-uploads. Size + mtime is the only comparison available for iCloud.
 
 ### 5.4 Deletion safety (D1, D5)
 
@@ -762,15 +765,28 @@ A small **provider registry** in core combines `[providers.*].enabled`, the sign
    - Apple can also invalidate sessions earlier, e.g. after a password change, security events, or many sign-ins.
 6. **Incompatible account settings (checked at sign-in with a clear message):**
    - **Advanced Data Protection (ADP) must be OFF.** With ADP on, iCloud Drive data is end-to-end encrypted and not reachable through the web endpoints rclone uses.
-   - **"Access iCloud Data on the Web" must be ON** (Apple ID / iCloud settings).
+   - **"Access iCloud Data on the Web" must be ON** (Apple ID / iCloud settings). **Spike lesson (2026-12-02):** with it OFF, Apple ID + 2FA sign-in still *succeeds*; only the first Drive call fails, with `requestPCS(iclouddrive): HTTP 412 "User has not disabled iCloud DRS."` (DRS = iCloud Data Recovery Service, i.e. ADP is off, so Apple refuses the ADP-only `/requestPCS` key request). Therefore:
+     - sign-in is only reported as successful after a **Drive probe** (list the root) passes;
+     - the 412 DRS response is mapped to the message *"Turn on Access iCloud Data on the Web"* (iPhone: Settings > [name] > iCloud);
+     - after any account-setting change the saved session is **discarded**: re-sign-in **and** clear the sidecar's `--cache-dir`. rclone caches the account's `webservices` map (incl. `pcsRequired`) and reuses it without revalidating, so a stale session fails with `requestPCS ... HTTP 421` (`/requestPCS` has no re-auth retry upstream). *Re-verify* in Settings does both.
    - The Apple ID must have **2FA** (standard today). Managed Apple IDs (school/work) may be restricted.
-7. **Capabilities:** case-insensitive; no reliable content hash (comparison uses size+mtime against our index); whether rclone can *set* mtime on iCloud must be confirmed in the spike. If it can't, the index remembers the source mtime per upload, so unchanged files are still detected.
-8. **Throughput:** iCloud's web upload path is slower than Graph/Drive and less tolerant of parallelism. Default concurrency for iCloud is 2.
+7. **Capabilities (spike-confirmed on Arch, 2026-12-03, rclone v1.76.0):**
+   - mtime is **preserved on upload at 1 s precision** and kept by server-side moves; unchanged files are skipped by size+mtime. The index still records the source mtime per upload as a safety net.
+   - **No content hashes** (§5.3): size+mtime only.
+   - **Case-insensitive** (`CaseInsensitive: true`). A case-sensitive Linux source can hold `Report.txt` and `report.txt`: the planner must detect these **case-only collisions** (copy the first, report the rest) and turn case-only renames into the two-step rename of §5.7.
+   - NFC names come back unchanged (no NFD rewriting observed); keep NFC comparison anyway.
+   - Server-side `movefile` works (trash moves need no re-upload).
+8. **Throughput and latency (spike-measured):**
+   - Single-stream upload ≈ **2.3 MiB/s** (8 MiB file). Parallel transfers matter: start iCloud at concurrency 2–3 and tune with live tests (iCloud is less tolerant of parallelism than Graph/Drive; back off on throttling).
+   - **Metadata operations are slow:** `mkdir` ≈ 10 s, server-side move ≈ 11 s, delete ≈ 4 s, small upload ≈ 3 s, list ≈ 1–3 s. Consequences:
+     - create the directory tree **once per run** from the plan, in parallel where independent, and **cache known directories** (`remote_dirs`) instead of `mkdir`-before-every-file;
+     - **trash moves cost real time** (~10 s each): run them in parallel at the end of the job, prefer moving a whole deleted directory over its files one by one, and show trash progress separately so a large delete does not look hung;
+     - avoid per-file listings; list each directory at most once per verify pass.
 
 **Bundling, size and licensing**
 - **Size:**
   - A full rclone release binary is roughly **50–70 MB** uncompressed, depending on version and platform.
-  - The **slim `local` + `iclouddrive` build** should be much smaller, an estimated ~15–25 MB, which the Phase 0 spike will confirm.
+  - The **slim `local` + `iclouddrive` build** measured **18.5 MiB** on linux-amd64 and **19.0 MiB** on windows-amd64 (rclone v1.76.0; full build 81.8 / 82.2 MiB), about 7.5 MB gzipped.
   - The installer compresses it further. The Tauri GUI and CLI themselves add roughly ~10–15 MB.
 - **Licensing:** rclone is **MIT**, and its Go dependencies are permissive (BSD/MIT/Apache-2.0; we'll confirm with `go-licenses`). Bundling an MIT binary as a separate process is straightforward: ship rclone's licence plus a generated `THIRD-PARTY-NOTICES` file in the installer and *About* screen, and state that it is a modified (feature-trimmed) build of rclone vX.Y.Z.
 - **Updates:** the rclone tag is pinned in `tools/rclone-build/`. If Apple breaks something and rclone fixes it upstream, we bump the tag and ship a Rustash update (Windows auto-updater; AUR/AppImage releases on Linux).
@@ -924,7 +940,7 @@ Effort figures are rough focused-dev estimates, not commitments. **v1 = Phases 0
 
 | Phase | Goal | Scope | Exit criteria |
 |---|---|---|---|
-| **0 — Decisions & iCloud spike** (~1–1.5 wks) | Remove the biggest unknown early | Scaffold the workspace, CI skeleton (Linux + Windows + Arch container), toolchains, licence. **iCloud spike:** build slim rclone from a pinned tag on both OSes, drive `rcd` + non-interactive `config/create` with Apple ID + 2FA from a test harness, list/upload/move/delete a file, measure binary size and mtime support, observe token expiry handling. **Web presence (D11):** GitHub Pages site on Athy's domain with homepage, privacy policy and terms; domain verified in Google Search Console; publisher name "Rustash". Then start the OAuth registrations (Google brand verification can take days) | Spike works on Windows **and** Arch; go/no-go on §9.4 recorded |
+| **0 — Decisions & iCloud spike** (~1–1.5 wks) | Remove the biggest unknown early | Scaffold the workspace, CI skeleton (Linux + Windows + Arch container), toolchains, licence. **iCloud spike:** build slim rclone from a pinned tag on both OSes, drive `rcd` + non-interactive `config/create` with Apple ID + 2FA from a test harness, list/upload/move/delete a file, measure binary size and mtime support, observe token expiry handling. **Web presence (D11):** GitHub Pages site on Athy's domain with homepage, privacy policy and terms; domain verified in Google Search Console; publisher name "Rustash". Then start the OAuth registrations (Google brand verification can take days) | Spike works on Windows **and** Arch; go/no-go on §9.4 recorded. **Status 2026-12-03:** scaffold, CI skeleton, licence, site and OAuth runbook done; iCloud spike **GO on Arch** (D13), Windows pending; web presence and OAuth registrations pending Athy's domain |
 | **1 — Engine + CLI, local targets** (~3–4 wks) | Trustworthy local mirror from the terminal | Config (TOML + validation + provider registry), exclusions + `preview`, scanner, planner, **plan-all-then-confirm-once guards**, trash folder + 30-day pruning, atomic copies, SQLite state/history, locking, cancellation. CLI `run` (with `include_in_run_all` / `--source` / `--all-sources` semantics, TTY prompt vs `--yes`), `preview/list/status/history/doctor/config/completions`, json/ndjson, exit codes. Shell helpers. Unit + property + integration tests on both OSes | Daily-driver CLI backups to an external drive on Linux and Windows |
 | **1b — GUI (local)** (~2–3 wks) | The mockup becomes the app | Tauri app from the approved layout: onboarding, sources with Run-all toggle, local destinations, exclusion editor + live preview, run view with the single confirmation dialog, history, settings incl. **light/dark/system theme**, "watch CLI run" | Everything from Phase 1 is possible in the GUI |
 | **2 — Vault + OneDrive + Google Drive** (~4–6 wks) | Native cloud mirroring with one-click sign-in | `rustash-vault` (keyring default + recovery passphrase, export). `rustash-auth` with shipped public client IDs (PKCE loopback + device code). OneDrive (AppFolder, upload sessions, quickXorHash, server-side trash moves, delta verify). Google Drive (`drive.file`, path↔id cache, resumable uploads, md5, server-side trash moves). Provider enable/disable end-to-end (hidden in UI, skipped in runs). Google consent screen in production + brand verification | 50k-file source mirrored to both clouds; a mid-run kill resumes cleanly; a re-run is a no-op; a fresh user can sign in without any setup |
@@ -941,7 +957,10 @@ Effort figures are rough focused-dev estimates, not commitments. **v1 = Phases 0
 | **Engine bug deletes data** | Critical | Trash folder by default (30 days), deletion limit with confirmation, empty-source hard guard, `.rustash-job` marker, mandatory first-run preview, property + idempotence tests, trash moves last and re-validated per file |
 | **iCloud web path breaks** (Apple changes auth/endpoints; rclone needs a fix) | High: iCloud targets stop working until an update ships | Pinned + slim rclone, quick update pipeline (bump tag, release); live pre-release tests; clear in-app status. Windows fallback documented: add the iCloud for Windows folder as a Local target |
 | **iCloud needs 2FA re-verification about monthly** | Medium: unattended iCloud backups stop until the user acts | Expiry countdown, notifications, exit 3 with a clear message, one-click re-verify. Set expectations in onboarding |
-| **iCloud blocked by ADP** or "Access iCloud Data on the Web" off | Medium: iCloud unusable for those users (not Athy: ADP is off, D10) | Detect at sign-in, explain plainly, never suggest weakening security silently; the user decides |
+| **iCloud blocked by ADP** or "Access iCloud Data on the Web" off | Medium: iCloud unusable for those users (not Athy: ADP is off, D10; web access had to be switched on during the spike) | Drive probe at sign-in; map `requestPCS` 412 "User has not disabled iCloud DRS" to "Turn on Access iCloud Data on the Web"; explain plainly, never suggest weakening security silently; the user decides |
+| Stale iCloud session after an account change (cached `pcsRequired`, `requestPCS` 421) | Medium: iCloud fails until re-sign-in | *Re-verify* discards the session and clears the sidecar cache; map 421 from `requestPCS` to "sign in again" |
+| **iCloud is slow** (≈2.3 MiB/s per stream; mkdir/move ≈10 s each) | Medium: first backups and large deletes take long; runs may look hung | Directory cache + one-time tree creation, parallel transfers and trash moves, directory-level trash moves, separate progress for metadata phases, honest ETAs |
+| Case-only name collisions on case-insensitive iCloud from a Linux source | Low–Medium: one of the colliding files is not backed up | Planner detects and reports collisions (§5.7, §9.4 item 7); preview lists them |
 | Apple account security heuristics (repeated sign-ins from a new client) | Low–Medium | Reuse the trust token, never sign in more often than needed, back off on auth errors |
 | Google production/brand verification needs a homepage, privacy policy, domain | Medium: blocks sharing Drive support | Phase 0 task (D11): GitHub Pages site on Athy's domain + Search Console domain verification; publisher name "Rustash" |
 | `drive.file` + client ID change ⇒ uploads invisible | Medium | Client ID frozen for the app's lifetime; verify warns before re-uploading |

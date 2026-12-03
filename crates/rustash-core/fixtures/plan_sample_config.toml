@@ -1,0 +1,57 @@
+# Rustash configuration — safe to edit by hand; the app preserves comments.
+version = 1
+
+[settings]
+theme              = "system"       # system | light | dark
+compare            = "size-mtime"   # or "checksum"
+mtime_tolerance_s  = 2
+concurrency        = 4
+symlinks           = "skip"         # skip | copy-link | follow
+
+[settings.safety]
+max_delete_percent   = 25           # deletion limit (D5) — ask once per run when exceeded
+max_delete_count     = 1000
+trash_retention_days = 30           # D1
+deletion_mode        = "trash"      # trash | permanent (advanced)
+
+# Global provider switches (D3). When false, the provider is hidden everywhere
+# except this toggle in Settings, and its existing targets are skipped (see §7.4).
+# One account per provider (D6): sign-in state/tokens live only in the vault.
+[providers.icloud]
+enabled = true
+
+[providers.gdrive]
+enabled = true
+
+[providers.onedrive]
+enabled = false
+
+[defaults.exclude]
+exclude_junk = true
+patterns     = ["*.tmp", "~$*"]
+
+[[sources]]
+id                  = "src_01JE8R2K"
+name                = "Documents"
+path                = "/home/athy/Documents"
+include_in_run_all  = true          # D9 — the only per-source on/off concept
+
+  [sources.exclude]
+  folders    = ["node_modules", ".venv", "Archive/Old"]
+  extensions = ["iso"]
+  patterns   = ["*.log", "!keep.log"]
+
+  [[sources.targets]]
+  id   = "tgt_01JE8R7A"
+  kind = "local"
+  path = "/run/media/athy/Backup/Documents"
+
+  [[sources.targets]]
+  id   = "tgt_01JE8R7B"
+  kind = "icloud"
+  path = "Rustash/Documents"        # relative to iCloud Drive root
+
+  [[sources.targets]]
+  id   = "tgt_01JE8R7C"
+  kind = "onedrive"                 # provider disabled → kept, skipped, flagged
+  path = "Documents"                # relative to Apps/Rustash/

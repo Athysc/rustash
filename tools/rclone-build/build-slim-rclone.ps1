@@ -1,0 +1,76 @@
+<#
+.SYNOPSIS
+  Build the slim rclone sidecar (local + iclouddrive backends only) from the
+  pinned upstream tag. Windows counterpart of build-slim-rclone.sh (plan §9.4).
+
+.EXAMPLE
+  pwsh tools/rclone-build/build-slim-rclone.ps1 -Full
+.EXAMPLE
+  pwsh tools/rclone-build/build-slim-rclone.ps1 -Target linux-amd64
+
+  Needs git and Go (version per rclone's go.mod) on PATH, network on first run.
+#>
+[CmdletBinding()]
+param(
+    [string]$Target = "",   # GOOS-GOARCH, e.g. windows-amd64 (default: host)
+    [switch]$Full,          # also build full upstream rclone for a size comparison
+    [string]$OutDir = ""    # default: <repo>/target/rclone-slim
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$here = $PSScriptRoot
+$repo = (Resolve-Path (Join-Path $here '..\..')).Path
+$pin = @{}
+foreach ($line in Get-Content (Join-Path $here 'rclone-pin.env')) {
+    if ($line -match '^\s*([A-Z_]+)=(.+?)\s*$') { $pin[$Matches[1]] = $Matches[2] }
+}
+$tag = $pin['RCLONE_TAG']; $commit = $pin['RCLONE_COMMIT']
+if (-not $OutDir) { $OutDir = Join-Path $repo 'target\rclone-slim' }
+
+function Invoke-Native {
+    param([string]$Exe, [string[]]$ArgList)
+    & $Exe @ArgList
+    if ($LASTEXITCODE -ne 0) { throw "$Exe $($ArgList -join ' ') failed with exit code $LASTEXITCODE" }
+}
+
+if ($Target) {
+    $parts = $Target.Split('-', 2)
+    $env:GOOS = $parts[0]; $env:GOARCH = $parts[1]
+}
+$goos = (& go env GOOS).Trim(); $goarch = (& go env GOARCH).Trim()
+$ext = if ($goos -eq 'windows') { '.exe' } else { '' }
+
+$src = Join-Path $repo "target\rclone-build\rclone-$tag"
+if (-not (Test-Path (Join-Path $src '.git'))) {
+    New-Item -ItemType Directory -Force -Path (Split-Path $src) | Out-Null
+    Invoke-Native git @('-c', 'advice.detachedHead=false', 'clone', '--quiet', '--depth', '1',
+        '--branch', $tag, 'https://github.com/rclone/rclone.git', $src)
+}
+$actual = (& git -C $src rev-parse HEAD).Trim()
+if ($actual -ne $commit) { throw "$tag resolved to $actual, expected $commit (pin mismatch)" }
+
+$slimDir = Join-Path $src 'rustash\slim'
+New-Item -ItemType Directory -Force -Path $slimDir, $OutDir | Out-Null
+Copy-Item (Join-Path $here 'slim\main.go') (Join-Path $slimDir 'main.go') -Force
+
+$env:CGO_ENABLED = '0'
+$ldBase = '-s -X github.com/rclone/rclone/fs.Version'
+$slimOut = Join-Path $OutDir "rustash-rclone-$goos-$goarch$ext"
+Write-Host "Building slim rclone $tag for $goos/$goarch ..."
+Push-Location $src
+try {
+    Invoke-Native go @('build', '-trimpath', '-ldflags', "$ldBase=$tag-rustash-slim", '-o', $slimOut, './rustash/slim')
+    $slimSize = (Get-Item $slimOut).Length
+    Write-Host ("slim: {0}  {1} bytes ({2:N1} MiB)" -f $slimOut, $slimSize, ($slimSize / 1MB))
+    if ($Full) {
+        $fullOut = Join-Path $OutDir "rclone-full-$goos-$goarch$ext"
+        Write-Host "Building full rclone $tag for $goos/$goarch (comparison only) ..."
+        Invoke-Native go @('build', '-trimpath', '-ldflags', "$ldBase=$tag", '-o', $fullOut, '.')
+        $fullSize = (Get-Item $fullOut).Length
+        Write-Host ("full: {0}  {1} bytes ({2:N1} MiB)" -f $fullOut, $fullSize, ($fullSize / 1MB))
+        Write-Host ("slim is {0:N0}% of full" -f (100 * $slimSize / $fullSize))
+    }
+} finally {
+    Pop-Location
+}

@@ -1,0 +1,93 @@
+name: rclone sidecar (slim build + harness selftest)
+
+# Builds the slim rclone (local + iclouddrive backends only) from the tag
+# pinned in tools/rclone-build/rclone-pin.env, records its size, and runs the
+# spike harness selftest against it (rcd lifecycle, encrypted private config,
+# rc auth, operations) with a local remote. No Apple account is used in CI.
+# Plan §9.4 and §12.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/rclone-build/**"
+      - "spike/icloud/**"
+      - ".github/workflows/rclone-sidecar.yml"
+  pull_request:
+    paths:
+      - "tools/rclone-build/**"
+      - "spike/icloud/**"
+      - ".github/workflows/rclone-sidecar.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  slim-rclone:
+    name: Slim rclone (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27"
+          cache: false
+
+      - name: Cache rclone source and Go modules (keyed by pinned tag)
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/rclone-build
+            ~/go/pkg/mod
+          key: rclone-${{ runner.os }}-${{ hashFiles('tools/rclone-build/rclone-pin.env', 'tools/rclone-build/slim/main.go') }}
+
+      - name: Build slim + full (Linux)
+        if: runner.os == 'Linux'
+        run: tools/rclone-build/build-slim-rclone.sh --full | tee build.log
+
+      - name: Build slim + full (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/rclone-build/build-slim-rclone.ps1 -Full | Tee-Object -FilePath build.log
+
+      - name: Size summary
+        shell: bash
+        run: |
+          echo "### rclone sidecar size (${{ runner.os }})" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^(slim|full):|of full' build.log >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Harness selftest against the slim sidecar (local remote)
+        shell: bash
+        run: cargo run --locked -p rustash-icloud-spike -- --state-dir "$RUNNER_TEMP/spike-state" selftest
+
+      - name: Third-party licence report (go-licenses)
+        # TODO(phase-3): turn into THIRD-PARTY-NOTICES and make it blocking.
+        continue-on-error: true
+        shell: bash
+        run: |
+          go install github.com/google/go-licenses@latest
+          source tools/rclone-build/rclone-pin.env
+          cd "target/rclone-build/rclone-$RCLONE_TAG"
+          "$(go env GOPATH)/bin/go-licenses" report ./rustash/slim > "$GITHUB_WORKSPACE/target/rclone-slim/go-licenses.csv"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rustash-rclone-${{ runner.os }}
+          path: |
+            target/rclone-slim/rustash-rclone-*
+            target/rclone-slim/go-licenses.csv
+          if-no-files-found: error

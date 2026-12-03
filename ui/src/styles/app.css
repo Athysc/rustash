@@ -1,0 +1,16 @@
+/* App-only overrides on top of the mockup styles. */
+
+/* The mockup draws a floating window on a backdrop; the app IS the window. */
+body { display: block; background: var(--bg); }
+.window {
+  width: 100vw;
+  height: 100vh;
+  border-radius: 0;
+  box-shadow: none;
+  grid-template-rows: 1fr;
+}
+/* No floating "Mockup notes" button in the app, so no extra sidebar padding. */
+.sidebar { padding-bottom: 10px; }
+/* Views that arrive in Phase 1b. */
+.nav-item:disabled { opacity: .5; cursor: default; }
+.nav-item:disabled:hover { background: none; color: var(--text-2); }

@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rustash: one-way mirror backups for Windows and Linux</title>
+  <meta name="description" content="Rustash is a free desktop app for Windows and Linux that mirrors your folders to local drives, iCloud Drive, Google Drive and OneDrive.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="wrap">
+      <img src="favicon.svg" alt="">
+      <a class="name" href="./">Rustash</a>
+      <nav aria-label="Site">
+        <a href="./" aria-current="page">Home</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms</a>
+        <a href="https://github.com/Athysc/rustash">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="hero">
+      <span class="badge">In development</span>
+      <h1>Rustash keeps a mirror of your folders, wherever you want it.</h1>
+      <p class="lead">Rustash is a free desktop app for Windows and Linux. Pick the folders you care about, pick where their copies go, and Rustash keeps each copy an exact one-way mirror: on an external drive, in iCloud Drive, in Google Drive or in OneDrive.</p>
+    </section>
+
+    <div class="grid">
+      <div class="card"><h3>Your folders, your destinations</h3><p>Each folder can mirror to any mix of local drives and cloud services. Exclude files, folders, extensions or patterns per folder, with a live preview.</p></div>
+      <div class="card"><h3>Careful with deletions</h3><p>Files you delete are moved to a trash folder at the destination and kept for 30 days. If a run would delete more than your limit, Rustash asks first.</p></div>
+      <div class="card"><h3>Works from the terminal too</h3><p>Every backup can run from PowerShell, bash or fish, with clear progress, a summary and exit codes for your own scripts and schedulers.</p></div>
+      <div class="card"><h3>No account with us</h3><p>Rustash runs entirely on your computer. There are no Rustash servers, no telemetry and no sign-up. You sign in directly with Google, Microsoft or Apple.</p></div>
+    </div>
+
+    <section>
+      <h2>How Rustash uses your cloud accounts</h2>
+      <ul>
+        <li><b>Google Drive:</b> Rustash asks only for access to files it creates (the <code>drive.file</code> permission). It cannot see the rest of your Drive.</li>
+        <li><b>OneDrive:</b> Rustash asks only for its own app folder (<code>Apps/Rustash</code>). It cannot see the rest of your OneDrive.</li>
+        <li><b>iCloud Drive:</b> you sign in with your Apple ID and a two-factor code inside the app. Rustash stores the resulting session encrypted on your computer.</li>
+      </ul>
+      <p>Sign-in tokens never leave your computer except to talk to the provider that issued them. Details are in the <a href="privacy.html">privacy policy</a>.</p>
+    </section>
+
+    <section style="margin:32px 0 56px">
+      <h2>Status</h2>
+      <p>Rustash is under active development and not yet released. The source code will be published on <a href="https://github.com/Athysc/rustash">GitHub</a> under the MIT or Apache-2.0 licence.</p>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <span>Rustash · free software, MIT OR Apache-2.0</span>
+      <a href="privacy.html">Privacy policy</a>
+      <a href="terms.html">Terms of use</a>
+      <a href="mailto:support@rustash.example">support@rustash.example</a>
+    </div>
+  </footer>
+</body>
+</html>
