@@ -3,15 +3,20 @@
 //! All behaviour lives here and in the backend crates; the CLI (`rustash`)
 //! and the GUI (`rustash-gui`) are thin adapters (implementation_plan.md §4.1).
 //!
-//! Phase 0 contents: the `config.toml` schema with validation, platform
-//! paths, and the exit-code model shared by every front-end. The scanner,
-//! exclusion matcher, planner, guards, executor and state DB arrive in
-//! Phase 1 (TODO(phase-1)).
+//! Pipeline (plan §5.2): [`scan`] → [`plan`] → guards ([`guard`]) → one
+//! confirmation per run → [`exec`], orchestrated by [`engine`], recorded in
+//! [`state`]. Destinations implement [`backend::Backend`].
 
+pub mod backend;
+pub mod cancel;
 pub mod config;
+pub mod config_edit;
+pub mod exclude;
 pub mod exit;
 pub mod model;
+pub mod names;
 pub mod paths;
+pub mod providers;
 
 pub use config::{Config, ConfigError, ConfigIssue};
 pub use exit::ExitCode;
