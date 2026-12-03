@@ -21,7 +21,7 @@ Nothing backs up files yet. What exists:
 | `rustash` CLI | Full planned command surface in `--help`. Working: `--version`, `config path`, `config validate`, `completions`. Everything else exits 2 with "not implemented yet (planned for Phase N)" |
 | `rustash-gui` | Tauri 2 + Vite + TypeScript. Shows the approved shell (sidebar + empty dashboard, light/dark from the system) |
 | iCloud spike | Slim rclone build (18.5 MiB vs 81.8 MiB full) and a harness for the live Apple ID + 2FA test: [`spike/icloud/README.md`](spike/icloud/README.md) |
-| Website | `site/`: homepage, privacy policy, terms for GitHub Pages ([`site/README.md`](site/README.md)) |
+| Website | `site/`: homepage, privacy policy, terms, served at <https://static.scdevspace.com/rustash/> from Athy's VPS ([`docs/site-deploy.md`](docs/site-deploy.md)) |
 | OAuth | Registration steps: [`docs/oauth-runbook.md`](docs/oauth-runbook.md) |
 
 ## Repository layout
@@ -40,9 +40,9 @@ ui/                     frontend (Vite + TypeScript, no framework); styles copie
 mockup/                 approved clickable mockup (reference, do not edit)
 tools/rclone-build/     pinned slim rclone build (local + iclouddrive only)
 spike/icloud/           Phase 0 iCloud spike: harness + run instructions
-site/                   GitHub Pages website
-docs/                   runbooks
-.github/workflows/      ci.yml, rclone-sidecar.yml, pages.yml
+site/                   static website (deployed to the VPS under /rustash/)
+docs/                   runbooks (OAuth registration, site deploy)
+.github/workflows/      ci.yml, rclone-sidecar.yml
 ```
 
 ## Building

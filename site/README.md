@@ -1,18 +1,28 @@
-# Rustash website (GitHub Pages)
+# Rustash website
 
 Static homepage, privacy policy and terms for Google / Microsoft brand
 verification (decision D11, plan §9.3). Plain HTML + CSS, no build step.
-Deployed by `.github/workflows/pages.yml`.
 
-## Placeholders to replace before publishing
+Hosted on Athy's VPS as static files:
 
-The GitHub links point at https://github.com/Athysc/rustash.
+| Page | URL |
+|---|---|
+| Homepage | https://static.scdevspace.com/rustash/ |
+| Privacy policy | https://static.scdevspace.com/rustash/privacy.html |
+| Terms of use | https://static.scdevspace.com/rustash/terms.html |
 
-| Placeholder | Where | Replace with |
-|---|---|---|
-| `rustash.example` | `support@` / `privacy@` addresses in all three pages | Athy's domain (and working mailboxes or forwarding on it) |
+Contact address on all pages: `athy.scdev@gmail.com`. GitHub links point at
+https://github.com/Athysc/rustash.
 
-Find them all with: `grep -rn "rustash.example" site docs`
+Deploy: see [`docs/site-deploy.md`](../docs/site-deploy.md) (nginx / Caddy, rsync,
+Google brand-verification checklist).
+
+## Rules for editing
+
+- The site is served under the `/rustash/` sub-path. Use **relative** links and
+  asset paths only (`privacy.html`, `style.css`, `./`). Never start a path with `/`.
+- Each page carries a `<link rel="canonical">` with its full public URL; keep it in
+  sync if a page is renamed.
 
 ## Before publishing
 
@@ -21,13 +31,9 @@ Find them all with: `grep -rn "rustash.example" site docs`
   Re-read it against the shipped app before each release and bump "Last updated".
 - These pages are a plain-language draft, not legal advice.
 
-## Setup (once)
+Preview locally under the same sub-path as production:
 
-1. Push the repo to GitHub. Settings → Pages → Build and deployment → Source: **GitHub Actions**.
-2. Run the "Website (GitHub Pages)" workflow (or push a change under `site/`).
-3. Settings → Pages → Custom domain: enter the domain, then add the DNS records GitHub shows
-   (apex: `A`/`AAAA` records to GitHub Pages; `www`: `CNAME` to `<owner>.github.io`). Enable **Enforce HTTPS**.
-4. Verify the domain in GitHub (Settings → Pages → verified domains) to prevent takeover.
-5. Verify the same domain in Google Search Console (see `docs/oauth-runbook.md`).
-
-Preview locally: `python3 -m http.server -d site 8000`, then open http://localhost:8000.
+```sh
+tmp=$(mktemp -d) && ln -s "$PWD/site" "$tmp/rustash" && python3 -m http.server -d "$tmp" 8000
+# open http://localhost:8000/rustash/
+```

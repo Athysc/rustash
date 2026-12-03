@@ -7,17 +7,31 @@ The resulting **client IDs are not secrets**; they go into
 
 > Consoles change their menus often. Anything marked **(verify in console)** is
 > my best understanding as of 2026-12 and should be checked on screen.
-> Placeholder domain below: `rustash.example`. Replace it with the real domain
-> everywhere (see `site/README.md`).
+> Website: `site/` hosted on Athy's VPS at `https://static.scdevspace.com/rustash/`
+> (decision D11; deploy steps in [`site-deploy.md`](site-deploy.md)). Authorized domain
+> for Google: `scdevspace.com`. Public contact: `athy.scdev@gmail.com`.
+
+### What needs what (order of work)
+
+| Step | Needs the pages live? |
+|---|---|
+| Search Console: verify `scdevspace.com` as a Domain property (DNS `TXT`) | No. DNS only; can be done first |
+| Google Cloud project, consent screen in **Testing**, Desktop client, test users | No. Testing mode works with no homepage or privacy URL reachable |
+| Google brand verification / **Publish app** (In production) | **Yes**: homepage + privacy policy must load over HTTPS without login |
+| Microsoft app registration | No. URLs are optional fields |
+| Microsoft publisher-domain verification (optional) | Yes: `.well-known` file at the domain root (§3.5) |
+
+Status 2026-12-03: Google Desktop client created (Testing mode); Microsoft registration pending.
 
 ## 0. Prerequisites
 
-- [ ] Domain chosen and DNS access available.
-- [ ] `site/` published on GitHub Pages under that domain, with HTTPS, and these URLs load:
-  - `https://rustash.example/` (homepage)
-  - `https://rustash.example/privacy.html`
-  - `https://rustash.example/terms.html`
-- [ ] A support mailbox on the domain (e.g. `support@rustash.example`) that you read.
+- [x] Domain `scdevspace.com` with DNS access.
+- [ ] Before brand verification / publishing only: `site/` deployed to the VPS with HTTPS
+      (see `site-deploy.md`), and these URLs load without login:
+  - `https://static.scdevspace.com/rustash/` (homepage)
+  - `https://static.scdevspace.com/rustash/privacy.html`
+  - `https://static.scdevspace.com/rustash/terms.html`
+- [x] Support mailbox that you read: `athy.scdev@gmail.com`.
 - [ ] A 120×120 px PNG logo (export `src-tauri/icons/icon.svg`, e.g.
       `rsvg-convert -w 120 -h 120 src-tauri/icons/icon.svg -o logo-120.png`).
 
@@ -27,7 +41,8 @@ Google brand verification requires that the domains on the consent screen are
 verified **by an account that is Owner or Editor of the Cloud project**.
 
 1. Open <https://search.google.com/search-console> with the Google account you will use for the Cloud project.
-2. Add property → **Domain** → `rustash.example`.
+2. Add property → **Domain** → `scdevspace.com` (the whole domain, so `static.scdevspace.com`
+   is covered). A Domain property is verified by DNS only, so this can be done before the pages exist.
 3. Add the `TXT` record it shows (`google-site-verification=...`) at your DNS provider. Wait for DNS, click **Verify**.
 4. Keep the TXT record permanently; removing it un-verifies the domain.
 
@@ -45,12 +60,13 @@ Google's console calls the consent-screen area **Google Auth Platform**
 ### 2.2 Branding (consent screen)
 Google Auth Platform → **Branding**:
 - App name: **Rustash** (must match the homepage and the publisher name, D11)
-- User support email: `support@rustash.example`
+- User support email: `athy.scdev@gmail.com`
 - App logo: the 120×120 PNG (uploading a logo is what triggers brand verification)
-- Application home page: `https://rustash.example/`
-- Privacy policy: `https://rustash.example/privacy.html`
-- Terms of service: `https://rustash.example/terms.html`
-- Authorized domains: `rustash.example`
+- Application home page: `https://static.scdevspace.com/rustash/`
+- Privacy policy: `https://static.scdevspace.com/rustash/privacy.html`
+- Terms of service: `https://static.scdevspace.com/rustash/terms.html`
+- Authorized domains: `scdevspace.com`
+- (In Testing mode these fields can stay empty; fill them before submitting for verification.)
 - Developer contact email: your address
 
 ### 2.3 Audience
@@ -77,6 +93,7 @@ Google Auth Platform → **Branding**:
    allowed device-flow scope list **(verify in console / Google's device-flow docs before relying on it)**.
 
 ### 2.6 Brand verification
+0. Deploy the site first and run the checklist in [`site-deploy.md`](site-deploy.md) §5.
 1. Google Auth Platform → **Verification Center** (or the Branding page) → submit for verification.
 2. Expect questions by email to the developer contact; reviews of non-sensitive-scope apps typically
    take a few business days **(verify; no SLA)**.
@@ -114,14 +131,14 @@ Microsoft Graph → **Delegated**:
 No admin consent is needed for personal accounts. Remove any other default permission you did not add on purpose.
 
 ### 3.5 Branding & properties
-- Home page URL: `https://rustash.example/`
-- Terms of service URL: `https://rustash.example/terms.html`
-- Privacy statement URL: `https://rustash.example/privacy.html`
+- Home page URL: `https://static.scdevspace.com/rustash/`
+- Terms of service URL: `https://static.scdevspace.com/rustash/terms.html`
+- Privacy statement URL: `https://static.scdevspace.com/rustash/privacy.html`
 - Logo: the same icon.
-- **Publisher domain**: verify `rustash.example`. Entra asks you to host
-  `https://rustash.example/.well-known/microsoft-identity-association.json` containing the
-  application ID. Add that file under `site/.well-known/`, deploy, then click Verify.
-  Check the URL actually serves after deployment (dot-folders on GitHub Pages: **verify**).
+- **Publisher domain** (optional): verify `static.scdevspace.com` (or `scdevspace.com`). Entra asks you to host
+  `https://static.scdevspace.com/.well-known/microsoft-identity-association.json` containing the
+  application ID. This lives at the **domain root**, not under `/rustash/`, so it is **not** part
+  of `site/`: put it directly in the VPS web root (see `site-deploy.md` §4), then click Verify.
 - Publisher verification (blue "verified" badge, needs a Microsoft Partner account) is **not** needed for personal accounts in v1.
 
 ### 3.6 Record the values
