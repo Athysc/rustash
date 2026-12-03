@@ -1,7 +1,7 @@
 // Sidebar and the first-run dashboard, ported from the approved mockup.
 // Navigation and every feature view arrive in Phase 1b; until then the
 // non-dashboard items are visibly disabled instead of pretending to work.
-import { icon, type IconName } from "../ui/icons";
+import { brandMark, icon, type IconName } from "../ui/icons";
 import type { AppInfo } from "../services/ipc";
 
 const esc = (s: string): string =>
@@ -16,7 +16,7 @@ export function renderSidebar(el: HTMLElement, info: AppInfo): void {
   const platform = info.platform === "windows" ? "Windows" : info.platform === "linux" ? "Linux" : info.platform;
   el.innerHTML = `
     <div class="brand">
-      <div class="brand-mark">${icon("logo", 18)}</div>
+      <div class="brand-mark">${brandMark()}</div>
       <div><div class="brand-name">Rustash</div><div class="brand-sub">One-way mirror backups</div></div>
     </div>
     ${navItem("Dashboard", "home", true)}

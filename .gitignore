@@ -57,3 +57,7 @@ client_secret*.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# --- Python (design/logo/build.py) ---
+__pycache__/
+*.pyc
