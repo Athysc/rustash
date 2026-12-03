@@ -19,8 +19,11 @@ function acct(kind: AccountView["kind"], state: AccountView["state"]): AccountVi
     quotaTotal: null,
     quotaAt: null,
     lastError: null,
+    trust: null,
   };
 }
+
+const off = () => ({ on: false, id: "", path: "" });
 
 function draft(over: Partial<Draft> = {}): Draft {
   return {
@@ -30,8 +33,7 @@ function draft(over: Partial<Draft> = {}): Draft {
     include: true,
     locals: [],
     localOn: false,
-    clouds: { gdrive: { on: false, id: "", path: "" }, onedrive: { on: false, id: "", path: "" } },
-    kept: [],
+    clouds: { icloud: off(), gdrive: off(), onedrive: off() },
     ex: newSourceDraft(),
     pathInfo: null,
     localInfo: {},
@@ -44,7 +46,7 @@ beforeEach(() => {
   S.snap = { providers: { icloud: true, gdrive: true, onedrive: false }, sources: [] } as unknown as Snapshot;
   S.accounts = {
     vault: { exists: true, unlocked: true, keyringSlot: true, passphraseSlot: false, keyringAvailable: true, keyringHasKey: true, keyringName: "Secret Service", error: null },
-    accounts: [acct("gdrive", "signed_in"), acct("onedrive", "signed_out"), acct("icloud", "not_available")],
+    accounts: [acct("gdrive", "signed_in"), acct("onedrive", "signed_out"), acct("icloud", "signed_out")],
   };
 });
 
@@ -57,10 +59,19 @@ describe("cloud destinations", () => {
     expect(cloudPathError("a/../b")).toMatch(/\.\./);
   });
 
-  it("runs Google Drive and OneDrive when enabled; iCloud waits for Phase 3", () => {
+  it("runs every enabled cloud provider, iCloud included", () => {
     const t = (kind: TargetDto["kind"]): TargetDto => ({ id: kind, kind, path: "x" });
     const kinds = runnableTargets({ targets: [t("local"), t("gdrive"), t("onedrive"), t("icloud")] }).map((x) => x.kind);
-    expect(kinds).toEqual(["local", "gdrive"]); // onedrive is switched off in this snapshot
+    expect(kinds).toEqual(["local", "gdrive", "icloud"]); // onedrive is switched off in this snapshot
+  });
+
+  it("an iCloud destination validates and warns until signed in", () => {
+    const d = draft({ clouds: { icloud: { on: true, id: "", path: "Rustash/Docs" }, gdrive: off(), onedrive: off() } });
+    const v = validate(d);
+    expect(v.errors).toEqual([]);
+    expect(v.warnings.join()).toMatch(/iCloud Drive is not signed in/);
+    S.accounts!.accounts[2] = acct("icloud", "needs_reauth");
+    expect(validate(d).warnings.join()).toMatch(/iCloud Drive needs you to sign in again|re-verify/);
   });
 
   it("knows who is signed in", () => {
@@ -72,22 +83,22 @@ describe("cloud destinations", () => {
 
   it("a cloud destination counts as a destination and its path is checked", () => {
     expect(validate(draft()).errors).toContain("Select at least one destination");
-    const ok = draft({ clouds: { gdrive: { on: true, id: "", path: "Rustash/Docs" }, onedrive: { on: false, id: "", path: "" } } });
+    const ok = draft({ clouds: { icloud: off(), gdrive: { on: true, id: "", path: "Rustash/Docs" }, onedrive: { on: false, id: "", path: "" } } });
     expect(validate(ok).errors).toEqual([]);
-    const bad = draft({ clouds: { gdrive: { on: true, id: "", path: "../up" }, onedrive: { on: false, id: "", path: "" } } });
+    const bad = draft({ clouds: { icloud: off(), gdrive: { on: true, id: "", path: "../up" }, onedrive: { on: false, id: "", path: "" } } });
     expect(validate(bad).errors.join()).toMatch(/Google Drive: The folder path cannot contain/);
   });
 
   it("warns when the account is not signed in", () => {
     S.snap = { providers: { icloud: true, gdrive: true, onedrive: true }, sources: [] } as unknown as Snapshot;
-    const d = draft({ clouds: { gdrive: { on: false, id: "", path: "" }, onedrive: { on: true, id: "", path: "Docs" } } });
+    const d = draft({ clouds: { icloud: off(), gdrive: { on: false, id: "", path: "" }, onedrive: { on: true, id: "", path: "Docs" } } });
     const v = validate(d);
     expect(v.errors).toEqual([]);
     expect(v.warnings.join()).toMatch(/OneDrive is not signed in/);
   });
 
   it("a disabled provider's destination does not count", () => {
-    const d = draft({ clouds: { gdrive: { on: false, id: "", path: "" }, onedrive: { on: true, id: "", path: "Docs" } } });
+    const d = draft({ clouds: { icloud: off(), gdrive: { on: false, id: "", path: "" }, onedrive: { on: true, id: "", path: "Docs" } } });
     expect(validate(d).errors).toContain("Select at least one destination");
   });
 });

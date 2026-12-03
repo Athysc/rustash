@@ -10,11 +10,13 @@
 use crate::service::{Ctx, GResult, GuiError};
 use rustash_auth::{AuthError, BrowserSignIn, Provider};
 use rustash_backends::Cloud;
-use rustash_backends::cloud::icloud::ICloudOptions;
+use rustash_backends::cloud::icloud::{self, ICloudOptions};
 use rustash_backends::cloud::{CloudOptions, Tuning, accounts, kind_of, provider_of};
 use rustash_core::cancel::Cancel;
 use rustash_core::config::Config;
 use rustash_core::model::TargetKind;
+use rustash_rclone::TrustStatus;
+use rustash_rclone::signin::Step;
 use rustash_vault::{KdfParams, SecretString, VaultError};
 use serde::Serialize;
 use std::path::Path;
@@ -82,6 +84,8 @@ pub struct AccountView {
     pub quota_total: Option<u64>,
     pub quota_at: Option<String>,
     pub last_error: Option<String>,
+    /// iCloud: the ~30-day trust-token countdown.
+    pub trust: Option<TrustStatus>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,14 +108,21 @@ pub fn view(ctx: &Ctx, cloud: &Cloud, config: Option<&Config>) -> AccountsView {
                     Ok(_) => (true, None),
                     Err(e) => (false, Some(e.to_string())),
                 },
-                None => (false, Some("iCloud Drive arrives in Phase 3".into())),
+                // iCloud needs the bundled helper (or a test rc server).
+                None if cloud.opts.icloud.rc.is_some() || cloud.opts.icloud.binary.is_some() => (true, None),
+                None => match rustash_rclone::locate::find_sidecar() {
+                    Ok(_) => (true, None),
+                    Err(s) => (false, Some(rustash_rclone::locate::missing_message(&s))),
+                },
             };
-            let state = match (kind, row) {
-                (TargetKind::Icloud, _) => "not_available",
-                (_, Some(r)) if r.needs_reauth => "needs_reauth",
-                (_, Some(_)) => "signed_in",
-                (_, None) => "signed_out",
+            let state = match row {
+                Some(r) if r.needs_reauth => "needs_reauth",
+                Some(_) => "signed_in",
+                None => "signed_out",
             };
+            let trust = (kind == TargetKind::Icloud)
+                .then(|| row.and_then(|r| icloud::trust_status(r, std::time::SystemTime::now())))
+                .flatten();
             AccountView {
                 kind,
                 name: kind.display_name(),
@@ -126,6 +137,7 @@ pub fn view(ctx: &Ctx, cloud: &Cloud, config: Option<&Config>) -> AccountsView {
                 quota_total: row.and_then(|r| r.quota_total),
                 quota_at: row.and_then(|r| r.quota_at.clone()),
                 last_error: row.and_then(|r| r.last_error.clone()),
+                trust,
             }
         })
         .collect();
@@ -145,7 +157,12 @@ pub fn view(ctx: &Ctx, cloud: &Cloud, config: Option<&Config>) -> AccountsView {
 }
 
 fn provider(kind: TargetKind) -> GResult<Provider> {
-    provider_of(kind).ok_or_else(|| GuiError(format!("{} sign-in arrives in Phase 3", kind.display_name())))
+    provider_of(kind).ok_or_else(|| {
+        GuiError(format!(
+            "{} uses its own sign-in (Apple ID and a two-factor code)",
+            kind.display_name()
+        ))
+    })
 }
 
 /// A sign-in waiting for the browser.
@@ -223,14 +240,226 @@ pub fn finish_sign_in(cloud: &Cloud, pending: PendingSignIn, timeout: std::time:
 }
 
 pub fn sign_out(cloud: &Cloud, kind: TargetKind) -> GResult<()> {
+    if kind == TargetKind::Icloud {
+        icloud::sign_out(cloud).map_err(GuiError)?;
+        return Ok(());
+    }
     accounts::sign_out(cloud, provider(kind)?).map_err(vault_message)?;
     Ok(())
 }
 
 /// Check the sign-in online and refresh the storage figures.
 pub fn refresh(cloud: &Cloud, kind: TargetKind) -> GResult<()> {
+    if kind == TargetKind::Icloud {
+        let res = icloud::check(cloud);
+        cloud.stop_icloud();
+        return res.map_err(|e| GuiError(e.to_string()));
+    }
     accounts::refresh(cloud, provider(kind)?).map_err(|e| GuiError(e.to_string()))?;
     Ok(())
+}
+
+// ---------------------------------------------------------------- iCloud
+
+/// What the iCloud dialog shows next. Never carries a secret.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase", tag = "step")]
+pub enum ICloudStep {
+    /// Enter a code (`sms`: sent by text message).
+    Code {
+        sms: bool,
+        prompt: String,
+        error: Option<String>,
+    },
+    /// Choose the phone for the SMS code.
+    ChoosePhone {
+        options: Vec<rustash_rclone::signin::PhoneOption>,
+        prompt: String,
+    },
+    /// Anything rclone asks that this version does not know.
+    Question { prompt: String },
+    /// Signed in, and iCloud Drive answered.
+    Connected {
+        account: String,
+        trust: Option<TrustStatus>,
+    },
+}
+
+/// A failed step: a known problem gets its own code for the UI.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ICloudFailure {
+    /// `web_access_off`, `stale_session`, `trust_expired`, `advanced_data_protection`,
+    /// `wrong_password`, `wrong_code`, `not_signed_in`, or `null`.
+    pub problem: Option<rustash_rclone::Problem>,
+    pub title: String,
+    pub message: String,
+    /// The flow can continue (wrong code: try again).
+    pub retry: bool,
+}
+
+/// The window's iCloud sign-in in progress.
+#[derive(Default)]
+pub struct ICloudFlows(Mutex<Option<icloud::Flow>>);
+
+fn to_step(o: icloud::Outcome, flows: &ICloudFlows) -> ICloudStep {
+    let mut g = flows.0.lock().unwrap_or_else(|e| e.into_inner());
+    match o {
+        icloud::Outcome::Connected(row) => {
+            *g = None;
+            ICloudStep::Connected {
+                trust: icloud::trust_status(&row, std::time::SystemTime::now()),
+                account: row.account,
+            }
+        }
+        icloud::Outcome::Ask(flow) => {
+            let step = match flow.step().clone() {
+                Step::Code { sms, prompt, error } => ICloudStep::Code { sms, prompt, error },
+                Step::ChoosePhone { options, prompt, .. } => ICloudStep::ChoosePhone { options, prompt },
+                Step::Question { prompt, .. } => ICloudStep::Question { prompt },
+                Step::Done => ICloudStep::Question { prompt: String::new() },
+            };
+            *g = Some(flow);
+            step
+        }
+    }
+}
+
+fn failure(e: &rustash_rclone::signin::SignInError) -> ICloudFailure {
+    let problem = e.problem();
+    ICloudFailure {
+        problem,
+        title: problem.map_or("iCloud sign-in failed", |p| p.summary()).to_owned(),
+        message: e.explain(),
+        retry: problem == Some(rustash_rclone::Problem::WrongCode),
+    }
+}
+
+/// Result of an iCloud step for the UI (`Err` is a [`ICloudFailure`]).
+pub type ICloudResult = Result<ICloudStep, ICloudFailure>;
+
+fn icloud_enabled(config: Option<&Config>) -> Result<(), ICloudFailure> {
+    if config.is_some_and(|c| !c.providers.is_enabled(TargetKind::Icloud)) {
+        return Err(ICloudFailure {
+            problem: None,
+            title: "iCloud Drive is switched off".into(),
+            message: "Turn iCloud Drive on in Settings first.".into(),
+            retry: false,
+        });
+    }
+    Ok(())
+}
+
+/// Step 1: Apple ID + password. The password goes straight to the local
+/// sidecar and is not kept here.
+pub fn icloud_begin(
+    cloud: &Cloud,
+    flows: &ICloudFlows,
+    config: Option<&Config>,
+    apple_id: &str,
+    password: String,
+) -> ICloudResult {
+    icloud_enabled(config)?;
+    let password = zeroize::Zeroizing::new(password);
+    let res = icloud::begin_sign_in(cloud, apple_id, &password);
+    finish_round(cloud, flows, res)
+}
+
+/// Re-verify with the saved session (Apple sends a new code).
+pub fn icloud_reverify(cloud: &Cloud, flows: &ICloudFlows, config: Option<&Config>) -> ICloudResult {
+    icloud_enabled(config)?;
+    let res = icloud::begin_reverify(cloud);
+    finish_round(cloud, flows, res)
+}
+
+/// Answer the pending question (code, `sms`, phone value).
+pub fn icloud_answer(cloud: &Cloud, flows: &ICloudFlows, answer: &str) -> ICloudResult {
+    let flow = flows
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(ICloudFailure {
+            problem: None,
+            title: "No sign-in in progress".into(),
+            message: "Start the iCloud sign-in again.".into(),
+            retry: false,
+        })?;
+    let res = icloud::answer(cloud, &flow, answer);
+    finish_round(cloud, flows, res)
+}
+
+fn finish_round(
+    cloud: &Cloud,
+    flows: &ICloudFlows,
+    res: Result<icloud::Outcome, rustash_rclone::signin::SignInError>,
+) -> ICloudResult {
+    match res {
+        Ok(o) => {
+            let done = matches!(o, icloud::Outcome::Connected(_));
+            let step = to_step(o, flows);
+            if done {
+                cloud.stop_icloud();
+            }
+            Ok(step)
+        }
+        Err(e) => {
+            let f = failure(&e);
+            if !f.retry {
+                *flows.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                cloud.stop_icloud();
+            }
+            Err(f)
+        }
+    }
+}
+
+/// Close the dialog: forget the pending step and stop the sidecar.
+pub fn icloud_cancel(cloud: &Cloud, flows: &ICloudFlows) {
+    *flows.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    cloud.stop_icloud();
+}
+
+/// The reminder hook (§9.4 step 5): the dashboard banner and the desktop
+/// notification use it. `None` when nothing needs attention.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reminder {
+    pub kind: TargetKind,
+    /// `reverify_needed` or `expires_soon` / `due`.
+    pub level: &'static str,
+    pub title: String,
+    pub message: String,
+}
+
+pub fn icloud_reminder(ctx: &Ctx, config: Option<&Config>) -> Option<Reminder> {
+    if config.is_some_and(|c| !c.providers.is_enabled(TargetKind::Icloud)) {
+        return None;
+    }
+    let row = ctx.state().ok()?.account(icloud::PROVIDER).ok()??;
+    if row.needs_reauth {
+        return Some(Reminder {
+            kind: TargetKind::Icloud,
+            level: "reverify_needed",
+            title: "iCloud needs you to re-verify".into(),
+            message: format!(
+                "{}. iCloud destinations are skipped until you re-verify with a two-factor code.",
+                row.last_error.as_deref().unwrap_or("Apple asks for a new code")
+            ),
+        });
+    }
+    let t = icloud::trust_status(&row, std::time::SystemTime::now())?;
+    t.should_remind().then(|| Reminder {
+        kind: TargetKind::Icloud,
+        level: match t.state {
+            rustash_rclone::TrustState::Due => "due",
+            _ => "expires_soon",
+        },
+        title: format!("iCloud sign-in: {}", t.describe()),
+        message:
+            "Apple asks for a new two-factor code about every 30 days. Re-verify now so scripted backups keep working."
+                .into(),
+    })
 }
 
 /// Unlock with the recovery passphrase (the keyring did not).
@@ -370,7 +599,7 @@ mod tests {
         let v = view(&c, &cl, None);
         assert!(!v.vault.exists);
         assert!(v.accounts.iter().all(|a| a.state != "signed_in"));
-        assert_eq!(v.accounts[2].state, "not_available");
+        assert_eq!(v.accounts[2].state, "signed_out");
 
         for kind in [TargetKind::Onedrive, TargetKind::Gdrive] {
             let (pending, started) = begin_sign_in(&cl, kind, None).unwrap();
@@ -440,6 +669,92 @@ mod tests {
     }
 
     #[test]
+    fn icloud_dialog_flow_reverify_reminder_and_sign_out() {
+        use rustash_fakecloud::icloud::{FAKE_2FA_CODE, FAKE_APPLE_ID, FAKE_APPLE_PASSWORD, FakeICloud};
+        let d = tempfile::tempdir().unwrap();
+        let c = ctx(d.path());
+        let fake = FakeCloud::start();
+        let fi = FakeICloud::start(&d.path().join("drive"), None);
+        let cl = {
+            let mut o = cloud(&c, &fake, Arc::new(MemoryKeyStore::new())).opts.icloud.clone();
+            o.rc = Some(fi.endpoint().clone());
+            Cloud::new(CloudOptions {
+                vault_path: c.vault_path(),
+                state_db: c.state_db.clone(),
+                keystore: Arc::new(MemoryKeyStore::new()),
+                passphrase_command: None,
+                env_passphrase: false,
+                gdrive_client_id: None,
+                onedrive_client_id: None,
+                fake_base: Some(fake.base().to_owned()),
+                tuning: Tuning::for_tests(),
+                prompt: None,
+                icloud: o,
+            })
+        };
+        let flows = ICloudFlows::default();
+        assert!(view(&c, &cl, None).accounts[2].configured);
+
+        // Wrong password: a failure the dialog shows, not an error.
+        let f = icloud_begin(&cl, &flows, None, FAKE_APPLE_ID, "nope".into()).unwrap_err();
+        assert_eq!(f.problem, Some(rustash_rclone::Problem::WrongPassword));
+        assert!(!f.retry);
+
+        let s = icloud_begin(&cl, &flows, None, FAKE_APPLE_ID, FAKE_APPLE_PASSWORD.into()).unwrap();
+        assert!(matches!(s, ICloudStep::Code { sms: false, .. }));
+        let f = icloud_answer(&cl, &flows, "111111").unwrap_err();
+        assert!(f.retry, "a wrong code keeps the dialog on the code step");
+        let s = icloud_answer(&cl, &flows, FAKE_2FA_CODE).unwrap();
+        let ICloudStep::Connected { account, trust } = s else {
+            panic!("{s:?}")
+        };
+        assert_eq!(account, FAKE_APPLE_ID);
+        assert_eq!(trust.unwrap().days_left, 29);
+        let v = view(&c, &cl, None);
+        assert_eq!(v.accounts[2].state, "signed_in");
+        assert_eq!(v.accounts[2].trust.as_ref().unwrap().days_left, 29);
+        assert!(icloud_reminder(&c, None).is_none());
+        // The view never carries the password.
+        assert!(!serde_json::to_string(&v).unwrap().contains(FAKE_APPLE_PASSWORD));
+
+        // Apple expires the trust token: Test fails, reminder + needs_reauth.
+        fi.set(|f| f.trust_expired = true);
+        assert!(refresh(&cl, TargetKind::Icloud).is_err());
+        assert_eq!(view(&c, &cl, None).accounts[2].state, "needs_reauth");
+        let r = icloud_reminder(&c, None).unwrap();
+        assert_eq!(r.level, "reverify_needed");
+        let off = rustash_core::config::parse_str("version = 1\n[providers.icloud]\nenabled = false\n").unwrap();
+        assert!(icloud_reminder(&c, Some(&off)).is_none());
+        assert!(icloud_reverify(&cl, &flows, Some(&off)).is_err());
+
+        // Re-verify: code only.
+        assert!(matches!(
+            icloud_reverify(&cl, &flows, None).unwrap(),
+            ICloudStep::Code { .. }
+        ));
+        assert!(matches!(
+            icloud_answer(&cl, &flows, FAKE_2FA_CODE).unwrap(),
+            ICloudStep::Connected { .. }
+        ));
+        assert_eq!(view(&c, &cl, None).accounts[2].state, "signed_in");
+
+        // SMS path then cancel.
+        icloud_begin(&cl, &flows, None, FAKE_APPLE_ID, FAKE_APPLE_PASSWORD.into()).unwrap();
+        let ICloudStep::ChoosePhone { options, .. } = icloud_answer(&cl, &flows, "sms").unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            icloud_answer(&cl, &flows, &options[0].value).unwrap(),
+            ICloudStep::Code { sms: true, .. }
+        ));
+        icloud_cancel(&cl, &flows);
+        assert!(icloud_answer(&cl, &flows, "1").is_err());
+
+        sign_out(&cl, TargetKind::Icloud).unwrap();
+        assert_eq!(view(&c, &cl, None).accounts[2].state, "signed_out");
+    }
+
+    #[test]
     fn disabled_provider_and_icloud_refused() {
         let d = tempfile::tempdir().unwrap();
         let c = ctx(d.path());
@@ -458,7 +773,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .0
-                .contains("Phase 3")
+                .contains("two-factor")
         );
         let v = view(&c, &cl, Some(&cfg));
         assert!(!v.accounts[1].enabled);

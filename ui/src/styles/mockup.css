@@ -531,6 +531,7 @@ details.disclosure > .disc-body { padding: 4px 14px 14px; }
 .progress > div { height: 100%; background: var(--accent); border-radius: 4px; transition: width .2s linear; }
 .progress.ok > div { background: var(--ok); }
 .progress.err > div { background: var(--err); }
+.progress.warn > div { background: var(--warn); }
 .progress.thin { height: 6px; }
 .progress.indet > div { width: 30% !important; animation: indet 1.1s ease-in-out infinite; }
 @keyframes indet { from { transform: translateX(-100%); } to { transform: translateX(340%); } }

@@ -26,6 +26,7 @@ pub struct AppState {
     /// while the app runs).
     cloud: Mutex<Option<Arc<rustash_backends::Cloud>>>,
     signins: Arc<SignIns>,
+    icloud: Arc<accounts::ICloudFlows>,
 }
 
 impl AppState {
@@ -36,6 +37,7 @@ impl AppState {
             preview: Mutex::new(None),
             cloud: Mutex::new(None),
             signins: Arc::new(SignIns::default()),
+            icloud: Arc::new(accounts::ICloudFlows::default()),
         }
     }
 
@@ -322,6 +324,68 @@ pub async fn sign_out(state: State<'_, AppState>, kind: TargetKind) -> GResult<(
 pub async fn refresh_account(state: State<'_, AppState>, kind: TargetKind) -> GResult<()> {
     let cloud = state.cloud()?;
     blocking(move || accounts::refresh(&cloud, kind)).await
+}
+
+/// iCloud step 1: Apple ID + password (straight to the local sidecar).
+#[tauri::command]
+pub async fn icloud_begin(
+    state: State<'_, AppState>,
+    apple_id: String,
+    password: String,
+) -> GResult<accounts::ICloudResult> {
+    let ctx = state.ctx()?;
+    let cloud = state.cloud()?;
+    let flows = state.icloud.clone();
+    blocking(move || {
+        Ok(accounts::icloud_begin(
+            &cloud,
+            &flows,
+            ctx.config().ok().as_ref(),
+            &apple_id,
+            password,
+        ))
+    })
+    .await
+}
+
+/// iCloud *Re-verify*: the saved session, a new code.
+#[tauri::command]
+pub async fn icloud_reverify(state: State<'_, AppState>) -> GResult<accounts::ICloudResult> {
+    let ctx = state.ctx()?;
+    let cloud = state.cloud()?;
+    let flows = state.icloud.clone();
+    blocking(move || Ok(accounts::icloud_reverify(&cloud, &flows, ctx.config().ok().as_ref()))).await
+}
+
+/// iCloud: answer the current question (code, `sms`, phone).
+#[tauri::command]
+pub async fn icloud_answer(state: State<'_, AppState>, answer: String) -> GResult<accounts::ICloudResult> {
+    let cloud = state.cloud()?;
+    let flows = state.icloud.clone();
+    blocking(move || Ok(accounts::icloud_answer(&cloud, &flows, &answer))).await
+}
+
+#[tauri::command]
+pub async fn icloud_cancel(state: State<'_, AppState>) -> GResult<()> {
+    let cloud = state.cloud()?;
+    let flows = state.icloud.clone();
+    blocking(move || {
+        accounts::icloud_cancel(&cloud, &flows);
+        Ok(())
+    })
+    .await
+}
+
+/// Reminder hook: iCloud re-verify soon / needed (dashboard banner, notification).
+#[tauri::command]
+pub async fn reminders(state: State<'_, AppState>) -> GResult<Vec<accounts::Reminder>> {
+    let ctx = state.ctx()?;
+    blocking(move || {
+        Ok(accounts::icloud_reminder(&ctx, ctx.config().ok().as_ref())
+            .into_iter()
+            .collect())
+    })
+    .await
 }
 
 #[tauri::command]

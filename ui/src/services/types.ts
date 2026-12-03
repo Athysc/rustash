@@ -318,7 +318,7 @@ export interface VaultView {
   error: string | null;
 }
 
-export type AccountState = "signed_in" | "needs_reauth" | "signed_out" | "not_available";
+export type AccountState = "signed_in" | "needs_reauth" | "signed_out";
 
 /** One provider on the Accounts screen. Never carries a token. */
 export interface AccountView {
@@ -336,6 +336,50 @@ export interface AccountView {
   quotaTotal: number | null;
   quotaAt: string | null;
   lastError: string | null;
+  /** iCloud: the ~30-day trust-token countdown. */
+  trust: TrustStatus | null;
+}
+
+/** iCloud trust token: Apple asks for a new code about every 30 days. */
+export interface TrustStatus {
+  state: "ok" | "expires_soon" | "due";
+  daysLeft: number;
+  verifiedAt: string;
+  expiresAt: string;
+}
+
+/** The next step of the iCloud sign-in dialog. */
+export type ICloudStep =
+  | { step: "code"; sms: boolean; prompt: string; error: string | null }
+  | { step: "choosePhone"; options: { value: string; label: string }[]; prompt: string }
+  | { step: "question"; prompt: string }
+  | { step: "connected"; account: string; trust: TrustStatus | null };
+
+export type ICloudProblem =
+  | "web_access_off"
+  | "stale_session"
+  | "trust_expired"
+  | "advanced_data_protection"
+  | "wrong_password"
+  | "wrong_code"
+  | "not_signed_in";
+
+export interface ICloudFailure {
+  problem: ICloudProblem | null;
+  title: string;
+  message: string;
+  /** The dialog can stay on the code step (wrong code). */
+  retry: boolean;
+}
+
+export type ICloudResult = { Ok: ICloudStep } | { Err: ICloudFailure };
+
+/** Something that needs the user soon (dashboard banner, notification). */
+export interface Reminder {
+  kind: CloudKind;
+  level: "reverify_needed" | "expires_soon" | "due";
+  title: string;
+  message: string;
 }
 
 export interface AccountsView {

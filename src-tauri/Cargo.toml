@@ -31,6 +31,8 @@ thiserror = "2.0.21"
 tracing = "0.1.44"
 rustash-auth = { version = "0.1.0", path = "../crates/rustash-auth" }
 rustash-vault = { version = "0.1.0", path = "../crates/rustash-vault" }
+rustash-rclone = { version = "0.1.0", path = "../crates/rustash-rclone" }
+zeroize = "1"
 
 [dev-dependencies]
 rustash-fakecloud = { path = "../crates/rustash-fakecloud" }

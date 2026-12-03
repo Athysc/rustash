@@ -738,11 +738,14 @@ pub fn doctor(cfg: Option<PathBuf>, output: Output) -> ExitCode {
             }
         }
     }
-    add(
-        "info",
-        "rclone sidecar".into(),
-        "not used yet (iCloud arrives in Phase 3)".into(),
-    );
+    match rustash_rclone::locate::find_sidecar() {
+        Ok(p) => add("ok", "iCloud helper (rclone)".into(), p.display().to_string()),
+        Err(searched) => add(
+            "warn",
+            "iCloud helper (rclone)".into(),
+            rustash_rclone::locate::missing_message(&searched),
+        ),
+    }
 
     if output != Output::Human {
         print_json(&checks);

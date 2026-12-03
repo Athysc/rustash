@@ -631,7 +631,7 @@ pub mod tests {
                 .contains("at least one destination")
         );
 
-        // Google Drive, OneDrive and (Phase 3) iCloud destinations are accepted.
+        // Google Drive, OneDrive and iCloud destinations are accepted.
         input.targets.push(TargetDto {
             id: String::new(),
             kind: TargetKind::Gdrive,

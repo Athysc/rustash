@@ -1,7 +1,7 @@
 //! Encrypted credential vault (plan §8, D4).
 //!
-//! `vault.bin` holds Rustash's secrets (OAuth refresh tokens today, the
-//! iCloud rclone-config key in Phase 3), encrypted with **XChaCha20-Poly1305**
+//! `vault.bin` holds Rustash's secrets (OAuth refresh tokens and the
+//! iCloud rclone-config key), encrypted with **XChaCha20-Poly1305**
 //! under a random 256-bit data key (DEK). The DEK is wrapped by one or more
 //! **keyslots**, LUKS style:
 //!

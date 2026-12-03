@@ -3,7 +3,7 @@
 import { bytes, esc, fmt } from "../../lib/format";
 import { icon } from "../../ui/icons";
 import { PRESETS, autoExcluded, exclCount, ruleText } from "../exclusions";
-import { CLOUD, CLOUD_PREFIX, DEST, NATIVE, S, account, cloudPathError, getSource, isNative, provOn, signedIn, sources, ui, type Draft } from "../state";
+import { CLOUD, CLOUD_PREFIX, DEST, NATIVE, S, account, cloudPathError, getSource, provOn, signedIn, sources, ui, type Draft } from "../state";
 import { destIcon, pill } from "./common";
 
 export interface Validation {
@@ -58,9 +58,9 @@ export function validate(d: Draft): Validation {
   }
   for (const k of clouds) {
     if (!signedIn(k)) warnings.push(`${DEST[k].label} is not signed in: runs stop with “Needs sign-in” until you sign in on Accounts`);
-    else if (account(k)?.state === "needs_reauth") warnings.push(`${DEST[k].label} needs you to sign in again (Accounts)`);
+    else if (account(k)?.state === "needs_reauth")
+      warnings.push(k === "icloud" ? "iCloud Drive needs you to re-verify with a two-factor code (Accounts)" : `${DEST[k].label} needs you to sign in again (Accounts)`);
   }
-  if (d.kept.some((t) => provOn(t.kind))) warnings.push("iCloud Drive destinations are kept but skipped until Phase 3");
   return { errors, warnings };
 }
 
@@ -177,24 +177,7 @@ function edDests(d: Draft): string {
       ${body ? `<div class="dc-body">${body}</div>` : ""}
     </div>`;
   };
-  const keptCard = (k: (typeof CLOUD)[number]) => {
-    const kept = d.kept.find((t) => t.kind === k);
-    return `<div class="card dest-card ${kept ? "on" : ""}" style="${kept ? "" : "opacity:.72"}">
-      <div class="dc-head" aria-disabled="true" data-tip="${kept ? "Kept from your config" : `Coming in Phase ${DEST[k].phase}`}">
-        <span class="switch" aria-hidden="true"><input type="checkbox" tabindex="-1" disabled ${kept ? "checked" : ""}><span></span></span>
-        ${destIcon(k, { lg: true, tip: false })}
-        <div class="grow"><div class="t">${DEST[k].label}</div><div class="d">${DEST[k].desc}</div></div>
-        ${pill("accent plain", `Coming in Phase ${DEST[k].phase}`)}
-      </div>
-      ${
-        kept
-          ? `<div class="dc-body"><div class="small muted">Already in your config: <span class="mono">${esc(CLOUD_PREFIX[k])} ${esc(kept.path)}</span>. It is kept as written and skipped by runs until ${DEST[k].label} support ships.</div></div>`
-          : ""
-      }
-    </div>`;
-  };
   const cloudCard = (k: (typeof CLOUD)[number]) => {
-    if (!isNative(k)) return keptCard(k);
     const c = d.clouds[k];
     const a = account(k);
     const ok = signedIn(k);
@@ -204,7 +187,7 @@ function edDests(d: Draft): string {
       : a.state === "signed_in"
         ? `<span class="muted small ellipsis" style="max-width:220px">${esc(a.account ?? "")}</span>`
         : a.state === "needs_reauth"
-          ? pill("err", "Sign in again")
+          ? pill("err", k === "icloud" ? "Re-verify needed" : "Sign in again")
           : a.configured
             ? pill("", "Not signed in")
             : pill("warn", "Not in this build");
@@ -213,13 +196,15 @@ function edDests(d: Draft): string {
       ? `<div class="field">
         <label for="cloud-${k}">Folder</label>
         <div class="input-group"><span class="input-addon mono small">${esc(CLOUD_PREFIX[k])}</span>
-          <input class="input mono" id="cloud-${k}" data-input="draft" data-path="clouds.${k}.path" value="${esc(c.path)}" placeholder="${k === "gdrive" ? "Rustash/Documents" : "Documents"}" aria-label="${DEST[k].label} folder"></div>
+          <input class="input mono" id="cloud-${k}" data-input="draft" data-path="clouds.${k}.path" value="${esc(c.path)}" placeholder="${k === "onedrive" ? "Documents" : "Rustash/Documents"}" aria-label="${DEST[k].label} folder"></div>
         <div class="hint">${
           pathErr
             ? `<span style="color:var(--err)">${esc(pathErr)}</span>`
             : k === "onedrive"
               ? "Inside the Rustash app folder; created on the first run. Rustash cannot see the rest of your OneDrive."
-              : "Created in My Drive on the first run. Rustash only sees the files it created."
+              : k === "icloud"
+                ? "Created in iCloud Drive on the first run. iCloud keeps no checksums, so changes are found by size and modification time. Large first uploads are slow."
+                : "Created in My Drive on the first run. Rustash only sees the files it created."
         }</div>
         ${ok ? "" : `<div class="banner warn small" style="margin-top:8px">${icon("alert", 14)}<div class="grow">Not signed in to ${DEST[k].label}. <button class="link-btn" data-action="go" data-view="accounts">Sign in on Accounts</button></div></div>`}
       </div>`
@@ -237,10 +222,10 @@ function edDests(d: Draft): string {
     </div>`;
   };
   const nDest = (d.localOn ? d.locals.length : 0) + NATIVE.filter((k) => provOn(k) && d.clouds[k].on).length;
-  const hidden = CLOUD.filter((k) => (isNative(k) ? d.clouds[k].on : d.kept.some((t) => t.kind === k)) && !provOn(k));
+  const hidden = CLOUD.filter((k) => d.clouds[k].on && !provOn(k));
   const anyCloud = CLOUD.some(provOn);
   return `<div class="stack">
-    <p class="muted" style="margin:0">Every source needs <b>at least one</b> destination: local folders, external drives, mounted network shares, Google Drive or OneDrive. Each destination receives a full mirror.</p>
+    <p class="muted" style="margin:0">Every source needs <b>at least one</b> destination: local folders, external drives, mounted network shares, iCloud Drive, Google Drive or OneDrive. Each destination receives a full mirror.</p>
     ${nDest ? "" : `<div class="banner err">${icon("alert", 16)}<div class="grow"><b>No destinations selected</b>Pick at least one place to mirror this folder to. Saving is disabled until you do.</div></div>`}
     ${localCard()}
     ${CLOUD.filter(provOn).map(cloudCard).join("")}

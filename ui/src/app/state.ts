@@ -25,15 +25,16 @@ import type {
   TripReason,
   TrippedJob,
   EventRow,
+  Reminder,
 } from "../services/types";
 import type { IconName } from "../ui/icons";
 
 export const DEST_KEYS: Kind[] = ["local", "icloud", "gdrive", "onedrive"];
 export const CLOUD: CloudKind[] = ["icloud", "gdrive", "onedrive"];
-/** Cloud providers this build mirrors to (iCloud arrives in Phase 3). */
-export type NativeCloud = "gdrive" | "onedrive";
-export const NATIVE: NativeCloud[] = ["gdrive", "onedrive"];
-export const isNative = (k: Kind): k is NativeCloud => k === "gdrive" || k === "onedrive";
+/** Cloud providers this build mirrors to. */
+export type NativeCloud = CloudKind;
+export const NATIVE: NativeCloud[] = ["icloud", "gdrive", "onedrive"];
+export const isNative = (k: Kind): k is NativeCloud => k !== "local";
 /** Shown before the destination path in the editor. */
 export const CLOUD_PREFIX: Record<CloudKind, string> = { icloud: "iCloud Drive /", gdrive: "My Drive /", onedrive: "OneDrive / Apps / Rustash /" };
 export const DEST: Record<Kind, { label: string; short: string; icon: IconName; c: string; desc: string; phase: number }> = {
@@ -53,10 +54,8 @@ export interface Draft {
   /** Local destination folders (existing ids kept). */
   locals: TargetDto[];
   localOn: boolean;
-  /** Google Drive / OneDrive destinations (one per provider). */
+  /** Cloud destinations (one per provider). */
   clouds: Record<NativeCloud, { on: boolean; id: string; path: string }>;
-  /** iCloud destinations already in the config: kept as written until Phase 3. */
-  kept: TargetDto[];
   ex: ExclDraft;
   pathInfo: PathInfo | null;
   localInfo: Record<string, PathInfo>;
@@ -120,6 +119,8 @@ export const S = {
   historyLoaded: false,
   events: new Map<number, EventRow[] | "loading">(),
   accounts: null as AccountsView | null,
+  /** iCloud re-verify reminders (dashboard banner). */
+  reminders: [] as Reminder[],
 };
 
 export const ui = {
@@ -146,7 +147,7 @@ export const getSource = (id: string): SourceView | undefined => sources().find(
 /** Provider switches. A disabled provider is hidden everywhere; local is always on. */
 export const provOn = (k: Kind): boolean => k === "local" || !!S.snap?.providers[k];
 export const visibleKeys = (): Kind[] => DEST_KEYS.filter(provOn);
-/** Destinations that would run in this build: local folders, plus Google Drive and OneDrive when enabled (iCloud in Phase 3). */
+/** Destinations that would run: local folders, plus cloud providers that are enabled. */
 export const runnableTargets = (s: { targets: TargetDto[] }): TargetDto[] => s.targets.filter((t) => t.kind === "local" || (isNative(t.kind) && provOn(t.kind)));
 export const account = (k: CloudKind): AccountView | undefined => S.accounts?.accounts.find((a) => a.kind === k);
 /** Signed in (a sign-in that must be renewed still counts: the destination stays configured). */

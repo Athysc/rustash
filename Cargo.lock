@@ -3866,11 +3866,13 @@ dependencies = [
  "rustash-backends",
  "rustash-core",
  "rustash-fakecloud",
+ "rustash-rclone",
  "rustash-vault",
  "serde",
  "serde_json",
  "tempfile",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -3926,6 +3928,7 @@ dependencies = [
  "rustash-backends",
  "rustash-core",
  "rustash-fakecloud",
+ "rustash-rclone",
  "rustash-vault",
  "serde",
  "serde_json",
@@ -3937,6 +3940,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

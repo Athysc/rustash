@@ -252,6 +252,7 @@ impl RunManager {
                     warnings: Mutex::new(0),
                     run_id,
                 };
+                let stop_cloud = cloud.clone();
                 let res = (|| -> GResult<RunReport> {
                     let mut state = ctx.state()?;
                     let locks = ctx.locks();
@@ -277,6 +278,10 @@ impl RunManager {
                     )
                     .map_err(|e| GuiError(e.to_string()))
                 })();
+                // The iCloud sidecar stops when the run ends (§9.4 step 1).
+                if let Some(c) = &stop_cloud {
+                    c.stop_icloud();
+                }
                 // Clear first, so the window can start the next run as soon as it hears the result.
                 *me.lock() = None;
                 match res {

@@ -146,9 +146,22 @@ struct RunArgs {
 #[derive(Subcommand, Debug)]
 enum AccountCommand {
     /// Sign in (opens the browser; --device-code for machines without one).
+    /// iCloud: Apple ID, password and a two-factor code, asked on this
+    /// terminal; with a saved session it re-verifies (new code only).
     Login {
         #[arg(value_enum)]
         provider: cloud_cmds::ProviderArg,
+        /// iCloud: the Apple ID (asked if missing).
+        #[arg(long)]
+        apple_id: Option<String>,
+        /// iCloud: sign in from scratch even if a session is saved.
+        #[arg(long)]
+        new_session: bool,
+        /// iCloud: run this command to get the Apple ID password (first line
+        /// of its output) instead of asking. Codes are then read from stdin
+        /// when it is not a terminal.
+        #[arg(long)]
+        password_command: Option<String>,
         /// Use the device-code flow: enter a code on any other device.
         #[arg(long)]
         device_code: bool,
@@ -370,9 +383,17 @@ fn dispatch(cli: Cli) -> ExitCode {
         Command::Completions { shell } => completions(shell),
         Command::Account(a) => match a {
             AccountCommand::Login {
+                provider: cloud_cmds::ProviderArg::Icloud,
+                apple_id,
+                new_session,
+                password_command,
+                ..
+            } => cloud_cmds::icloud_login(cfg, apple_id, new_session, password_command),
+            AccountCommand::Login {
                 provider,
                 device_code,
                 no_browser,
+                ..
             } => cloud_cmds::login(cfg, provider, device_code, no_browser),
             AccountCommand::Logout { provider } => cloud_cmds::logout(cfg, provider),
             AccountCommand::Status { check, output } => cloud_cmds::status(cfg, output, check),
@@ -493,7 +514,21 @@ fn run(explicit: Option<PathBuf>, a: RunArgs) -> ExitCode {
         Output::Json => &run_cmd::JsonUi,
         Output::Ndjson => &run_cmd::NdjsonUi,
     };
+    // iCloud trust-token reminder (§9.4 step 5): stderr, human output only.
+    if a.output == Output::Human
+        && !a.quiet
+        && cfg.providers.is_enabled(rustash_core::model::TargetKind::Icloud)
+        && cfg.sources.iter().any(|s| {
+            s.targets
+                .iter()
+                .any(|t| t.kind == rustash_core::model::TargetKind::Icloud)
+        })
+        && let Some(msg) = cloud_cmds::icloud_reminder()
+    {
+        eprintln!("⚠ {msg}");
+    }
     let cloud = cloud_cmds::cloud(&cfg);
+    let cloud_for_stop = cloud.clone();
     let open = move |t: &config::Target| rustash_backends::open_with(t, cloud.as_ref());
     let res = engine::run(
         RunEnv {
@@ -507,6 +542,10 @@ fn run(explicit: Option<PathBuf>, a: RunArgs) -> ExitCode {
         },
         &req,
     );
+    // The sidecar is stopped when the run ends (§9.4 step 1).
+    if let Some(c) = &cloud_for_stop {
+        c.stop_icloud();
+    }
     match res {
         Ok(report) => {
             if a.output == Output::Json {

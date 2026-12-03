@@ -1,10 +1,10 @@
 // Accounts (sign-ins, quota, vault), Automation (script builder) and
 // Settings (mockup: viewAccounts, viewAutomation, viewSettings).
 import { bytes, esc, fmt } from "../../lib/format";
-import type { CloudKind } from "../../services/types";
+import type { AccountView, CloudKind } from "../../services/types";
 import { brandMark, icon } from "../../ui/icons";
 import { EXIT_CODES, SCRIPT_NAME, SHELLS, oneLiner, snippet } from "../snippets";
-import { CLOUD, DEST, S, account, included, isNative, provOn, sources, ui } from "../state";
+import { CLOUD, DEST, S, account, included, provOn, sources, ui } from "../state";
 import { destIcon, pill } from "./common";
 import { providerRows } from "./dashboard";
 
@@ -16,17 +16,8 @@ function acctCard(k: CloudKind): string {
     .map((s) => s.name);
   const a = account(k);
   const ic = destIcon(k, { lg: true, tip: false });
-  if (!isNative(k) || !a) {
-    return `<div class="acct" id="acct-${k}">${ic}
-      <div style="min-width:0">
-        <div class="t">${DEST[k].label} ${pill("accent plain", `Coming in Phase ${DEST[k].phase}`)}</div>
-        <div class="d">${DEST[k].desc}. You will sign in here with an Apple ID and a two-factor code.</div>
-        ${users.length ? `<div class="d" style="color:var(--warn)">${esc(users.join(", "))} already list this destination; it is kept and skipped until then.</div>` : ""}
-        <div class="d" style="margin-top:6px">${icon("info", 12)} Will require iCloud <b>Advanced Data Protection</b> to be off, and “Access iCloud Data on the Web” to be on.</div>
-      </div>
-      <div class="row"><span data-tip="Arrives in Phase ${DEST[k].phase}"><button class="btn sm" disabled>Sign in</button></span></div>
-    </div>`;
-  }
+  if (!a) return `<div class="acct" id="acct-${k}">${ic}<div style="min-width:0"><div class="t">${DEST[k].label}</div><div class="d muted">Loading…</div></div></div>`;
+  if (k === "icloud") return icloudCard(a, users, ic);
   const label = k === "gdrive" ? "Sign in with Google" : "Sign in with Microsoft";
   const st =
     a.state === "signed_in" ? pill("ok", "Connected") : a.state === "needs_reauth" ? pill("err", "Sign in again") : a.configured ? pill("", "Not signed in") : pill("warn", "Not available in this build");
@@ -57,6 +48,49 @@ function acctCard(k: CloudKind): string {
       ${a.state === "needs_reauth" ? `<div class="d" style="color:var(--err)">${esc(a.lastError ?? "The provider no longer accepts this sign-in")}. Runs to ${DEST[k].label} stop with “Needs sign-in” until you sign in again.</div>` : ""}
       ${!a.configured && a.notConfiguredReason ? `<div class="d" style="color:var(--warn)">${esc(a.notConfiguredReason)}</div>` : ""}
       ${quota}
+    </div>
+    <div class="row">${actions}</div>
+  </div>`;
+}
+
+/** iCloud: Apple ID + two-factor code; no quota; a ~30-day re-verify countdown. */
+function icloudCard(a: AccountView, users: string[], ic: string): string {
+  const k = "icloud";
+  const t = a.trust;
+  const st =
+    a.state === "signed_in"
+      ? t && t.state !== "ok"
+        ? pill("warn", t.state === "due" ? "Re-verify due" : "Re-verify soon")
+        : pill("ok", "Connected")
+      : a.state === "needs_reauth"
+        ? pill("err", "Re-verify needed")
+        : a.configured
+          ? pill("", "Not signed in")
+          : pill("warn", "Not available in this build");
+  let actions: string;
+  if (!a.configured) actions = `<span data-tip="${esc(a.notConfiguredReason ?? "")}"><button class="btn sm" disabled>Sign in with Apple ID</button></span>`;
+  else if (a.state === "signed_in")
+    actions = `<button class="btn sm" data-action="test-account" data-k="${k}">${icon("refresh", 13)} Test</button><button class="btn sm" data-action="icloud-reverify">Re-verify</button><button class="btn sm ghost danger" data-action="sign-out" data-k="${k}">Disconnect</button>`;
+  else if (a.state === "needs_reauth")
+    actions = `<button class="btn sm primary" data-action="icloud-reverify">Re-verify</button><button class="btn sm ghost danger" data-action="sign-out" data-k="${k}">Disconnect</button>`;
+  else actions = `<button class="btn sm primary" data-action="icloud-sign-in">Sign in with Apple ID</button>`;
+  const left = t ? Math.max(0, Math.min(30, t.daysLeft)) : 0;
+  const trust =
+    a.state === "signed_in" && t
+      ? `<div class="quota"><div class="progress ${t.state === "ok" ? "" : t.state === "due" ? "err" : "warn"}"><div style="width:${(left / 30) * 100}%"></div></div><div class="lbl">${esc(
+          t.state === "due" ? "Re-verification due: Apple will ask for a new code" : t.daysLeft <= 1 ? "Re-verify within a day" : `Re-verify in ${t.daysLeft} days`,
+        )} · used by ${users.length ? esc(users.join(", ")) : "no sources yet"}</div></div>`
+      : a.state === "signed_out" && users.length
+        ? `<div class="d" style="color:var(--warn)">${esc(users.join(", "))} use this destination: sign in to back them up</div>`
+        : "";
+  return `<div class="acct" id="acct-${k}">${ic}
+    <div style="min-width:0">
+      <div class="t">${DEST[k].label} ${st}</div>
+      <div class="d">${a.state === "signed_out" ? `${DEST[k].desc}. Transfers run through a bundled helper (rclone) on this computer.` : `${esc(a.account ?? "")} · Apple ID, verified with a two-factor code`}</div>
+      ${a.state === "needs_reauth" ? `<div class="d" style="color:var(--err)">${esc(a.lastError ?? "Apple asks for a new two-factor code")}. Runs to iCloud Drive stop with “Re-verify needed” until you re-verify.</div>` : ""}
+      ${!a.configured && a.notConfiguredReason ? `<div class="d" style="color:var(--warn)">${esc(a.notConfiguredReason)}</div>` : ""}
+      ${trust}
+      <div class="d" style="margin-top:6px">${icon("info", 12)} Requires iCloud <b>Advanced Data Protection</b> to be off, and “Access iCloud Data on the Web” to be on.</div>
     </div>
     <div class="row">${actions}</div>
   </div>`;
@@ -246,7 +280,7 @@ export function viewSettings(): string {
       <div class="card-pad row">
         <div style="width:44px;height:44px">${brandMark(44)}</div>
         <div class="grow"><b>Rustash</b> ${esc(info.version)}<div class="muted small">One-way mirror backups for Windows and Linux. Built with Rust + Tauri.</div>
-          <div class="muted small" style="margin-top:2px">Google Drive and OneDrive through their official APIs; iCloud Drive transfers will be powered by rclone.</div></div>
+          <div class="muted small" style="margin-top:2px">Google Drive and OneDrive through their official APIs; iCloud Drive transfers run through a bundled rclone helper.</div></div>
         <button class="btn sm ghost" data-action="licenses">Licenses</button>
       </div>
     </div>
@@ -266,7 +300,7 @@ export function licensesBody(): string {
       <li><b>RustCrypto</b> chacha20poly1305, argon2, sha2, md-5 (MIT / Apache-2.0): the credential vault and checksums</li>
       <li><b>keyring</b> (MIT / Apache-2.0): system keyring access</li>
       <li><b>ureq</b>, <b>rustls</b> (MIT / Apache-2.0 / ISC): HTTPS to Google Drive and OneDrive</li>
-      <li><b>rclone</b> (MIT): iCloud Drive transfers, bundled as a separate program from Phase 3</li>
+      <li><b>rclone</b> (MIT): iCloud Drive transfers, bundled as a separate helper program (its licence and notices ship with it)</li>
     </ul>
     <p class="muted small" style="margin-bottom:0">Each release ships the full third-party notices alongside the program.</p>
   </div>`;

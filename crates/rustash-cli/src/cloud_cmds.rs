@@ -9,7 +9,7 @@ use crate::style::{Style, pad};
 use crate::{Output, resolve};
 use rustash_auth::{AuthError, BrowserSignIn, Provider};
 use rustash_backends::Cloud;
-use rustash_backends::cloud::{CloudOptions, PassphrasePrompt, accounts, kind_of};
+use rustash_backends::cloud::{CloudOptions, PassphrasePrompt, accounts, icloud, kind_of};
 use rustash_core::cancel::Cancel;
 use rustash_core::config::{self, Config};
 use rustash_core::model::TargetKind;
@@ -118,10 +118,7 @@ fn provider(p: ProviderArg) -> Result<Provider, ExitCode> {
     match p {
         ProviderArg::Gdrive => Ok(Provider::Google),
         ProviderArg::Onedrive => Ok(Provider::Microsoft),
-        ProviderArg::Icloud => {
-            eprintln!("rustash: iCloud sign-in arrives in Phase 3.");
-            Err(ExitCode::UsageOrConfig)
-        }
+        ProviderArg::Icloud => unreachable!("iCloud is handled by icloud_login / icloud_logout"),
     }
 }
 
@@ -232,6 +229,9 @@ pub fn login(cfg: Option<PathBuf>, p: ProviderArg, device_code: bool, no_browser
 }
 
 pub fn logout(cfg: Option<PathBuf>, p: ProviderArg) -> ExitCode {
+    if matches!(p, ProviderArg::Icloud) {
+        return icloud_logout(cfg);
+    }
     let p = match provider(p) {
         Ok(p) => p,
         Err(c) => return c,
@@ -263,6 +263,226 @@ pub fn logout(cfg: Option<PathBuf>, p: ProviderArg) -> ExitCode {
     }
 }
 
+// ---------------------------------------------------------------- iCloud
+
+fn ask_line(q: &str) -> Option<String> {
+    use std::io::{BufRead, Write};
+    eprint!("{q}");
+    let _ = std::io::stderr().flush();
+    let mut s = String::new();
+    match std::io::stdin().lock().read_line(&mut s) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(s.trim().to_owned()),
+    }
+}
+
+fn icloud_error(e: &rustash_rclone::signin::SignInError) -> ExitCode {
+    eprintln!("rustash: {}", e.explain());
+    match e {
+        rustash_rclone::signin::SignInError::Sidecar(_) => ExitCode::NothingRan,
+        _ => ExitCode::SignInNeeded,
+    }
+}
+
+/// `rustash account login icloud`: Apple ID + password + 2FA on a terminal.
+/// With a saved session, re-verify first (Apple sends a new code; the saved
+/// password is reused), falling back to a full sign-in.
+pub fn icloud_login(
+    cfg: Option<PathBuf>,
+    apple_id: Option<String>,
+    new_session: bool,
+    password_command: Option<String>,
+) -> ExitCode {
+    use rustash_rclone::signin::Step;
+    let c = match config_or_default(cfg) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if !c.providers.is_enabled(TargetKind::Icloud) {
+        eprintln!(
+            "rustash: iCloud Drive is disabled in Settings. Enable it first: rustash config set providers.icloud.enabled true"
+        );
+        return ExitCode::UsageOrConfig;
+    }
+    if password_command.is_none() && !std::io::stdin().is_terminal() {
+        eprintln!(
+            "rustash: iCloud sign-in needs a terminal (Apple asks for a two-factor code), or --password-command with the codes on stdin"
+        );
+        return ExitCode::UsageOrConfig;
+    }
+    let cloud = match cloud_or_exit(&c) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let s = Style::detect();
+    eprintln!(
+        "{}",
+        s.dim("iCloud requires Advanced Data Protection OFF and \"Access iCloud Data on the Web\" ON.")
+    );
+    let saved = paths::state_db_path()
+        .and_then(|p| rustash_core::state::StateDb::open(&p).ok())
+        .and_then(|d| d.account("icloud").ok().flatten());
+    let mut outcome = None;
+    if saved.is_some() && !new_session && apple_id.is_none() {
+        eprintln!("Re-verifying the saved iCloud session; Apple sends a code to your trusted devices…");
+        match icloud::begin_reverify(&cloud) {
+            Ok(o) => outcome = Some(o),
+            Err(e)
+                if e.problem().is_some_and(|p| {
+                    matches!(
+                        p,
+                        rustash_rclone::Problem::WrongPassword | rustash_rclone::Problem::NotSignedIn
+                    )
+                }) =>
+            {
+                eprintln!(
+                    "{}",
+                    s.yellow("The saved Apple ID password no longer works; sign in again.")
+                );
+            }
+            Err(e) => return icloud_error(&e),
+        }
+    }
+    let mut outcome = match outcome {
+        Some(o) => o,
+        None => {
+            let id = match apple_id.or_else(|| ask_line("Apple ID (email): ")) {
+                Some(id) if !id.is_empty() => id,
+                _ => {
+                    eprintln!("rustash: no Apple ID entered");
+                    return ExitCode::UsageOrConfig;
+                }
+            };
+            let pw = match &password_command {
+                Some(cmd) => run_passphrase_command(cmd)
+                    .ok()
+                    .map(|p| zeroize::Zeroizing::new(p.expose_secret().to_owned())),
+                None => rpassword::prompt_password("Apple ID password (hidden): ")
+                    .ok()
+                    .map(zeroize::Zeroizing::new),
+            };
+            let Some(pw) = pw.filter(|p| !p.is_empty()) else {
+                eprintln!("rustash: no password entered");
+                return ExitCode::UsageOrConfig;
+            };
+            eprintln!("Signing in… Apple should now send a code to your trusted devices.");
+            match icloud::begin_sign_in(&cloud, &id, &pw) {
+                Ok(o) => o,
+                Err(e) => return icloud_error(&e),
+            }
+        }
+    };
+    loop {
+        let flow = match outcome {
+            icloud::Outcome::Connected(row) => {
+                let t = icloud::trust_status(&row, std::time::SystemTime::now());
+                println!(
+                    "{} Signed in to iCloud Drive as {} · {}",
+                    s.green("✔"),
+                    row.account,
+                    t.map(|t| t.describe()).unwrap_or_default()
+                );
+                println!("  Apple asks for a new code about every 30 days; Rustash reminds you before then.");
+                cloud.stop_icloud();
+                return ExitCode::Ok;
+            }
+            icloud::Outcome::Ask(f) => f,
+        };
+        let answer = match flow.step() {
+            Step::Code { sms, prompt, error } => {
+                if let Some(e) = error {
+                    eprintln!("{}", s.yellow(e));
+                }
+                eprintln!("{prompt}");
+                let q = if *sms {
+                    "SMS code: "
+                } else {
+                    "6-digit code (or 'sms' for a text message): "
+                };
+                ask_line(q)
+            }
+            Step::ChoosePhone { options, prompt, error } => {
+                if let Some(e) = error {
+                    eprintln!("{}", s.yellow(e));
+                }
+                eprintln!("{prompt}");
+                for (i, o) in options.iter().enumerate() {
+                    eprintln!("  {}) {}", i + 1, o.label);
+                }
+                ask_line("Number: ").and_then(|n| {
+                    n.parse::<usize>()
+                        .ok()
+                        .and_then(|i| options.get(i.wrapping_sub(1)))
+                        .map(|o| o.value.clone())
+                })
+            }
+            Step::Question { prompt, error } => {
+                if let Some(e) = error {
+                    eprintln!("{}", s.yellow(e));
+                }
+                ask_line(&format!("{prompt}\n> "))
+            }
+            Step::Done => None,
+        };
+        let Some(answer) = answer else {
+            eprintln!("rustash: sign-in cancelled");
+            cloud.stop_icloud();
+            return ExitCode::Interrupted;
+        };
+        outcome = match icloud::answer(&cloud, &flow, &answer) {
+            Ok(o) => o,
+            Err(e) if e.problem() == Some(rustash_rclone::Problem::WrongCode) => {
+                eprintln!("{}", s.yellow(rustash_rclone::Problem::WrongCode.help()));
+                icloud::Outcome::Ask(flow)
+            }
+            Err(e) => {
+                cloud.stop_icloud();
+                return icloud_error(&e);
+            }
+        };
+    }
+}
+
+pub fn icloud_logout(cfg: Option<PathBuf>) -> ExitCode {
+    let c = match config_or_default(cfg) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let cloud = match cloud_or_exit(&c) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    match icloud::sign_out(&cloud) {
+        Ok(true) => {
+            println!("Signed out of iCloud Drive; the saved session and its key were removed.");
+            ExitCode::Ok
+        }
+        Ok(false) => {
+            println!("Not signed in to iCloud Drive.");
+            ExitCode::Ok
+        }
+        Err(e) => {
+            eprintln!("rustash: {e}");
+            ExitCode::Partial
+        }
+    }
+}
+
+/// One-line reminder before runs that include iCloud targets.
+pub fn icloud_reminder() -> Option<String> {
+    let db = paths::state_db_path()?;
+    let row = rustash_core::state::StateDb::open(&db).ok()?.account("icloud").ok()??;
+    if row.needs_reauth {
+        return Some(format!(
+            "iCloud Drive needs re-verification ({}): rustash account login icloud",
+            row.last_error.as_deref().unwrap_or("Apple asks for a new code")
+        ));
+    }
+    let t = icloud::trust_status(&row, std::time::SystemTime::now())?;
+    t.should_remind()
+        .then(|| format!("iCloud Drive sign-in: {} (rustash account login icloud)", t.describe()))
+}
+
 #[derive(Serialize)]
 struct AccountStatus {
     provider: &'static str,
@@ -273,6 +493,9 @@ struct AccountStatus {
     account: Option<AccountRow>,
     /// Set by `--check`: the sign-in was confirmed online now.
     checked: Option<String>,
+    /// iCloud: the ~30-day trust-token countdown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust: Option<rustash_rclone::TrustStatus>,
 }
 
 pub fn status(cfg: Option<PathBuf>, output: Output, check: bool) -> ExitCode {
@@ -296,6 +519,21 @@ pub fn status(cfg: Option<PathBuf>, output: Output, check: bool) -> ExitCode {
         if check
             && enabled
             && row.is_some()
+            && kind == TargetKind::Icloud
+            && let Some(cl) = cloud(&c)
+        {
+            match icloud::check(&cl) {
+                Ok(()) => checked = Some("ok".into()),
+                Err(e) => checked = Some(e.to_string()),
+            }
+            cl.stop_icloud();
+            row = rustash_core::state::StateDb::open(&db_path)
+                .ok()
+                .and_then(|d| d.account(kind.as_str()).ok().flatten());
+        }
+        if check
+            && enabled
+            && row.is_some()
             && let Some(p) = rustash_backends::cloud::provider_of(kind)
             && let Some(cl) = cloud(&c)
         {
@@ -312,12 +550,21 @@ pub fn status(cfg: Option<PathBuf>, output: Output, check: bool) -> ExitCode {
                 .ok()
                 .and_then(|d| d.account(kind.as_str()).ok().flatten());
         }
-        let state = match (&row, kind) {
-            (_, TargetKind::Icloud) => "not_available",
-            (Some(r), _) if r.needs_reauth => "needs_reauth",
-            (Some(_), _) => "signed_in",
-            (None, _) => "signed_out",
+        let state = match &row {
+            Some(r) if r.needs_reauth => "needs_reauth",
+            Some(_) => "signed_in",
+            None => "signed_out",
         };
+        let trust = (kind == TargetKind::Icloud)
+            .then(|| {
+                row.as_ref()
+                    .and_then(|r| icloud::trust_status(r, std::time::SystemTime::now()))
+            })
+            .flatten();
+        // iCloud: a confirmed re-verify need is a sign-in problem (exit 3).
+        if kind == TargetKind::Icloud && enabled && state == "needs_reauth" {
+            code = ExitCode::SignInNeeded;
+        }
         out.push(AccountStatus {
             provider: kind.as_str(),
             name: kind.display_name(),
@@ -325,6 +572,7 @@ pub fn status(cfg: Option<PathBuf>, output: Output, check: bool) -> ExitCode {
             state,
             account: row,
             checked,
+            trust,
         });
     }
     if output != Output::Human {
@@ -334,7 +582,24 @@ pub fn status(cfg: Option<PathBuf>, output: Output, check: bool) -> ExitCode {
     let s = Style::detect();
     for a in &out {
         let detail = match (a.state, &a.account) {
-            ("not_available", _) => s.dim("arrives in Phase 3"),
+            ("needs_reauth", Some(r)) if a.provider == "icloud" => s.red(&format!(
+                "{} · {} · re-verify: rustash account login icloud",
+                r.account,
+                r.last_error.as_deref().unwrap_or("re-verification needed")
+            )),
+            ("signed_in", Some(r)) if a.provider == "icloud" => {
+                let t = a.trust.as_ref();
+                let line = format!(
+                    "{} · {}",
+                    r.account,
+                    t.map(|t| t.describe()).unwrap_or_else(|| "signed in".into())
+                );
+                if t.is_some_and(|t| t.should_remind()) {
+                    s.yellow(&format!("{line} (rustash account login icloud)"))
+                } else {
+                    s.green(&line)
+                }
+            }
             ("needs_reauth", Some(r)) => s.red(&format!(
                 "{} · sign in again: rustash account login {}",
                 r.account, a.provider

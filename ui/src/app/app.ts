@@ -2,7 +2,7 @@
 // by IPC), run event handling and polling.
 import { baseName, esc, fmt } from "../lib/format";
 import { api, errText, inApp } from "../services/ipc";
-import type { CloudKind, GuiEvent, RunSelection, SourceInput, SourceView, Theme } from "../services/types";
+import type { CloudKind, GuiEvent, ICloudResult, ICloudStep, RunSelection, SourceInput, SourceView, Theme } from "../services/types";
 import { icon } from "../ui/icons";
 import { MODAL, closeModal, confirmModal, copyText, dismissModal, openModal, renderModal, toast } from "../ui/overlay";
 import { fromDto, newSourceDraft, normExt, normRel, toDto, toggleUnchecked } from "./exclusions";
@@ -111,6 +111,7 @@ async function loadHistory(): Promise<void> {
 async function loadAccounts(): Promise<void> {
   try {
     S.accounts = await api.accountsView();
+    S.reminders = await api.reminders().catch(() => []);
     if (ui.view === "accounts" || ui.view === "editor" || ui.view === "dashboard" || ui.view === "settings") render();
   } catch {
     /* the Accounts screen shows "Loading…"; try again on the next visit */
@@ -184,6 +185,187 @@ async function signIn(k: CloudKind): Promise<void> {
     }
     await loadAccounts();
   }
+}
+
+/* ---------- iCloud sign-in: Apple ID + password, then a two-factor code ---------- */
+type ICloudPhase = "creds" | "wait" | "code" | "phone" | "question" | "done" | "fail";
+
+function icloudFresh(reverify: boolean): Record<string, unknown> {
+  return {
+    phase: (reverify ? "wait" : "creds") as ICloudPhase,
+    reverify,
+    appleId: account("icloud")?.account ?? "",
+    pw: "",
+    digits: ["", "", "", "", "", ""],
+    answer: "",
+    sms: false,
+    prompt: "",
+    options: [] as { value: string; label: string }[],
+    choice: "",
+    err: "",
+    busy: false,
+    failTitle: "",
+    failMsg: "",
+    acct: "",
+    days: null as number | null,
+  };
+}
+
+function openICloud(reverify: boolean): void {
+  openModal({
+    id: "icloud",
+    title: reverify ? "Re-verify iCloud" : "Sign in to iCloud",
+    icon: `<span style="color:var(--c-icloud)">${icon("cloud", 18)}</span>`,
+    state: icloudFresh(reverify),
+    body: icloudBody,
+    foot: icloudFoot,
+    onDismiss: () => void api.icloudCancel(),
+  });
+  if (reverify) void icloudCall(api.icloudReverify());
+}
+
+function icloudBody(): string {
+  const st = MODAL!.state;
+  const phase = st.phase as ICloudPhase;
+  const n = phase === "creds" ? 0 : phase === "done" ? 2 : 1;
+  const steps = `<div class="steps">${[0, 1, 2].map((i) => `<span class="${i <= n ? "on" : ""}"></span>`).join("")}</div>`;
+  const err = st.err ? `<div class="banner err" role="alert">${icon("alert", 16)}<div class="grow">${esc(st.err as string)}</div></div>` : "";
+  const busy = (what: string) => `<div class="progress indet" style="max-width:240px;margin:14px auto 0"><div></div></div><p class="small muted" style="text-align:center">${what}</p>`;
+  if (phase === "creds")
+    return `${steps}<div class="stack">
+      <div class="field"><label for="ic-user">Apple ID</label><input class="input" id="ic-user" data-input="modal" data-k="appleId" value="${esc(st.appleId as string)}" autocomplete="username" spellcheck="false" ${st.busy ? "disabled" : "autofocus"}></div>
+      <div class="field"><label for="ic-pw">Password</label><input class="input" id="ic-pw" type="password" autocomplete="current-password" data-input="modal" data-k="pw" data-enter="icloud-continue" ${st.busy ? "disabled" : ""}>
+        <div class="hint">Sent only to the helper running on this computer, which keeps it encrypted with a key from Rustash's vault. Apple then sends a code to your devices.</div></div>
+      <div class="banner info">${icon("info", 16)}<div class="grow">iCloud <b style="display:inline">Advanced Data Protection</b> must be off, and “Access iCloud Data on the Web” on (Apple ID settings on your iPhone or Mac).</div></div>
+      ${err}
+      ${st.busy ? busy("Signing in to Apple…") : ""}
+    </div>`;
+  if (phase === "wait") return `${steps}<div class="empty" style="padding:16px"><h2>Contacting Apple</h2>${busy("Apple sends a new code to your trusted devices…")}</div>`;
+  if (phase === "code") {
+    const sms = st.sms as boolean;
+    return `${steps}<div style="text-align:center">
+      <div class="ill" style="width:54px;height:54px;border-radius:14px;margin:0 auto 12px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent-text)">${icon("shield", 26)}</div>
+      <h2>Enter verification code</h2><p class="muted">${st.reverify && !sms ? "Apple asks for a new code about every 30 days. " : ""}${sms ? "Enter the 6-digit code from the text message." : "Enter the 6-digit code shown on your iPhone, iPad or Mac."}</p>
+      <div class="code-inputs" style="margin:18px 0">${(st.digits as string[])
+        .map((v, i) => `<input id="code-${i}" inputmode="numeric" autocomplete="one-time-code" maxlength="6" value="${esc(v)}" data-input="code" data-i="${i}" data-enter="icloud-verify" aria-label="Digit ${i + 1}" ${st.busy ? "disabled" : i === 0 ? "autofocus" : ""}>`)
+        .join("")}</div>
+      ${err}
+      ${st.busy ? busy("Checking the code…") : sms ? "" : `<p class="small muted">No code? <button class="link-btn" data-action="icloud-sms">Text me instead</button></p>`}
+    </div>`;
+  }
+  if (phase === "phone")
+    return `${steps}<div class="stack"><p style="margin-top:0">${esc((st.prompt as string) || "Which phone number should Apple text?")}</p>
+      ${(st.options as { value: string; label: string }[])
+        .map(
+          (o) =>
+            `<label class="row" style="gap:8px;cursor:pointer"><input type="radio" name="ic-phone" data-change="icloud-phone" value="${esc(o.value)}" ${st.choice === o.value ? "checked" : ""}> ${esc(o.label)}</label>`,
+        )
+        .join("")}
+      ${err}${st.busy ? busy("Asking Apple to send a text…") : ""}</div>`;
+  if (phase === "question")
+    return `${steps}<div class="stack"><p style="margin-top:0">${esc(st.prompt as string)}</p>
+      <div class="field"><input class="input" id="ic-answer" data-input="modal" data-k="answer" data-enter="icloud-question" autofocus></div>${err}</div>`;
+  if (phase === "done")
+    return `${steps}<div class="empty" style="padding:20px"><div class="ill" style="width:60px;height:60px;background:var(--ok-soft);color:var(--ok)">${icon("check", 28)}</div>
+      <h2>${st.reverify ? "iCloud verified" : "iCloud Drive connected"}</h2><p>Signed in as <b>${esc(st.acct as string)}</b>. ${
+        st.days != null ? `Apple will ask for a new code in about ${st.days} days; Rustash reminds you before then.` : "Apple will ask you to re-verify every so often; Rustash will let you know."
+      }</p></div>`;
+  return `<div class="banner err" role="alert">${icon("alert", 16)}<div class="grow"><b>${esc(st.failTitle as string)}</b>${esc(st.failMsg as string)}</div></div>`;
+}
+
+function icloudFoot(): string {
+  const st = MODAL!.state;
+  const phase = st.phase as ICloudPhase;
+  const cancel = `<button class="btn" data-action="dismiss-modal">Cancel</button>`;
+  const dis = st.busy ? "disabled" : "";
+  switch (phase) {
+    case "creds":
+      return `${cancel}<button class="btn primary" data-action="icloud-continue" ${dis}>Continue</button>`;
+    case "wait":
+      return cancel;
+    case "code":
+      return `${cancel}<button class="btn primary" data-action="icloud-verify" ${dis}>Verify</button>`;
+    case "phone":
+      return `${cancel}<button class="btn primary" data-action="icloud-phone-send" ${dis || (st.choice ? "" : "disabled")}>Send code</button>`;
+    case "question":
+      return `${cancel}<button class="btn primary" data-action="icloud-question">Continue</button>`;
+    case "done":
+      return `<button class="btn primary" data-action="close-modal">Done</button>`;
+    default:
+      return `<button class="btn" data-action="close-modal">Close</button><button class="btn primary" data-action="icloud-retry">Try again</button>`;
+  }
+}
+
+function icloudShow(step: ICloudStep): void {
+  const st = MODAL!.state;
+  st.err = "";
+  switch (step.step) {
+    case "code":
+      st.phase = "code";
+      st.sms = step.sms;
+      st.digits = ["", "", "", "", "", ""];
+      if (step.error) st.err = step.error;
+      break;
+    case "choosePhone":
+      st.phase = "phone";
+      st.prompt = step.prompt;
+      st.options = step.options;
+      st.choice = step.options[0]?.value ?? "";
+      break;
+    case "question":
+      st.phase = "question";
+      st.prompt = step.prompt;
+      st.answer = "";
+      break;
+    case "connected":
+      st.phase = "done";
+      st.acct = step.account;
+      st.days = step.trust?.daysLeft ?? null;
+      st.pw = "";
+      toast(st.reverify ? "iCloud verified" : "iCloud Drive connected");
+      break;
+  }
+}
+
+/** Run one step against the sidecar and move the dialog on. */
+async function icloudCall(p: Promise<ICloudResult>): Promise<void> {
+  const st = MODAL?.state;
+  if (!st) return;
+  st.busy = true;
+  st.err = "";
+  renderModal();
+  let res: ICloudResult;
+  try {
+    res = await p;
+  } catch (e) {
+    const msg = errText(e);
+    if (MODAL?.id !== "icloud") return;
+    if (/vault is locked/i.test(msg)) {
+      const rv = st.reverify as boolean;
+      closeModal();
+      openUnlock(() => openICloud(rv));
+      return;
+    }
+    Object.assign(st, { busy: false, phase: "fail", failTitle: "iCloud sign-in failed", failMsg: msg });
+    renderModal();
+    return;
+  }
+  if (MODAL?.id !== "icloud") return;
+  st.busy = false;
+  if ("Ok" in res) icloudShow(res.Ok);
+  else {
+    const f = res.Err;
+    if (f.retry) {
+      st.err = f.message;
+      st.digits = ["", "", "", "", "", ""];
+    } else if (f.problem === "wrong_password" && !st.reverify) {
+      st.phase = "creds";
+      st.pw = "";
+      st.err = f.message;
+    } else Object.assign(st, { phase: "fail", failTitle: f.title, failMsg: f.message });
+  }
+  renderModal(true);
+  void loadAccounts();
 }
 
 /* ---------- vault dialogs ---------- */
@@ -271,10 +453,10 @@ function draftFrom(s: SourceView | null, path = ""): Draft {
     locals: locals.map((t) => ({ ...t })),
     localOn: s ? locals.length > 0 : true,
     clouds: {
+      icloud: cloudDraft(s, "icloud"),
       gdrive: cloudDraft(s, "gdrive"),
       onedrive: cloudDraft(s, "onedrive"),
     },
-    kept: s ? s.targets.filter((t) => t.kind === "icloud").map((t) => ({ ...t })) : [],
     ex: s ? fromDto(s.exclude) : newSourceDraft(),
     pathInfo: null,
     localInfo: {},
@@ -290,7 +472,7 @@ function cloudDraft(s: SourceView | null, k: NativeCloud): Draft["clouds"][Nativ
 /** Default folder for a new cloud destination: named after the source. */
 export function defaultCloudPath(k: NativeCloud, name: string): string {
   const n = name.trim().replace(/[\\/:*?"<>|]+/g, "-") || "Backup";
-  return k === "gdrive" ? `Rustash/${n}` : n;
+  return k === "onedrive" ? n : `Rustash/${n}`;
 }
 
 function draftInput(d: Draft): SourceInput {
@@ -303,7 +485,6 @@ function draftInput(d: Draft): SourceInput {
     targets: [
       ...(d.localOn ? d.locals : []),
       ...NATIVE.filter((k) => d.clouds[k].on).map((k) => ({ id: d.clouds[k].id, kind: k, path: d.clouds[k].path.trim() })),
-      ...d.kept,
     ],
   };
 }
@@ -315,7 +496,6 @@ function startEdit(s: SourceView | null, opts: { path?: string; copyOf?: SourceV
     ui.draft.id = "";
     ui.draft.name = `${opts.copyOf.name} (copy)`;
     ui.draft.locals = [];
-    ui.draft.kept = [];
     for (const k of NATIVE) ui.draft.clouds[k] = { on: false, id: "", path: "" };
   }
   ui.draftNew = !s;
@@ -605,6 +785,11 @@ function onRunEvent(r: RunView, ev: GuiEvent): void {
           j.bytesTotal = e.bytes;
           break;
         }
+        case "trash_started": {
+          const j = job(r, e.job);
+          j.current = `Moving ${fmt(e.items)} item${e.items === 1 ? "" : "s"} (${fmt(e.files)} files) to the trash folder…`;
+          break;
+        }
         case "warning":
           if (r.warnings.length < 200) r.warnings.push({ source: e.source, path: e.path, message: e.message });
           break;
@@ -835,6 +1020,48 @@ const A: Record<string, Act> = {
   "cancel-signin": () => {
     void api.cancelSignIn();
     closeModal();
+  },
+  "icloud-sign-in": () => openICloud(false),
+  "icloud-reverify": () => openICloud(true),
+  "icloud-continue": () => {
+    const st = MODAL?.state;
+    if (!st || st.busy) return;
+    const id = (st.appleId as string).trim();
+    if (!id || !st.pw) {
+      st.err = "Enter your Apple ID and password.";
+      renderModal();
+      return;
+    }
+    void icloudCall(api.icloudBegin(id, st.pw as string));
+  },
+  "icloud-verify": () => {
+    const st = MODAL?.state;
+    if (!st || st.busy) return;
+    const code = (st.digits as string[]).join("");
+    if (!/^\d{6}$/.test(code)) {
+      st.err = "Enter all 6 digits.";
+      renderModal();
+      return;
+    }
+    void icloudCall(api.icloudAnswer(code));
+  },
+  "icloud-sms": () => void icloudCall(api.icloudAnswer("sms")),
+  "icloud-phone-send": () => {
+    const st = MODAL?.state;
+    if (st?.choice && !st.busy) void icloudCall(api.icloudAnswer(st.choice as string));
+  },
+  "icloud-question": () => {
+    const st = MODAL?.state;
+    if (st && !st.busy) void icloudCall(api.icloudAnswer((st.answer as string).trim()));
+  },
+  "icloud-retry": () => {
+    const st = MODAL?.state;
+    if (!st) return;
+    const rv = st.reverify as boolean;
+    const id = st.appleId;
+    Object.assign(st, icloudFresh(rv), { appleId: id });
+    renderModal(true);
+    if (rv) void icloudCall(api.icloudReverify());
   },
   "copy-signin-link": () => copyText(MODAL?.state.url as string, "Sign-in link copied"),
   "sign-out": (el) => {
@@ -1203,6 +1430,11 @@ function draftChanged(path: string): void {
 }
 
 const C: Record<string, (el: HTMLInputElement) => void> = {
+  "icloud-phone": (el) => {
+    if (MODAL?.id !== "icloud") return;
+    MODAL.state.choice = el.value;
+    renderModal();
+  },
   keyring: (el) => {
     const on = el.checked;
     void accountAction(api.setKeyringUnlock(on), on ? "The system keyring unlocks the vault" : "The keyring no longer unlocks the vault; you will need the recovery passphrase");
@@ -1264,6 +1496,26 @@ const C: Record<string, (el: HTMLInputElement) => void> = {
 const I: Record<string, (el: HTMLInputElement) => void> = {
   modal: (el) => {
     if (MODAL) MODAL.state[el.dataset.k!] = el.value;
+  },
+  /* six one-digit boxes; a pasted or autofilled code fills them all */
+  code: (el) => {
+    if (MODAL?.id !== "icloud") return;
+    const d = MODAL.state.digits as string[];
+    let i = Number(el.dataset.i);
+    const typed = el.value.replace(/\D/g, "");
+    if (!typed) {
+      d[i] = "";
+      return;
+    }
+    for (const ch of typed) {
+      if (i > 5) break;
+      d[i] = ch;
+      const box = document.getElementById(`code-${i}`) as HTMLInputElement | null;
+      if (box) box.value = ch;
+      i++;
+    }
+    if (d.every((x) => x)) A["icloud-verify"]!(el, new Event("input"));
+    else document.getElementById(`code-${Math.min(i, 5)}`)?.focus();
   },
   draft: (el) => {
     const d = ui.draft!;

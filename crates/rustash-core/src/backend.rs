@@ -79,7 +79,6 @@ impl Capabilities {
     /// iCloud Drive through the rclone sidecar, as measured by the Phase 0
     /// spike (spike/icloud/README.md): `Hashes []`, 1 s mtime precision with
     /// sub-seconds dropped, case-insensitive, mkdir/move ≈10 s.
-    /// TODO(phase-3): used by `ICloudBackend`.
     pub fn icloud() -> Self {
         Self {
             case_insensitive: true,

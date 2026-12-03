@@ -18,8 +18,10 @@ clap_complete = "4.6.12"
 ctrlc = "3.5.3"
 indicatif = "0.18.6"
 rpassword = "7.5.5"
+zeroize = "1"
 rustash-auth = { version = "0.1.0", path = "../rustash-auth" }
 rustash-backends = { version = "0.1.0", path = "../rustash-backends" }
+rustash-rclone = { version = "0.1.0", path = "../rustash-rclone" }
 rustash-core = { version = "0.1.0", path = "../rustash-core" }
 rustash-vault = { version = "0.1.0", path = "../rustash-vault" }
 serde = { version = "1.0.229", features = ["derive"] }

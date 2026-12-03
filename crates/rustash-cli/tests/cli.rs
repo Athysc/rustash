@@ -96,13 +96,14 @@ fn help_lists_subcommands() {
 }
 
 #[test]
-fn later_phase_commands_exit_2_with_phase() {
+fn icloud_login_without_terminal_exits_2() {
     let e = Env::new();
     e.cmd()
         .args(["account", "login", "icloud"])
+        .write_stdin("")
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("Phase 3"));
+        .stderr(predicate::str::contains("needs a terminal"));
 }
 
 #[test]

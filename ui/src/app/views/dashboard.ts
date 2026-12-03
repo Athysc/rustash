@@ -85,6 +85,14 @@ export function viewDashboard(): string {
   const attention = src.filter((s) => ["err", "warn"].includes(health(s).cls));
 
   const banners: string[] = [];
+  for (const m of S.reminders) {
+    if (!provOn(m.kind)) continue;
+    const users = src.filter((s) => s.targets.some((t) => t.kind === m.kind)).map((s) => s.name);
+    if (!users.length && m.level !== "reverify_needed") continue;
+    banners.push(`<div class="banner ${m.level === "expires_soon" ? "warn" : "err"}">${icon("alert", 18)}<div class="grow"><b>${esc(m.title)}</b>${esc(m.message)}${
+      users.length ? ` Used by ${esc(users.join(", "))}.` : ""
+    }</div><button class="btn sm" data-action="icloud-reverify">Re-verify</button></div>`);
+  }
   for (const r of S.poll?.externalRuns ?? []) {
     const names = [...new Set(r.jobs.map((j) => j.source_name))];
     banners.push(`<div class="banner info">${icon("terminal", 18)}<div class="grow"><b>A ${r.dry_run ? "dry run" : "backup"} started from the terminal is running</b>
@@ -121,7 +129,16 @@ function sourceRow(s: SourceView): string {
       const ts = s.targets.filter((t) => t.kind === k);
       const on = ts.length > 0;
       const extra = k === "local" && on ? ` (${ts.length} folder${ts.length === 1 ? "" : "s"})` : "";
-      const later = k === "icloud" && on ? `: kept, runs from Phase ${DEST[k].phase}` : isNative(k) && on && !signedIn(k) && S.accounts ? ": not signed in" : "";
+      const later =
+        isNative(k) && on && S.accounts
+          ? !signedIn(k)
+            ? ": not signed in"
+            : account(k)?.state === "needs_reauth"
+              ? k === "icloud"
+                ? ": re-verify needed"
+                : ": sign in again"
+              : ""
+          : "";
       return destIcon(k, { off: !on, tip: `${DEST[k].short}${extra}${!on ? ": off" : later}` });
     })
     .join("");
@@ -140,7 +157,7 @@ function sourceRow(s: SourceView): string {
   const needSignIn = NATIVE.filter((k) => provOn(k) && s.targets.some((t) => t.kind === k) && S.accounts && (!signedIn(k) || account(k)?.state === "needs_reauth"));
   if (needSignIn.length)
     notes.push(
-      `<div class="warnline">${icon("key", 14)} ${needSignIn.map((k) => DEST[k].label).join(" and ")}: ${needSignIn.some((k) => account(k)?.state === "needs_reauth") ? "sign in again" : "not signed in"}. <button class="link-btn" data-action="go" data-view="accounts">Open Accounts</button></div>`,
+      `<div class="warnline">${icon("key", 14)} ${needSignIn.map((k) => DEST[k].label).join(" and ")}: ${needSignIn.some((k) => account(k)?.state === "needs_reauth") ? (needSignIn.length === 1 && needSignIn[0] === "icloud" ? "re-verify needed" : "sign in again") : "not signed in"}. <button class="link-btn" data-action="go" data-view="accounts">Open Accounts</button></div>`,
     );
   const last = lastRunOf(s);
   const busy = runActive() || !!holder;
@@ -186,7 +203,7 @@ function sourceRow(s: SourceView): string {
 }
 
 /* First run: welcome → choose cloud providers (same switches as Settings) → add first source. */
-export function providerRows(compact: boolean): string {
+export function providerRows(_compact: boolean): string {
   const local = `<div class="acct"><span class="dest-ic lg" style="--c:var(--c-local)">${icon("hdd", 20)}</span>
     <div><div class="t">Local folders &amp; drives</div><div class="d">Another disk, USB drive or network share. Always available.</div></div>
     <label class="switch" data-tip="Always on"><input type="checkbox" checked disabled aria-label="Local folders always available"><span></span></label></div>`;
@@ -197,13 +214,14 @@ export function providerRows(compact: boolean): string {
       const on = onb ? ui.onbProviders[k] : provOn(k);
       const uses = sources().filter((s) => s.targets.some((t) => t.kind === k)).length;
       const a = account(k);
-      const signin = isNative(k)
-        ? a?.state === "signed_in"
+      const signin =
+        a?.state === "signed_in"
           ? `signed in as ${a.account ?? ""}`
           : a?.state === "needs_reauth"
-            ? "sign in again on Accounts"
-            : "sign in on Accounts"
-        : `sign-in arrives in Phase ${DEST[k].phase}`;
+            ? k === "icloud"
+              ? "re-verify on Accounts"
+              : "sign in again on Accounts"
+            : "sign in on Accounts";
       const desc = on
         ? `${DEST[k].desc} · ${esc(signin)}`
         : uses
@@ -211,7 +229,7 @@ export function providerRows(compact: boolean): string {
           : "Hidden everywhere in the app";
       return `<div class="acct">${destIcon(k, { lg: true, tip: false, off: !on })}
       <div><div class="t">${DEST[k].label}</div><div class="d">${desc}</div></div>
-      <div class="row">${on && compact && !isNative(k) ? pill("", `Phase ${DEST[k].phase}`) : ""}<label class="switch"><input type="checkbox" id="prov-${k}" data-change="provider" data-k="${k}" ${on ? "checked" : ""} aria-label="Use ${DEST[k].label}"><span></span></label></div></div>`;
+      <div class="row"><label class="switch"><input type="checkbox" id="prov-${k}" data-change="provider" data-k="${k}" ${on ? "checked" : ""} aria-label="Use ${DEST[k].label}"><span></span></label></div></div>`;
     }).join("")
   );
 }
