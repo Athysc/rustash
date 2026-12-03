@@ -12,6 +12,9 @@ blake3 = "1.8.9"
 filetime = "0.2.30"
 rustash-core = { version = "0.1.0", path = "../rustash-core" }
 
+[target.'cfg(windows)'.dependencies]
+same-file = "1.0.6"
+
 [lints]
 workspace = true
 

@@ -3140,6 +3140,7 @@ dependencies = [
  "blake3",
  "filetime",
  "rustash-core",
+ "same-file",
  "tempfile",
 ]
 

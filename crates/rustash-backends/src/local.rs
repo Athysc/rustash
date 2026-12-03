@@ -64,16 +64,23 @@ fn swap_case(name: &str) -> Option<String> {
     (s != name).then_some(s)
 }
 
+/// Do two paths name the same file system entry (e.g. two spellings of one
+/// name on a case-insensitive directory)? Unknown counts as "different", so
+/// callers never treat a distinct file as the one being renamed.
 #[cfg(unix)]
-fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
 }
 
+/// Windows: compare volume serial number + file index (via `same-file`,
+/// which opens both paths with backup semantics so folders work too).
 #[cfg(not(unix))]
-fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
-    // Both names resolved, so the directory is case-insensitive.
-    true
+fn same_file(a: &Path, b: &Path) -> bool {
+    ::same_file::is_same_file(a, b).unwrap_or(false)
 }
 
 /// Read-only probe: does some entry of `dir` resolve under a case-swapped name?
@@ -83,11 +90,9 @@ fn probe_case_readonly(dir: &Path) -> Option<bool> {
         let Some(swapped) = name.to_str().and_then(swap_case) else {
             continue;
         };
-        let orig = fs::symlink_metadata(e.path()).ok()?;
-        return Some(match fs::symlink_metadata(dir.join(swapped)) {
-            Ok(m) => same_file(&orig, &m),
-            Err(_) => false,
-        });
+        let orig = e.path();
+        fs::symlink_metadata(&orig).ok()?;
+        return Some(same_file(&orig, &dir.join(swapped)));
     }
     None
 }
@@ -395,9 +400,9 @@ impl Backend for LocalBackend {
 
     fn rename(&self, from: &str, to: &str) -> BResult<()> {
         let (f, t) = (self.abs(from), self.abs(to));
-        if let Ok(tm) = fs::symlink_metadata(&t) {
-            let same = fs::symlink_metadata(&f).is_ok_and(|fm| same_file(&fm, &tm));
-            if !same {
+        if fs::symlink_metadata(&t).is_ok() {
+            // Only a case-only rename of the same entry may find `to` present.
+            if !same_file(&f, &t) {
                 return Err(BackendError::io(
                     "rename",
                     t.display().to_string(),
