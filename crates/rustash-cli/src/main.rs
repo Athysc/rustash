@@ -1,11 +1,20 @@
 //! `rustash`: the command-line front-end (plan §4.4).
 //!
-//! Phase 0: the full command surface is declared so `--help` documents the
-//! planned interface. `config path`, `config validate` and `completions` work;
-//! every other command exits with code 2 and says which phase delivers it.
+//! A thin adapter over `rustash-core`: argument parsing, rendering and the
+//! deletion prompt live here; every behaviour lives in the engine, so the
+//! GUI and the CLI always agree.
+
+mod cmds;
+mod run_cmd;
+mod style;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use rustash_core::{ExitCode, config, paths};
+use rustash_core::cancel::Cancel;
+use rustash_core::config::{self, Config};
+use rustash_core::engine::{self, RunEnv, RunRequest, Selection, Trigger};
+use rustash_core::lock::LockDir;
+use rustash_core::state::StateDb;
+use rustash_core::{ExitCode, paths};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -14,7 +23,8 @@ use std::path::PathBuf;
     version,
     about = "One-way mirror backups to local folders, iCloud Drive, Google Drive and OneDrive",
     after_help = "Exit codes: 0 ok, 1 partial failure, 2 usage/config error, 3 sign-in needed, \
-4 source locked, 5 safety guard, 6 nothing could run, 130 interrupted."
+4 source locked, 5 safety guard, 6 nothing could run, 130 interrupted.\n\
+Environment: RUSTASH_CONFIG (config file), RUSTASH_DATA_DIR (state, locks), NO_COLOR."
 )]
 struct Cli {
     /// Use this config file instead of the default (also: RUSTASH_CONFIG).
@@ -29,15 +39,18 @@ struct Cli {
 enum Command {
     /// Mirror sources to their targets (default: sources included in "Run all").
     Run(RunArgs),
-    /// Show which files a source includes and excludes.
+    /// Show which files a source includes and excludes, and why.
     Preview {
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME|ID")]
         source: String,
         /// Only list excluded paths.
         #[arg(long)]
         excluded_only: bool,
+        /// Only list entries up to this folder depth (1 = top level).
         #[arg(long, value_name = "N")]
         max_depth: Option<usize>,
+        #[arg(long, value_enum, default_value_t = Output::Human)]
+        output: Output,
     },
     /// List sources, targets or providers.
     List {
@@ -46,29 +59,37 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Output::Human)]
         output: Output,
     },
-    /// Last run per job, lock state and health.
+    /// Last run per job, lock state and target availability.
     Status {
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME|ID")]
         source: Option<String>,
         #[arg(long, value_enum, default_value_t = Output::Human)]
         output: Output,
     },
-    /// Past runs.
+    /// Past runs (newest first).
     History {
-        #[arg(long, value_name = "N")]
-        limit: Option<usize>,
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "N", default_value_t = 20)]
+        limit: u32,
+        #[arg(long, value_name = "NAME|ID")]
         source: Option<String>,
+        /// Show the warnings and errors of one run.
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<i64>,
+        #[arg(long, value_enum, default_value_t = Output::Human)]
+        output: Output,
     },
-    /// Check config, targets, sign-ins, keyring and the rclone sidecar.
-    Doctor,
+    /// Check config, folders, targets, state and locks.
+    Doctor {
+        #[arg(long, value_enum, default_value_t = Output::Human)]
+        output: Output,
+    },
     /// Sign in to or out of a cloud provider.
     #[command(subcommand)]
     Auth(AuthCommand),
     /// Manage the encrypted credential vault.
     #[command(subcommand)]
     Vault(VaultCommand),
-    /// Inspect and manage config.toml.
+    /// Inspect and edit config.toml (comments are preserved).
     #[command(subcommand)]
     Config(ConfigCommand),
     /// Print a shell completion script.
@@ -95,18 +116,21 @@ struct RunArgs {
     /// Confirm deletions over the deletion limit without asking.
     #[arg(short = 'y', long, visible_alias = "force-deletes")]
     yes: bool,
-    /// Allow mirroring a source folder that is missing or empty.
+    /// Allow mirroring a source folder that is missing or empty (its targets are emptied into their trash).
     #[arg(long)]
     allow_empty_source: bool,
     #[arg(long, value_enum, default_value_t = Output::Human)]
     output: Output,
+    /// No progress bars (automatic when output is not a terminal).
     #[arg(long)]
     no_progress: bool,
-    /// Desktop notification when the run finishes.
+    /// Desktop notification when the run finishes (not available yet).
     #[arg(long)]
     notify: bool,
+    /// Only print problems and the summary.
     #[arg(short, long, conflicts_with = "verbose")]
     quiet: bool,
+    /// List every file operation (-v); debug logging to stderr (-vv).
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
 }
@@ -142,16 +166,45 @@ enum VaultCommand {
 enum ConfigCommand {
     /// Print the config file path in use.
     Path,
-    /// Parse and validate the config file.
+    /// Parse and validate the config file (including exclusion rules).
     Validate,
-    /// Open the config file in $EDITOR.
+    /// Write a commented starter config.
+    Init {
+        /// Overwrite an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Open the config file in $VISUAL / $EDITOR, then validate it.
     Edit,
-    /// Export the config (secrets excluded unless --with-secrets).
+    /// Add a source folder.
+    AddSource {
+        name: String,
+        path: PathBuf,
+        /// Leave it out of "Run all".
+        #[arg(long)]
+        exclude_from_run_all: bool,
+    },
+    /// Add a target to a source (local folders in this version).
+    AddTarget {
+        /// Source name or id.
+        source: String,
+        /// Absolute folder path (local), or a path relative to the provider root (cloud).
+        path: String,
+        #[arg(long, value_enum, default_value_t = KindArg::Local)]
+        kind: KindArg,
+    },
+    /// Remove a source from the config (nothing at its targets is touched).
+    RemoveSource { source: String },
+    /// Remove a target by id (nothing at the target is touched).
+    RemoveTarget { target: String },
+    /// Set a value: settings.*, settings.safety.*, providers.<kind>.enabled, sources.<name>.include_in_run_all.
+    Set { key: String, value: String },
+    /// Print the config (secrets are never in it; --with-secrets needs the vault, Phase 2).
     Export {
         #[arg(long)]
         with_secrets: bool,
     },
-    /// Import a config file.
+    /// Validate a config file and install it (the current file is kept as config.toml.bak).
     Import { file: PathBuf },
 }
 
@@ -162,8 +215,8 @@ enum ListWhat {
     Providers,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug)]
-enum Output {
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
     Human,
     Json,
     Ndjson,
@@ -177,6 +230,25 @@ enum Provider {
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
+enum KindArg {
+    Local,
+    Icloud,
+    Gdrive,
+    Onedrive,
+}
+
+impl From<KindArg> for rustash_core::TargetKind {
+    fn from(k: KindArg) -> Self {
+        match k {
+            KindArg::Local => Self::Local,
+            KindArg::Icloud => Self::Icloud,
+            KindArg::Gdrive => Self::Gdrive,
+            KindArg::Onedrive => Self::Onedrive,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
 enum Shell {
     Bash,
     Fish,
@@ -186,24 +258,76 @@ enum Shell {
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
+    let verbose = match &cli.command {
+        Command::Run(a) => a.verbose,
+        _ => 0,
+    };
+    init_logging(verbose);
     dispatch(cli).into()
 }
 
+fn init_logging(verbose: u8) {
+    let default = match verbose {
+        0 | 1 => "warn",
+        2 => "debug",
+        _ => "trace",
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_env("RUSTASH_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .without_time()
+        .try_init();
+}
+
 fn dispatch(cli: Cli) -> ExitCode {
+    let cfg = cli.config;
     match cli.command {
-        Command::Config(ConfigCommand::Path) => config_path(cli.config),
-        Command::Config(ConfigCommand::Validate) => config_validate(cli.config),
+        Command::Run(args) => run(cfg, args),
+        Command::Preview {
+            source,
+            excluded_only,
+            max_depth,
+            output,
+        } => cmds::preview(cfg, &source, excluded_only, max_depth, output),
+        Command::List { what, output } => cmds::list(
+            cfg,
+            match what {
+                ListWhat::Sources => "sources",
+                ListWhat::Targets => "targets",
+                ListWhat::Providers => "providers",
+            },
+            output,
+        ),
+        Command::Status { source, output } => cmds::status(cfg, source.as_deref(), output),
+        Command::History {
+            limit,
+            source,
+            run,
+            output,
+        } => cmds::history(cfg, limit, source.as_deref(), run, output),
+        Command::Doctor { output } => cmds::doctor(cfg, output),
+        Command::Config(c) => match c {
+            ConfigCommand::Path => cmds::config_path(cfg),
+            ConfigCommand::Validate => cmds::config_validate(cfg),
+            ConfigCommand::Init { force } => cmds::config_init(cfg, force),
+            ConfigCommand::Edit => cmds::config_edit(cfg),
+            ConfigCommand::AddSource {
+                name,
+                path,
+                exclude_from_run_all,
+            } => cmds::config_add_source(cfg, &name, &path, exclude_from_run_all),
+            ConfigCommand::AddTarget { source, path, kind } => {
+                cmds::config_add_target(cfg, &source, &path, kind.into())
+            }
+            ConfigCommand::RemoveSource { source } => cmds::config_mutate(cfg, |d| d.remove_source(&source)),
+            ConfigCommand::RemoveTarget { target } => cmds::config_mutate(cfg, |d| d.remove_target(&target)),
+            ConfigCommand::Set { key, value } => cmds::config_mutate(cfg, |d| d.set_key(&key, &value)),
+            ConfigCommand::Export { with_secrets } => cmds::config_export(cfg, with_secrets),
+            ConfigCommand::Import { file } => cmds::config_import(cfg, &file),
+        },
         Command::Completions { shell } => completions(shell),
-        // TODO(phase-1): engine-backed commands.
-        Command::Run(_) => not_yet("run", 1),
-        Command::Preview { .. } => not_yet("preview", 1),
-        Command::List { .. } => not_yet("list", 1),
-        Command::Status { .. } => not_yet("status", 1),
-        Command::History { .. } => not_yet("history", 1),
-        Command::Doctor => not_yet("doctor", 1),
-        Command::Config(ConfigCommand::Edit) => not_yet("config edit", 1),
-        Command::Config(ConfigCommand::Export { .. }) => not_yet("config export", 1),
-        Command::Config(ConfigCommand::Import { .. }) => not_yet("config import", 1),
         // TODO(phase-2): vault and OAuth sign-in; TODO(phase-3): iCloud sign-in.
         Command::Auth(AuthCommand::Login {
             provider: Provider::Icloud,
@@ -219,44 +343,140 @@ fn not_yet(command: &str, phase: u8) -> ExitCode {
     ExitCode::UsageOrConfig
 }
 
-fn resolve(explicit: Option<PathBuf>) -> Result<PathBuf, ExitCode> {
+/// Resolve the config path or explain why not.
+pub fn resolve(explicit: Option<PathBuf>) -> Result<PathBuf, ExitCode> {
     paths::resolve_config_path(explicit).ok_or_else(|| {
         eprintln!("rustash: cannot determine a config location (no home directory); use --config <FILE>");
         ExitCode::UsageOrConfig
     })
 }
 
-fn config_path(explicit: Option<PathBuf>) -> ExitCode {
-    match resolve(explicit) {
-        Ok(p) => {
-            println!("{}", p.display());
-            ExitCode::Ok
-        }
-        Err(code) => code,
-    }
-}
-
-fn config_validate(explicit: Option<PathBuf>) -> ExitCode {
-    let path = match resolve(explicit) {
-        Ok(p) => p,
-        Err(code) => return code,
-    };
+/// Load and validate the config (exit 2 with a friendly message on error).
+pub fn load_config(explicit: Option<PathBuf>) -> Result<(PathBuf, Config), ExitCode> {
+    let path = resolve(explicit)?;
     match config::load(&path) {
-        Ok(cfg) => {
-            let targets: usize = cfg.sources.iter().map(|s| s.targets.len()).sum();
-            println!(
-                "{}: OK ({} source(s), {} target(s), {} in Run all)",
-                path.display(),
-                cfg.sources.len(),
-                targets,
-                cfg.run_all_sources().count()
+        Ok(c) => Ok((path, c)),
+        Err(config::ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "rustash: no config at {}. Create one with `rustash config init`, then `rustash config add-source`.",
+                path.display()
             );
-            ExitCode::Ok
+            Err(ExitCode::UsageOrConfig)
         }
         Err(e) => {
             eprintln!("rustash: {e}");
-            ExitCode::UsageOrConfig
+            Err(ExitCode::UsageOrConfig)
         }
+    }
+}
+
+/// Open the state DB and lock directory.
+pub fn open_state() -> Result<(StateDb, LockDir), ExitCode> {
+    let (Some(db), Some(locks)) = (paths::state_db_path(), paths::lock_dir()) else {
+        eprintln!("rustash: cannot determine a data directory (no home directory); set RUSTASH_DATA_DIR");
+        return Err(ExitCode::UsageOrConfig);
+    };
+    match StateDb::open(&db) {
+        Ok(s) => Ok((s, LockDir::new(locks))),
+        Err(e) => {
+            eprintln!("rustash: {e} ({})", db.display());
+            Err(ExitCode::Partial)
+        }
+    }
+}
+
+fn run(explicit: Option<PathBuf>, a: RunArgs) -> ExitCode {
+    let (_, cfg) = match load_config(explicit) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let (mut state, locks) = match open_state() {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    if a.notify {
+        eprintln!("rustash: --notify is not available yet (planned for Phase 4); continuing without it.");
+    }
+    let cancel = Cancel::new();
+    {
+        let c = cancel.clone();
+        let _ = ctrlc::set_handler(move || {
+            if c.is_cancelled() {
+                std::process::exit(130);
+            }
+            eprintln!("\nrustash: stopping after the current files (Ctrl-C again to quit immediately)…");
+            c.cancel();
+        });
+    }
+    let selection = if a.all_sources {
+        Selection::AllSources
+    } else if !a.source.is_empty() {
+        Selection::Named(a.source.clone())
+    } else {
+        Selection::RunAll
+    };
+    let req = RunRequest {
+        selection,
+        targets: a.target.clone(),
+        dry_run: a.dry_run,
+        yes: a.yes,
+        allow_empty_source: a.allow_empty_source,
+        trigger: Trigger::Cli,
+    };
+    let display = run_cmd::Display::new(a.output, a.no_progress, a.quiet, a.verbose);
+    let human;
+    let ui: &dyn rustash_core::report::RunUi = match a.output {
+        Output::Human => {
+            human = run_cmd::HumanUi::new(display);
+            &human
+        }
+        Output::Json => &run_cmd::JsonUi,
+        Output::Ndjson => &run_cmd::NdjsonUi,
+    };
+    let open = |t: &config::Target| rustash_backends::open(t);
+    let res = engine::run(
+        RunEnv {
+            config: &cfg,
+            state: &mut state,
+            locks: &locks,
+            open: &open,
+            ui,
+            cancel: &cancel,
+            now: std::time::SystemTime::now(),
+        },
+        &req,
+    );
+    match res {
+        Ok(report) => {
+            if a.output == Output::Json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            }
+            code_from(report.exit_code)
+        }
+        Err(e) => {
+            if a.output == Output::Json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "version": rustash_core::VERSION, "exit_code": 2, "error": e.to_string() })
+                );
+            } else {
+                eprintln!("rustash: {e}");
+            }
+            e.exit_code()
+        }
+    }
+}
+
+fn code_from(c: u8) -> ExitCode {
+    match c {
+        0 => ExitCode::Ok,
+        1 => ExitCode::Partial,
+        2 => ExitCode::UsageOrConfig,
+        3 => ExitCode::SignInNeeded,
+        4 => ExitCode::Locked,
+        5 => ExitCode::SafetyGuard,
+        6 => ExitCode::NothingRan,
+        _ => ExitCode::Interrupted,
     }
 }
 

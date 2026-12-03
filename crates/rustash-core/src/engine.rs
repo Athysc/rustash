@@ -1,0 +1,1040 @@
+//! Run orchestration (plan §5.2): select sources, lock, scan each source
+//! once, plan every job, evaluate the guards across **all** jobs, ask once,
+//! then execute and record.
+//!
+//! Guards (plan §5.4):
+//! - **Missing or empty source** (hard stop, exit 5): only
+//!   `allow_empty_source` overrides it; the run-level confirmation does not.
+//! - **Deletion limit** (global `max_delete_count` / `max_delete_percent`)
+//!   and **unmarked / foreign target folders**: collected over all jobs and
+//!   confirmed once. Confirm ⇒ every delete in the run proceeds. Decline (or
+//!   no terminal and no `--yes`) ⇒ tripped jobs copy but do not delete (exit
+//!   5); folders that are not Rustash's are not touched at all.
+
+use crate::backend::{Backend, EntryKind, Health, Listing};
+use crate::cancel::Cancel;
+use crate::config::{CompareMode, Config, DeletionMode, Source, SymlinkPolicy, Target};
+use crate::exclude::{ExcludeMatcher, RuleError};
+use crate::exec::{self, ExecCtx};
+use crate::exit::ExitCode;
+use crate::lock::{LockDir, LockGuard, TryLock};
+use crate::model::TargetKind;
+use crate::names;
+use crate::plan::{self, Plan, PlanOptions, PlanSkip};
+use crate::providers::{Availability, Registry};
+use crate::report::{
+    Event, Issue, JobReport, JobStatus, RunReport, RunUi, SourceReport, Summary, TripReason, TrippedJob,
+};
+use crate::scan::{self, RootState, ScanOptions, ScanResult};
+use crate::state::{EventRow, IndexEntry, JobRow, StateDb, now_rfc3339};
+use crate::trash;
+use std::collections::HashSet;
+use std::time::{Instant, SystemTime};
+
+/// The percentage rule only applies once more than this many files would be
+/// trashed, so removing 1 of 3 files in a tiny folder does not prompt.
+/// The count rule (`max_delete_count`) always applies.
+pub const PERCENT_RULE_MIN_FILES: u64 = 10;
+
+/// Issues kept in a report per job (all are stored in history, capped).
+const REPORT_ISSUES: usize = 50;
+
+/// Which sources a run processes (D9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    /// Sources with `include_in_run_all = true` (`rustash run`).
+    RunAll,
+    /// Named sources (name or id), regardless of the toggle.
+    Named(Vec<String>),
+    /// Every source (`--all-sources`).
+    AllSources,
+}
+
+impl Selection {
+    fn scope(&self) -> &'static str {
+        match self {
+            Self::RunAll => "run_all",
+            Self::Named(_) => "selected",
+            Self::AllSources => "all_sources",
+        }
+    }
+}
+
+/// Who started the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    Cli,
+    Gui,
+}
+
+/// A run request.
+#[derive(Debug, Clone)]
+pub struct RunRequest {
+    pub selection: Selection,
+    /// Restrict to target kinds (`local`, `icloud`, ...) or target ids.
+    pub targets: Vec<String>,
+    pub dry_run: bool,
+    /// `--yes` / `--force-deletes`.
+    pub yes: bool,
+    pub allow_empty_source: bool,
+    pub trigger: Trigger,
+}
+
+/// Errors that stop a run before it starts (exit 2).
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("no source named or with id {}", .0.join(", "))]
+    UnknownSource(Vec<String>),
+    #[error("unknown target {0:?}: use local, icloud, gdrive, onedrive or a target id")]
+    UnknownTarget(String),
+    #[error("no sources to run: switch on \"Include in Run all\" for at least one source, or pass --source")]
+    NothingSelected,
+    #[error("none of the selected sources has a target matching --target {}", .0.join(", "))]
+    NoMatchingTargets(Vec<String>),
+    #[error("source {name}: {err}")]
+    Rules { name: String, err: RuleError },
+    #[error(transparent)]
+    State(#[from] crate::state::StateError),
+}
+
+impl RunError {
+    pub fn exit_code(&self) -> ExitCode {
+        ExitCode::UsageOrConfig
+    }
+}
+
+/// Opens the backend for a target; `Err` carries a user-facing message.
+pub type OpenBackend = dyn Fn(&Target) -> Result<Box<dyn Backend>, String>;
+
+/// What a run needs from its environment.
+pub struct RunEnv<'a> {
+    pub config: &'a Config,
+    pub state: &'a mut StateDb,
+    pub locks: &'a LockDir,
+    /// Opens the backend for a target (see `rustash_backends::open`).
+    pub open: &'a OpenBackend,
+    pub ui: &'a dyn RunUi,
+    pub cancel: &'a Cancel,
+    /// Clock for trash batch names and pruning (tests use a fixed time).
+    pub now: SystemTime,
+}
+
+/// Resolve the selection to sources, in config order.
+pub fn select_sources<'c>(config: &'c Config, sel: &Selection) -> Result<Vec<&'c Source>, RunError> {
+    let out: Vec<&Source> = match sel {
+        Selection::RunAll => config.run_all_sources().collect(),
+        Selection::AllSources => config.sources.iter().collect(),
+        Selection::Named(names) => {
+            let mut missing = Vec::new();
+            let mut ids = HashSet::new();
+            for n in names {
+                match config.find_source(n) {
+                    Some(s) => {
+                        ids.insert(s.id.as_str());
+                    }
+                    None => missing.push(n.clone()),
+                }
+            }
+            if !missing.is_empty() {
+                return Err(RunError::UnknownSource(missing));
+            }
+            config.sources.iter().filter(|s| ids.contains(s.id.as_str())).collect()
+        }
+    };
+    if out.is_empty() {
+        return Err(RunError::NothingSelected);
+    }
+    Ok(out)
+}
+
+fn target_selected(t: &Target, filter: &[String]) -> bool {
+    filter.is_empty()
+        || filter
+            .iter()
+            .any(|f| f == &t.id || f.eq_ignore_ascii_case(t.kind.as_str()))
+}
+
+/// Contents of the `.rustash-job` marker for a job.
+pub fn marker_contents(source: &Source, target: &Target) -> String {
+    format!(
+        "# Rustash job root: this folder is a one-way mirror managed by Rustash.\n\
+         # Files deleted from the source wait in .rustash/trash for a while.\n\
+         job = \"{}/{}\"\nsource_name = \"{}\"\ncreated = \"{}\"\n",
+        source.id,
+        target.id,
+        source.name.replace('"', "'"),
+        now_rfc3339()
+    )
+}
+
+/// The `job = "..."` value of a marker.
+pub fn marker_job(contents: &str) -> Option<&str> {
+    contents.lines().find_map(|l| {
+        let v = l.trim().strip_prefix("job")?.trim_start().strip_prefix('=')?.trim();
+        v.strip_prefix('"')?.strip_suffix('"')
+    })
+}
+
+/// Deletion-limit check for one job (plan §5.4 item 3).
+pub fn deletion_limit_trip(trash_files: u64, target_files: u64, max_count: u64, max_percent: u8) -> bool {
+    trash_files > max_count
+        || (trash_files > PERCENT_RULE_MIN_FILES
+            && target_files > 0
+            && trash_files * 100 > u64::from(max_percent) * target_files)
+}
+
+struct Prepared<'a> {
+    job: usize,
+    source_idx: usize,
+    target: &'a Target,
+    backend: Option<Box<dyn Backend>>,
+    location: String,
+    /// Final status if the job will not execute.
+    blocked: Option<(JobStatus, String)>,
+    plan: Plan,
+    root_exists: bool,
+    marker_ok: bool,
+    partials: Vec<String>,
+    trip: Option<TripReason>,
+    index_count: u64,
+    issues: Vec<Issue>,
+}
+
+struct PreparedSource<'a> {
+    source: &'a Source,
+    _lock: Option<LockGuard>,
+    locked_by: Option<String>,
+    scan: Option<ScanResult>,
+    guard: Option<String>,
+}
+
+fn skip_issues(plan: &Plan) -> Vec<Issue> {
+    plan.skipped
+        .iter()
+        .map(|(rel, why)| {
+            let (kind, message) = match why {
+                PlanSkip::CaseConflict { with } => (
+                    "case_conflict",
+                    format!("not copied: same name as {with:?} on this case-insensitive target"),
+                ),
+                PlanSkip::NameNotAllowed { problem } => {
+                    ("name_invalid", format!("skipped: name not allowed ({problem})"))
+                }
+                PlanSkip::ParentSkipped => ("parent_skipped", "skipped: its folder was skipped".to_owned()),
+                PlanSkip::TooLargeForTarget { size, limit } => (
+                    "too_large",
+                    format!("skipped: {size} bytes exceeds the target's limit of {limit}"),
+                ),
+                PlanSkip::SymlinkUnsupported => (
+                    "symlink_unsupported",
+                    "skipped: this target cannot store symbolic links".to_owned(),
+                ),
+            };
+            Issue {
+                kind: kind.into(),
+                path: Some(rel.clone()),
+                message,
+                level: "warn",
+            }
+        })
+        .collect()
+}
+
+/// Run a backup. Returns the report; its `exit_code` follows plan §4.4.
+pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
+    let RunEnv {
+        config,
+        state,
+        locks,
+        open,
+        ui,
+        cancel,
+        now,
+    } = env;
+    let started = Instant::now();
+    let sources = select_sources(config, &req.selection)?;
+    for f in &req.targets {
+        let known = TargetKind::ALL.iter().any(|k| f.eq_ignore_ascii_case(k.as_str()))
+            || config.sources.iter().flat_map(|s| &s.targets).any(|t| &t.id == f);
+        if !known {
+            return Err(RunError::UnknownTarget(f.clone()));
+        }
+    }
+    if !sources
+        .iter()
+        .any(|s| s.targets.iter().any(|t| target_selected(t, &req.targets)))
+    {
+        return Err(RunError::NoMatchingTargets(req.targets.clone()));
+    }
+    // Compile all exclusion rules first: a typo is a config error (exit 2).
+    let mut matchers = Vec::new();
+    for s in &sources {
+        matchers.push(
+            ExcludeMatcher::new(&config.defaults.exclude, &s.exclude).map_err(|err| RunError::Rules {
+                name: s.name.clone(),
+                err,
+            })?,
+        );
+    }
+
+    let _ = state.mark_stale_runs(|id| locks.run_is_alive(id));
+    let trigger = match req.trigger {
+        Trigger::Cli => "cli",
+        Trigger::Gui => "gui",
+    };
+    let run_id = state.begin_run(trigger, req.selection.scope(), req.dry_run)?;
+    let _run_lock = locks.lock_run(run_id).ok();
+    let holder = format!("pid {} ({trigger}, run {run_id})", std::process::id());
+    let registry = Registry::new(config);
+    let settings = &config.settings;
+    let safety = &settings.safety;
+
+    ui.event(&Event::RunStarted {
+        run_id: Some(run_id),
+        dry_run: req.dry_run,
+        scope: req.selection.scope().into(),
+        sources: sources.len(),
+        configured: config.sources.len(),
+    });
+
+    // ---- Prepare: lock, scan once per source, plan every job ----
+    let mut psources: Vec<PreparedSource<'_>> = Vec::new();
+    let mut jobs: Vec<Prepared<'_>> = Vec::new();
+    let mut cancelled = false;
+
+    for (si, src) in sources.iter().enumerate() {
+        let mut ps = PreparedSource {
+            source: src,
+            _lock: None,
+            locked_by: None,
+            scan: None,
+            guard: None,
+        };
+        let targets: Vec<&Target> = src
+            .targets
+            .iter()
+            .filter(|t| target_selected(t, &req.targets))
+            .collect();
+        if !req.dry_run {
+            match locks.lock_source(&src.id, &holder) {
+                Ok(TryLock::Acquired(g)) => ps._lock = Some(g),
+                Ok(TryLock::Held(h)) => {
+                    let h = h.unwrap_or_else(|| "another Rustash process".into());
+                    ui.event(&Event::SourceLocked {
+                        source: src.name.clone(),
+                        holder: h.clone(),
+                    });
+                    ps.locked_by = Some(h.clone());
+                    for t in targets {
+                        jobs.push(blocked_job(
+                            jobs.len(),
+                            si,
+                            t,
+                            (JobStatus::Locked, format!("source is being backed up by {h}")),
+                        ));
+                    }
+                    psources.push(ps);
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!("cannot create lock for {}: {e}; continuing without lock", src.name);
+                }
+            }
+        }
+        if cancelled || cancel.is_cancelled() {
+            cancelled = true;
+            for t in targets {
+                jobs.push(blocked_job(
+                    jobs.len(),
+                    si,
+                    t,
+                    (JobStatus::Cancelled, "interrupted".into()),
+                ));
+            }
+            psources.push(ps);
+            continue;
+        }
+
+        ui.event(&Event::ScanStarted {
+            source: src.name.clone(),
+            path: src.path.display().to_string(),
+        });
+        let name = src.name.clone();
+        let mut last_emit = Instant::now();
+        let scanned = scan::scan(
+            &src.path,
+            &matchers[si],
+            ScanOptions {
+                symlinks: settings.symlinks,
+                collect_excluded: false,
+            },
+            cancel,
+            &mut |files, bytes| {
+                if last_emit.elapsed().as_millis() >= 100 {
+                    last_emit = Instant::now();
+                    ui.event(&Event::ScanProgress {
+                        source: name.clone(),
+                        files,
+                        bytes,
+                    });
+                }
+            },
+        );
+        let Ok(scan) = scanned else {
+            cancelled = true;
+            for t in targets {
+                jobs.push(blocked_job(
+                    jobs.len(),
+                    si,
+                    t,
+                    (JobStatus::Cancelled, "interrupted".into()),
+                ));
+            }
+            psources.push(ps);
+            continue;
+        };
+        ui.event(&Event::SourceScanned {
+            source: src.name.clone(),
+            path: src.path.display().to_string(),
+            files: scan.files,
+            bytes: scan.bytes,
+            excluded: scan.excluded_count,
+            skipped: scan.skipped.len() as u64,
+        });
+        for sk in &scan.skipped {
+            ui.event(&Event::Warning {
+                job: None,
+                source: src.name.clone(),
+                issue: Issue {
+                    kind: format!("{:?}", sk.kind).to_lowercase(),
+                    path: Some(sk.rel.clone()),
+                    message: sk.message.clone(),
+                    level: "warn",
+                },
+            });
+        }
+
+        let first_job = jobs.len();
+        for t in targets {
+            let job = jobs.len();
+            let avail = registry.availability(t);
+            if avail != Availability::Runnable {
+                let status = match avail {
+                    Availability::ProviderDisabled => JobStatus::SkippedDisabled,
+                    _ => JobStatus::NotSupported,
+                };
+                jobs.push(blocked_job(job, si, t, (status, avail.message(t.kind))));
+                continue;
+            }
+            let backend = match open(t) {
+                Ok(b) => b,
+                Err(e) => {
+                    jobs.push(blocked_job(job, si, t, (JobStatus::NotSupported, e)));
+                    continue;
+                }
+            };
+            let location = backend.location();
+            let mut p = Prepared {
+                job,
+                source_idx: si,
+                target: t,
+                backend: None,
+                location,
+                blocked: None,
+                plan: Plan::default(),
+                root_exists: false,
+                marker_ok: false,
+                partials: Vec::new(),
+                trip: None,
+                index_count: state.index_count(&t.id).unwrap_or(0),
+                issues: Vec::new(),
+            };
+            match backend.probe() {
+                Health::Ready => {}
+                Health::Unavailable(m) => {
+                    p.blocked = Some((JobStatus::Unavailable, m));
+                    jobs.push(p);
+                    continue;
+                }
+                Health::SignInNeeded(m) => {
+                    p.blocked = Some((JobStatus::SignInNeeded, m));
+                    jobs.push(p);
+                    continue;
+                }
+            }
+            let caps = backend.capabilities();
+            let listing = match backend.root_exists() {
+                Ok(true) => {
+                    p.root_exists = true;
+                    match backend.read_marker() {
+                        Ok(Some(m)) => {
+                            let want = format!("{}/{}", src.id, t.id);
+                            match marker_job(&m) {
+                                Some(j) if j == want => p.marker_ok = true,
+                                Some(j) => p.trip = Some(TripReason::ForeignMarker { marker: j.to_owned() }),
+                                None => {
+                                    p.trip = Some(TripReason::ForeignMarker {
+                                        marker: "unreadable marker".into(),
+                                    })
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            p.blocked = Some((JobStatus::Failed, e.to_string()));
+                            jobs.push(p);
+                            continue;
+                        }
+                    }
+                    match backend.list(cancel) {
+                        Ok(l) => l,
+                        Err(crate::backend::BackendError::Cancelled) => {
+                            cancelled = true;
+                            p.blocked = Some((JobStatus::Cancelled, "interrupted".into()));
+                            jobs.push(p);
+                            continue;
+                        }
+                        Err(e) => {
+                            p.blocked = Some((JobStatus::Failed, e.to_string()));
+                            jobs.push(p);
+                            continue;
+                        }
+                    }
+                }
+                Ok(false) => Listing::default(),
+                Err(e) => {
+                    p.blocked = Some((JobStatus::Unavailable, e.to_string()));
+                    jobs.push(p);
+                    continue;
+                }
+            };
+            for (rel, msg) in &listing.errors {
+                p.issues.push(Issue {
+                    kind: "target_unreadable".into(),
+                    path: Some(rel.clone()),
+                    message: msg.clone(),
+                    level: "warn",
+                });
+            }
+            // Unreadable target folders: never trash what we could not list.
+            let mut protected = scan.protected.clone();
+            protected.extend(listing.errors.iter().map(|(r, _)| r.clone()));
+            if p.root_exists && !p.marker_ok && p.trip.is_none() && !listing.entries.is_empty() {
+                p.trip = Some(TripReason::UnmarkedTarget {
+                    entries: listing.entries.len() as u64,
+                });
+            }
+            let opts = PlanOptions {
+                case_insensitive: caps.case_insensitive,
+                name_rules: caps.name_rules,
+                mtime_tolerance_ns: caps.mtime_tolerance_ns(settings.mtime_tolerance_s),
+                compare: if caps.hash.is_some() {
+                    settings.compare
+                } else {
+                    CompareMode::SizeMtime
+                },
+                max_file_size: caps.max_file_size,
+                symlinks_supported: caps.symlinks && settings.symlinks == SymlinkPolicy::CopyLink,
+            };
+            let b = &*backend;
+            let src_root = &src.path;
+            p.plan = plan::plan(
+                &scan.entries,
+                &protected,
+                &listing.entries,
+                &matchers[si],
+                &opts,
+                &mut |s, t| {
+                    let a = exec::hash_file(&names::to_native(src_root, &s.rel), cancel).ok()?;
+                    let c = b.hash(&t.rel, cancel).ok().flatten()?;
+                    Some(a == c)
+                },
+            );
+            p.issues.extend(skip_issues(&p.plan));
+            p.partials = listing.partials;
+            if p.trip.is_none()
+                && deletion_limit_trip(
+                    p.plan.stats.trash_files,
+                    p.plan.stats.target_files,
+                    safety.max_delete_count,
+                    safety.max_delete_percent,
+                )
+            {
+                p.trip = Some(TripReason::DeletionLimit {
+                    files: p.plan.stats.trash_files,
+                    target_files: p.plan.stats.target_files,
+                    max_count: safety.max_delete_count,
+                    max_percent: safety.max_delete_percent,
+                });
+            }
+            p.backend = Some(backend);
+            jobs.push(p);
+        }
+
+        // Missing / empty source guard (not overridable by the confirmation).
+        let runnable = |j: &Prepared<'_>| j.blocked.is_none() && j.backend.is_some();
+        let target_has_files = jobs[first_job..]
+            .iter()
+            .filter(|j| runnable(j))
+            .any(|j| j.plan.stats.target_files > 0 || j.index_count > 0);
+        let reason = match scan.root_state {
+            RootState::Missing => Some(format!("source folder {} is missing", src.path.display())),
+            RootState::NotADirectory => Some(format!("source {} is not a folder", src.path.display())),
+            RootState::Unreadable => Some(format!("source folder {} cannot be read", src.path.display())),
+            RootState::Ok if scan.files == 0 && target_has_files => Some(format!(
+                "source folder {} is empty (or everything is excluded) but its targets hold files; \
+                 is a drive unmounted?",
+                src.path.display()
+            )),
+            RootState::Ok => None,
+        };
+        let overridable = scan.root_state == RootState::Ok || scan.root_state == RootState::Missing;
+        if let Some(reason) = reason
+            && !(req.allow_empty_source && overridable)
+        {
+            let reason = if overridable {
+                format!("{reason}. Nothing was changed; pass --allow-empty-source to mirror it anyway")
+            } else {
+                reason
+            };
+            ui.event(&Event::SourceGuarded {
+                source: src.name.clone(),
+                reason: reason.clone(),
+            });
+            for j in jobs[first_job..].iter_mut().filter(|j| runnable(j)) {
+                j.blocked = Some((JobStatus::Guarded, reason.clone()));
+            }
+            ps.guard = Some(reason);
+        }
+        ps.scan = Some(scan);
+        psources.push(ps);
+    }
+
+    for j in &jobs {
+        let src = psources[j.source_idx].source;
+        match &j.blocked {
+            Some((status, reason)) => ui.event(&Event::JobSkipped {
+                job: j.job,
+                source: src.name.clone(),
+                target: j.target.id.clone(),
+                kind: j.target.kind,
+                location: j.location.clone(),
+                status: *status,
+                reason: reason.clone(),
+            }),
+            None => ui.event(&Event::JobPlanned {
+                job: j.job,
+                source: src.name.clone(),
+                target: j.target.id.clone(),
+                kind: j.target.kind,
+                location: j.location.clone(),
+                stats: j.plan.stats,
+                tripped: j.trip.clone(),
+            }),
+        }
+    }
+
+    // ---- Ask once ----
+    let tripped: Vec<TrippedJob> = jobs
+        .iter()
+        .filter(|j| j.blocked.is_none() && j.trip.is_some())
+        .map(|j| TrippedJob {
+            job: j.job,
+            source: psources[j.source_idx].source.name.clone(),
+            target: j.target.id.clone(),
+            kind: j.target.kind,
+            location: j.location.clone(),
+            reason: j.trip.clone().expect("filtered"),
+        })
+        .collect();
+    let mut confirmed: Option<bool> = None;
+    if !tripped.is_empty() && !req.dry_run && !cancelled {
+        ui.event(&Event::ConfirmationRequired { jobs: tripped.clone() });
+        let (answer, how) = if req.yes {
+            (true, "flag")
+        } else {
+            match ui.confirm_deletions(&tripped) {
+                Some(a) => (a, "prompt"),
+                None => (false, "non_interactive"),
+            }
+        };
+        confirmed = Some(answer);
+        ui.event(&Event::ConfirmationAnswered { confirmed: answer, how });
+        state.set_deletes_confirmed(run_id, confirmed)?;
+    }
+    if cancel.is_cancelled() {
+        cancelled = true;
+    }
+
+    // ---- Execute ----
+    let batch = trash::batch_name(now, run_id);
+    let mut reports: Vec<JobReport> = Vec::new();
+    for j in &mut jobs {
+        let ps = &psources[j.source_idx];
+        let src = ps.source;
+        let t0 = Instant::now();
+        let mut rep = JobReport {
+            job: j.job,
+            source: src.name.clone(),
+            source_id: src.id.clone(),
+            target_id: j.target.id.clone(),
+            kind: j.target.kind,
+            location: j.location.clone(),
+            status: JobStatus::Ok,
+            copied: 0,
+            updated: 0,
+            trashed: 0,
+            bytes: 0,
+            skipped: j.plan.stats.skipped,
+            failed: 0,
+            excluded: ps.scan.as_ref().map_or(0, |s| s.excluded_count),
+            duration_ms: 0,
+            planned: (j.blocked.is_none() || matches!(j.blocked, Some((JobStatus::Guarded, _))))
+                .then_some(j.plan.stats),
+            deletions: None,
+            message: None,
+            issues: std::mem::take(&mut j.issues),
+            issues_total: 0,
+        };
+        if let Some((status, msg)) = &j.blocked {
+            rep.status = *status;
+            rep.message = Some(msg.clone());
+            finish_job(&mut rep, t0);
+            ui.event(&Event::TargetDone(Box::new(rep.clone())));
+            reports.push(rep);
+            continue;
+        }
+        if cancelled || cancel.is_cancelled() {
+            cancelled = true;
+            rep.status = JobStatus::Cancelled;
+            rep.message = Some("interrupted".into());
+            finish_job(&mut rep, t0);
+            ui.event(&Event::TargetDone(Box::new(rep.clone())));
+            reports.push(rep);
+            continue;
+        }
+        let tripped_job = j.trip.is_some();
+        let allow_deletes = !tripped_job || confirmed == Some(true);
+        let foreign = matches!(
+            j.trip,
+            Some(TripReason::UnmarkedTarget { .. } | TripReason::ForeignMarker { .. })
+        );
+
+        if req.dry_run {
+            rep.copied = j.plan.stats.copy;
+            rep.updated = j.plan.stats.update;
+            rep.trashed = j.plan.stats.trash_files;
+            rep.bytes = j.plan.stats.bytes;
+            if let Some(t) = &j.trip {
+                rep.message = Some(format!("a real run would ask first: {}", t.describe()));
+            }
+            finish_job(&mut rep, t0);
+            ui.event(&Event::TargetDone(Box::new(rep.clone())));
+            reports.push(rep);
+            continue;
+        }
+        if foreign && !allow_deletes {
+            rep.status = JobStatus::Guarded;
+            rep.message = Some(format!(
+                "not touched: {}. Confirm the prompt or pass --yes to adopt this folder",
+                j.trip.as_ref().map(TripReason::describe).unwrap_or_default()
+            ));
+            finish_job(&mut rep, t0);
+            ui.event(&Event::TargetDone(Box::new(rep.clone())));
+            reports.push(rep);
+            continue;
+        }
+
+        let backend = j.backend.as_deref().expect("runnable job has a backend");
+        // First run: create the job root and its marker.
+        let setup = (|| {
+            if !j.root_exists {
+                backend.create_root()?;
+            }
+            if !j.marker_ok {
+                backend.write_marker(&marker_contents(src, j.target))?;
+            }
+            Ok::<(), crate::backend::BackendError>(())
+        })();
+        if let Err(e) = setup {
+            rep.status = JobStatus::Failed;
+            rep.message = Some(e.to_string());
+            finish_job(&mut rep, t0);
+            ui.event(&Event::TargetDone(Box::new(rep.clone())));
+            reports.push(rep);
+            continue;
+        }
+        for part in &j.partials {
+            if let Err(e) = backend.remove_all(part) {
+                rep.issues.push(Issue {
+                    kind: "cleanup_failed".into(),
+                    path: Some(part.clone()),
+                    message: e.to_string(),
+                    level: "warn",
+                });
+            }
+        }
+        if safety.deletion_mode == DeletionMode::Trash {
+            match trash::prune(backend, now, safety.trash_retention_days) {
+                Ok(p) => {
+                    for (rel, e) in p.errors {
+                        rep.issues.push(Issue {
+                            kind: "trash_prune_failed".into(),
+                            path: Some(rel),
+                            message: e,
+                            level: "warn",
+                        });
+                    }
+                }
+                Err(e) => rep.issues.push(Issue {
+                    kind: "trash_prune_failed".into(),
+                    path: None,
+                    message: e.to_string(),
+                    level: "warn",
+                }),
+            }
+        }
+
+        let concurrency = caps_concurrency(backend, settings.concurrency);
+        let res = exec::execute(
+            &j.plan,
+            &ExecCtx {
+                job: j.job,
+                source_name: &src.name,
+                backend,
+                source_root: &src.path,
+                allow_deletes,
+                deletion_mode: safety.deletion_mode,
+                trash_batch: &batch,
+                concurrency,
+                cancel,
+                ui,
+            },
+        );
+        rep.copied = res.copied;
+        rep.updated = res.updated + res.set_meta;
+        rep.trashed = res.trashed_files;
+        rep.bytes = res.bytes;
+        rep.failed = res.failed;
+        rep.skipped += res.skipped;
+        rep.issues.extend(res.issues.iter().cloned());
+        rep.status = if res.cancelled {
+            cancelled = true;
+            JobStatus::Cancelled
+        } else if let Some(f) = &res.fatal {
+            rep.message = Some(f.clone());
+            JobStatus::Failed
+        } else if res.failed > 0 {
+            JobStatus::Partial
+        } else if tripped_job && !allow_deletes {
+            rep.deletions = Some("skipped_over_limit");
+            rep.message = Some(format!(
+                "{} deletions exceed the limit and were not confirmed: copies done, deletions skipped",
+                j.plan.stats.trash_files
+            ));
+            JobStatus::DeletesSkipped
+        } else {
+            JobStatus::Ok
+        };
+
+        // Index: every planned source file that is now known to be in sync.
+        if let Some(scan) = &ps.scan {
+            let skipped: HashSet<&str> = j.plan.skipped.iter().map(|(r, _)| r.as_str()).collect();
+            let entries: Vec<IndexEntry> = scan
+                .entries
+                .iter()
+                .filter(|e| e.kind != scan::SourceKind::Dir)
+                .filter(|e| !skipped.contains(e.rel.as_str()))
+                .filter(|e| !res.not_synced.iter().any(|n| names::is_within(&e.rel, n)))
+                .map(|e| IndexEntry {
+                    rel: e.rel.clone(),
+                    size: e.size,
+                    mtime_ns: e.mtime_ns,
+                })
+                .collect();
+            if !res.cancelled
+                && let Err(e) = state.index_replace(&j.target.id, &entries)
+            {
+                tracing::warn!("index update failed: {e}");
+            }
+        }
+        finish_job(&mut rep, t0);
+        ui.event(&Event::TargetDone(Box::new(rep.clone())));
+        reports.push(rep);
+    }
+
+    // ---- Record ----
+    let exit = RunReport::compute_exit(&reports, cancelled || cancel.is_cancelled());
+    let mut summary = Summary::default();
+    for r in &reports {
+        match r.status {
+            JobStatus::Ok => summary.ok += 1,
+            JobStatus::DeletesSkipped => summary.deletions_skipped += 1,
+            s if s.is_skip() => summary.skipped += 1,
+            JobStatus::Cancelled => {}
+            _ => summary.failed += 1,
+        }
+        summary.files += r.copied + r.updated;
+        summary.bytes += r.bytes;
+        summary.trashed += r.trashed;
+    }
+    summary.duration_ms = started.elapsed().as_millis() as u64;
+    for r in &reports {
+        let row = JobRow {
+            run_id,
+            source_id: r.source_id.clone(),
+            target_id: r.target_id.clone(),
+            source_name: r.source.clone(),
+            target_kind: r.kind.as_str().into(),
+            status: r.status.as_str().into(),
+            files_copied: r.copied,
+            bytes_copied: r.bytes,
+            files_updated: r.updated,
+            files_trashed: r.trashed,
+            files_skipped: r.skipped,
+            files_failed: r.failed,
+            excluded: r.excluded,
+            duration_ms: r.duration_ms,
+            error: r.message.clone(),
+            ..JobRow::default()
+        };
+        state.record_job(run_id, &row)?;
+        let ts = now_rfc3339();
+        let events: Vec<EventRow> = r
+            .issues
+            .iter()
+            .map(|i| EventRow {
+                ts: ts.clone(),
+                level: i.level.into(),
+                source_id: Some(r.source_id.clone()),
+                target_id: Some(r.target_id.clone()),
+                kind: i.kind.clone(),
+                rel_path: i.path.clone(),
+                message: Some(i.message.clone()),
+            })
+            .collect();
+        state.record_events(run_id, &events)?;
+    }
+    let status = if cancelled {
+        "cancelled"
+    } else {
+        match exit {
+            ExitCode::Ok => "ok",
+            ExitCode::SafetyGuard => "guarded",
+            ExitCode::Partial => "partial",
+            _ => "failed",
+        }
+    };
+    state.finish_run(run_id, status, exit.code())?;
+
+    for r in &mut reports {
+        r.issues_total = r.issues.len() as u64;
+        r.issues.truncate(REPORT_ISSUES);
+    }
+    let report = RunReport {
+        version: crate::VERSION,
+        run_id: Some(run_id),
+        dry_run: req.dry_run,
+        scope: req.selection.scope().into(),
+        exit_code: exit.code(),
+        deletes_confirmed: confirmed,
+        summary,
+        sources: psources
+            .iter()
+            .map(|p| SourceReport {
+                source: p.source.name.clone(),
+                source_id: p.source.id.clone(),
+                path: p.source.path.display().to_string(),
+                files: p.scan.as_ref().map_or(0, |s| s.files),
+                bytes: p.scan.as_ref().map_or(0, |s| s.bytes),
+                excluded: p.scan.as_ref().map_or(0, |s| s.excluded_count),
+                skipped: p.scan.as_ref().map_or(0, |s| s.skipped.len() as u64),
+                guard: p.guard.clone(),
+                locked_by: p.locked_by.clone(),
+            })
+            .collect(),
+        targets: reports,
+        cancelled: cancelled || cancel.is_cancelled(),
+    };
+    ui.event(&Event::RunFinished {
+        exit_code: exit.code(),
+        summary: report.summary,
+    });
+    Ok(report)
+}
+
+fn caps_concurrency(b: &dyn Backend, setting: u32) -> usize {
+    let c = b.capabilities().max_concurrency.map_or(setting, |m| setting.min(m));
+    c.max(1) as usize
+}
+
+fn finish_job(rep: &mut JobReport, t0: Instant) {
+    rep.duration_ms = t0.elapsed().as_millis() as u64;
+}
+
+fn blocked_job<'a>(job: usize, source_idx: usize, t: &'a Target, why: (JobStatus, String)) -> Prepared<'a> {
+    Prepared {
+        job,
+        source_idx,
+        target: t,
+        backend: None,
+        location: t.path.clone(),
+        blocked: Some(why),
+        plan: Plan::default(),
+        root_exists: false,
+        marker_ok: false,
+        partials: Vec::new(),
+        trip: None,
+        index_count: 0,
+        issues: Vec::new(),
+    }
+}
+
+/// Files of a target listing that are excluded by a source's rules now
+/// (for the preview's "N files at the target are now excluded").
+pub fn excluded_at_target(listing: &Listing, matcher: &ExcludeMatcher) -> Vec<String> {
+    listing
+        .entries
+        .iter()
+        .filter(|e| e.kind != EntryKind::Dir && matcher.check_with_parents(&e.rel, false).is_some())
+        .map(|e| e.rel.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_roundtrip() {
+        let s = Source {
+            id: "src_1".into(),
+            name: "Docs \"x\"".into(),
+            path: "/x".into(),
+            include_in_run_all: true,
+            exclude: Default::default(),
+            targets: vec![],
+            safety: None,
+        };
+        let t = Target {
+            id: "tgt_1".into(),
+            kind: TargetKind::Local,
+            path: "/y".into(),
+        };
+        assert_eq!(marker_job(&marker_contents(&s, &t)), Some("src_1/tgt_1"));
+        assert_eq!(marker_job("nothing"), None);
+    }
+
+    #[test]
+    fn deletion_limit_rules() {
+        // count rule always applies
+        assert!(deletion_limit_trip(1001, 100_000, 1000, 25));
+        assert!(!deletion_limit_trip(1000, 100_000, 1000, 25));
+        // percent rule above the small-folder floor
+        assert!(deletion_limit_trip(26, 100, 1000, 25));
+        assert!(!deletion_limit_trip(25, 100, 1000, 25));
+        assert!(!deletion_limit_trip(2, 3, 1000, 25), "tiny folders do not prompt");
+        assert!(deletion_limit_trip(11, 11, 1000, 25));
+        assert!(!deletion_limit_trip(11, 0, 1000, 25));
+    }
+}

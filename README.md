@@ -10,28 +10,41 @@ asks once before large deletes.
 - Design and roadmap: [`implementation_plan.md`](implementation_plan.md)
 - Approved UI mockup: [`mockup/`](mockup/) (open `mockup/index.html` in a browser)
 
-## Status: Phase 0 (scaffold and iCloud spike)
+## Status: Phase 1 (engine + CLI, local targets)
 
-Nothing backs up files yet. What exists:
+`rustash` backs up folders to local and mounted folders (external drives, NAS mounts) from the
+terminal. Cloud targets are accepted in the config but skipped until Phase 2 (OneDrive, Google
+Drive) and Phase 3 (iCloud Drive). The desktop app is still the Phase 0 shell (Phase 1b).
 
 | Area | State |
 |---|---|
-| Cargo workspace | Builds on Linux; CI configured for Linux, Windows and an Arch container |
-| `rustash-core` | `config.toml` schema with validation (tested against the plan's sample), exit-code model, per-OS paths |
-| `rustash` CLI | Full planned command surface in `--help`. Working: `--version`, `config path`, `config validate`, `completions`. Everything else exits 2 with "not implemented yet (planned for Phase N)" |
-| `rustash-gui` | Tauri 2 + Vite + TypeScript. Shows the approved shell (sidebar + empty dashboard, light/dark from the system) |
-| iCloud spike | Slim rclone build (18.5 MiB vs 81.8 MiB full) and a harness for the live Apple ID + 2FA test: [`spike/icloud/README.md`](spike/icloud/README.md) |
-| Website | `site/`: homepage, privacy policy, terms, served at <https://static.scdevspace.com/rustash/> from Athy's VPS ([`docs/site-deploy.md`](docs/site-deploy.md)) |
+| Engine (`rustash-core`) | Scan → plan → guards → one confirmation → execute. Exclusions with live preview, case/Unicode-aware planner, atomic copies, trash folder with 30-day pruning, deletion limit, empty-source guard, per-source locks, cancellation, SQLite history |
+| Local backend (`rustash-backends`) | Atomic temp+rename writes, mtime and permissions kept, case-sensitivity probe, BLAKE3 for `checksum` mode |
+| `rustash` CLI | `run`, `preview`, `list`, `status`, `history`, `doctor`, `config` (comment-preserving edits), `completions`; human/json/ndjson output; exit codes 0–6, 130. Guide: [`docs/cli.md`](docs/cli.md) |
+| Shell helpers | [`shell/`](shell/): PowerShell module, bash and fish functions |
+| `rustash-gui` | Tauri 2 shell with the approved layout (no engine wiring yet) |
+| iCloud spike | GO on Arch (D13): [`spike/icloud/README.md`](spike/icloud/README.md) |
+| Website | [`site/`](site/README.md): homepage, privacy policy, terms, served at <https://static.scdevspace.com/rustash/> from Athy's VPS ([`docs/site-deploy.md`](docs/site-deploy.md)) |
 | OAuth | Registration steps: [`docs/oauth-runbook.md`](docs/oauth-runbook.md) |
+
+Quick start (Linux; see [`docs/cli.md`](docs/cli.md) for Windows and scheduling):
+
+```sh
+cargo build --release -p rustash-cli          # target/release/rustash
+rustash config init
+rustash config add-source Documents ~/Documents
+rustash config add-target Documents /run/media/$USER/Backup/Documents
+rustash run --dry-run && rustash run
+```
 
 ## Repository layout
 
 ```
 Cargo.toml              workspace (members below), shared lints
 crates/
-  rustash-core/         engine: config, model, exit codes, paths (planner etc. in Phase 1)
+  rustash-core/         engine: config, exclusions, scanner, planner, guards, executor, state
   rustash-cli/          binary "rustash"
-  rustash-backends/     local / OneDrive / Google Drive / iCloud backends (Phase 1-3, empty now)
+  rustash-backends/     local backend (Phase 1); OneDrive / Google Drive / iCloud later
   rustash-rclone/       rclone sidecar lifecycle + rc client (Phase 3, empty now)
   rustash-vault/        encrypted credential vault (Phase 2, empty now)
   rustash-auth/         OAuth PKCE / device code; shipped client IDs (Phase 2)
@@ -40,8 +53,9 @@ ui/                     frontend (Vite + TypeScript, no framework); styles copie
 mockup/                 approved clickable mockup (reference, do not edit)
 tools/rclone-build/     pinned slim rclone build (local + iclouddrive only)
 spike/icloud/           Phase 0 iCloud spike: harness + run instructions
+shell/                  PowerShell, bash and fish helpers
 site/                   static website (deployed to the VPS under /rustash/)
-docs/                   runbooks (OAuth registration, site deploy)
+docs/                   CLI guide, runbooks (OAuth registration, site deploy)
 .github/workflows/      ci.yml, rclone-sidecar.yml
 ```
 
@@ -68,6 +82,7 @@ Run:
 ```sh
 cargo run -p rustash-cli -- --help       # the CLI (binary name: rustash)
 cargo run -p rustash-cli -- config validate --config crates/rustash-core/fixtures/plan_sample_config.toml
+cargo run -p rustash-cli -- run --dry-run  # uses ~/.config/rustash/config.toml
 npm run tauri dev                        # the desktop app with hot reload
 npx tauri build --no-bundle              # release GUI binary in target/release/rustash-gui
 ```

@@ -1,9 +1,9 @@
 //! `config.toml` schema, loading and validation (plan §7.1, §7.3, §7.4).
 //!
-//! Reading uses `toml` + serde. Comment-preserving writes through `toml_edit`
-//! (so GUI saves keep hand edits) arrive with the settings UI.
-//! TODO(phase-1): `toml_edit` writer, config migrations keyed on `version`,
-//! merging `[defaults.exclude]` into each source's rules.
+//! Reading uses `toml` + serde; comment-preserving writes go through
+//! [`crate::config_edit`]. `[defaults.exclude]` is merged into each source's
+//! rules by [`crate::exclude::ExcludeMatcher`].
+//! TODO(later): config migrations keyed on `version` (only version 1 exists).
 
 use crate::model::TargetKind;
 use bytesize::ByteSize;
@@ -293,6 +293,9 @@ pub enum ConfigIssue {
     DuplicateId {
         id: String,
     },
+    DuplicateName {
+        name: String,
+    },
     NoTargets {
         source: String,
     },
@@ -329,6 +332,10 @@ impl fmt::Display for ConfigIssue {
             Self::InvalidSetting { key, message } => write!(f, "{key}: {message}"),
             Self::EmptyField { what } => write!(f, "{what} must not be empty"),
             Self::DuplicateId { id } => write!(f, "id {id:?} is used more than once"),
+            Self::DuplicateName { name } => write!(
+                f,
+                "source name {name:?} is used more than once (names select sources on the command line)"
+            ),
             Self::NoTargets { source } => write!(f, "source {source:?} has no targets (at least one is required)"),
             Self::DuplicateCloudKind { source, kind } => write!(
                 f,
@@ -401,8 +408,8 @@ impl Config {
     /// Check the rules from plan §7.3. Returns every problem found.
     ///
     /// Path containment is checked lexically (paths may not exist yet, e.g.
-    /// an unplugged drive). TODO(phase-1): case-insensitive comparison on
-    /// Windows and symlink-aware checks in `rustash doctor`.
+    /// an unplugged drive), case-insensitively on Windows. `rustash doctor`
+    /// additionally compares canonical paths to catch symlinked overlaps.
     pub fn validate(&self) -> Vec<ConfigIssue> {
         let mut issues = Vec::new();
         if self.version != CURRENT_VERSION {
@@ -431,7 +438,11 @@ impl Config {
             }
         };
 
+        let mut names = HashSet::new();
         for src in &self.sources {
+            if !src.name.trim().is_empty() && !names.insert(src.name.to_lowercase()) {
+                issues.push(ConfigIssue::DuplicateName { name: src.name.clone() });
+            }
             let label = if src.name.is_empty() {
                 src.id.clone()
             } else {
@@ -482,12 +493,12 @@ impl Config {
                     continue;
                 }
                 if source_abs {
-                    if tpath.starts_with(&src.path) {
+                    if path_within(tpath, &src.path) {
                         issues.push(ConfigIssue::TargetInsideSource {
                             source: label.clone(),
                             target: t.id.clone(),
                         });
-                    } else if src.path.starts_with(tpath) {
+                    } else if path_within(&src.path, tpath) {
                         issues.push(ConfigIssue::SourceInsideTarget {
                             source: label.clone(),
                             target: t.id.clone(),
@@ -499,10 +510,38 @@ impl Config {
         issues
     }
 
+    /// Find a source by id, or by name (case-insensitive).
+    pub fn find_source(&self, sel: &str) -> Option<&Source> {
+        self.sources
+            .iter()
+            .find(|s| s.id == sel)
+            .or_else(|| self.sources.iter().find(|s| s.name.eq_ignore_ascii_case(sel)))
+    }
+
     /// Sources processed by a plain `rustash run` / GUI *Run all* (D9).
     pub fn run_all_sources(&self) -> impl Iterator<Item = &Source> {
         self.sources.iter().filter(|s| s.include_in_run_all)
     }
+}
+
+/// `true` if `inner` equals `outer` or lies below it, compared per path
+/// component; case-insensitively on Windows (NTFS).
+pub fn path_within(inner: &Path, outer: &Path) -> bool {
+    let norm = |p: &Path| -> Vec<String> {
+        p.components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy();
+                if cfg!(windows) {
+                    s.to_lowercase()
+                } else {
+                    s.into_owned()
+                }
+            })
+            .collect()
+    };
+    let (i, o) = (norm(inner), norm(outer));
+    i.len() >= o.len() && i[..o.len()] == o[..]
 }
 
 /// Cloud paths are `/`-separated and relative to the provider root.
@@ -699,6 +738,15 @@ mod tests {
 
     #[test]
     fn validation_checks_settings_and_version() {
+        let mut c = with_sources(vec![
+            source("a", abs("a"), vec![target("t1", TargetKind::Icloud, "A")]),
+            source("A", abs("b"), vec![target("t2", TargetKind::Icloud, "B")]),
+        ]);
+        c.sources[1].id = "b".into();
+        let issues = c.validate();
+        assert!(matches!(&issues[..], [ConfigIssue::DuplicateName { .. }]), "{issues:?}");
+        assert_eq!(c.find_source("b").unwrap().name, "A");
+        assert_eq!(c.find_source("a").unwrap().id, "a");
         let mut c = with_sources(vec![]);
         c.version = 2;
         c.settings.concurrency = 0;

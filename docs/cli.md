@@ -1,0 +1,168 @@
+# Rustash from the terminal
+
+`rustash` is the command-line half of Rustash. It uses the same `config.toml`, the same state
+database and the same engine as the desktop app, so a backup started here shows up in the app's
+history and vice versa. This page covers Phase 1: **local and mounted folders** as targets. Cloud
+targets (OneDrive, Google Drive, iCloud Drive) are accepted in the config but skipped until their
+phase ships.
+
+## First backup in five commands
+
+```sh
+rustash config init                                   # commented starter config
+rustash config add-source Documents ~/Documents
+rustash config add-target Documents /run/media/$USER/Backup/Documents
+rustash preview --source Documents --excluded-only    # what will be left out, and why
+rustash run --dry-run                                 # what would happen
+rustash run                                           # do it
+```
+
+On Windows, use paths such as `D:\Backup\Documents`. `rustash config path` prints where the config
+lives (`~/.config/rustash/config.toml` on Linux, `%APPDATA%\rustash\Rustash\config\config.toml` on
+Windows). `RUSTASH_CONFIG` and `RUSTASH_DATA_DIR` move the config and the state/locks, which also
+gives a portable setup on a USB stick.
+
+## What a run does
+
+1. Picks sources: `rustash run` runs every source with *Include in Run all* on.
+   `--source NAME` (repeatable) runs that source even if it is off. `--all-sources` runs everything.
+   `--target local|icloud|gdrive|onedrive|<target id>` restricts the destinations.
+2. Scans each source once, applying its exclusions (`rustash preview` shows them).
+3. Plans every job before changing anything.
+4. **Safety checks, once per run.**
+   - A source folder that is **missing or empty** while its backup holds files is a hard stop
+     (exit 5). Nothing is touched. Only `--allow-empty-source` overrides it; `--yes` does not.
+   - If a job would move more files to the trash than the **deletion limit** allows
+     (`settings.safety.max_delete_count`, default 1000, or `max_delete_percent`, default 25 % of the
+     files at the target once more than 10 files are involved), or if the target folder already
+     holds files that Rustash did not put there, Rustash **asks once** for the whole run:
+
+     ```
+     ⚠ Deletion limit exceeded
+       Documents → Local  /run/media/me/Backup/Documents  1,240 files to trash (41% of target)
+     ? Move these 1,240 files to the target trash folders? [y/N]
+     ```
+
+     *y* lets every deletion in this run proceed. *N* (the default) skips them; copies still happen
+     and the exit code is 5. Without a terminal (scripts, schedulers, `--output json|ndjson`) there is
+     no prompt: deletions over the limit are skipped and the exit code is 5, unless you pass
+     `--yes` (alias `--force-deletes`).
+5. Copies new and changed files atomically (temporary file, then rename), keeping modification
+   times and permissions, then moves deleted files to the target's trash folder,
+   `<target>/.rustash/trash/<timestamp>/…`. Trash older than `trash_retention_days` (30) is removed
+   at the start of a later run.
+
+Press **Ctrl-C** once to stop after the files in flight (temporary files are removed, the run is
+recorded as cancelled, exit 130); press it twice to quit at once. The next run picks up where it
+stopped.
+
+## Output
+
+| Option | Effect |
+|---|---|
+| *(default)* | Progress bars and colours on a terminal; plain lines when piped. `NO_COLOR` turns colours off |
+| `--no-progress` | Plain lines on a terminal too |
+| `-q`, `--quiet` | Only problems and the summary |
+| `-v` | Every file operation; `-vv` adds debug logging on stderr (`RUSTASH_LOG` also works) |
+| `--output json` | One JSON document at the end (`.targets[]`, `.summary`, `.exit_code`) |
+| `--output ndjson` | One JSON event per line while running (`run_started`, `job_planned`, `file_done`, `target_done`, `run_finished`, …) |
+
+Results go to stdout, diagnostics to stderr.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Every selected job succeeded (warnings and skipped disabled providers allowed) |
+| 1 | Finished, but some files or targets failed (also: a target was unavailable while others ran) |
+| 2 | Usage or config error |
+| 3 | Sign-in needed (cloud targets, Phase 2+) |
+| 4 | Another run (app or terminal) is backing up a requested source |
+| 5 | Safety stop: deletion limit not confirmed, missing/empty source, or a target folder that is not Rustash's |
+| 6 | Nothing could run: every selected target was unavailable (drive not mounted, provider disabled) |
+| 130 | Interrupted (Ctrl-C) |
+
+When several apply, the most important wins: 2 > 3 > 5 > 1 > 4 > 6 > 0.
+
+## Other commands
+
+```sh
+rustash preview --source Documents [--excluded-only] [--max-depth 2] [--output json]
+rustash list [sources|targets|providers] [--output json]
+rustash status [--source Documents] [--output json]   # last backup per target, running now?, drive present?
+rustash history [--limit 20] [--source Documents]     # past runs
+rustash history --run 42                              # warnings and errors of run 42
+rustash doctor                                        # checks config, folders, targets, state, locks
+rustash config validate | edit | export | import <file>
+rustash config set settings.safety.max_delete_count 500
+rustash config set providers.onedrive.enabled false
+rustash config set sources.Photos.include_in_run_all false
+rustash config remove-source Photos | remove-target <target id>
+rustash completions bash|fish|zsh|powershell
+```
+
+Every `config` command keeps the comments in `config.toml` and refuses edits that would make it
+invalid.
+
+## Shell helpers
+
+Ready-made wrappers that turn exit codes into short messages live in [`shell/`](../shell/):
+
+- PowerShell: [`shell/Rustash.psm1`](../shell/Rustash.psm1) (`Invoke-Rustash`, alias `backup`)
+- bash: [`shell/rustash.bash`](../shell/rustash.bash) (`backup`)
+- fish: [`shell/rustash.fish`](../shell/rustash.fish) (`backup`)
+
+```powershell
+Import-Module .\shell\Rustash.psm1
+backup -DryRun
+backup -Source Documents -Yes
+(Invoke-Rustash -Json).targets | Where-Object status -ne 'ok'
+```
+
+```sh
+source shell/rustash.bash      # bash
+backup --dry-run
+rustash run --output json | jq '.targets[] | select(.status != "ok")'
+```
+
+## Scheduling
+
+Rustash has no scheduler of its own. Use what your system already has. Scheduled runs have no
+terminal, so deletions over the limit are skipped (exit 5) unless the command includes `--yes`.
+
+**systemd user timer (Linux)** — `~/.config/systemd/user/rustash.service`:
+
+```ini
+[Unit]
+Description=Rustash backup
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/rustash run --quiet
+```
+
+`~/.config/systemd/user/rustash.timer`:
+
+```ini
+[Unit]
+Description=Daily Rustash backup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Then `systemctl --user enable --now rustash.timer`; see results with `journalctl --user -u rustash`.
+
+**cron (Linux)**: `30 1 * * * /usr/bin/rustash run --quiet >> ~/.local/state/rustash/cron.log 2>&1`
+
+**Task Scheduler (Windows)**, from PowerShell:
+
+```powershell
+$action  = New-ScheduledTaskAction -Execute 'rustash.exe' -Argument 'run --quiet'
+$trigger = New-ScheduledTaskTrigger -Daily -At 1:30am
+Register-ScheduledTask -TaskName 'Rustash backup' -Action $action -Trigger $trigger
+```

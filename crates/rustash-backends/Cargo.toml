@@ -8,6 +8,12 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+blake3 = "1.8.9"
+filetime = "0.2.30"
+rustash-core = { version = "0.1.0", path = "../rustash-core" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
