@@ -1,0 +1,119 @@
+name: Installer check
+
+# Builds the Windows NSIS installer exactly like release.yml, then installs it
+# silently on the runner (per user, no admin), checks the files and the user
+# PATH entry from src-tauri/windows/installer-hooks.nsh, and uninstalls it
+# again. The installer is uploaded as a workflow artifact for manual testing.
+# It never creates a GitHub release, and it uses no secrets, so this build has
+# no Google client secret: do not hand it to users.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["ci-fixes-*"]
+    paths:
+      - ".github/workflows/installer-check.yml"
+      - "src-tauri/**"
+      - "packaging/**"
+      - "tools/rclone-build/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installer-check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-nsis:
+    name: Windows NSIS installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27"
+          cache: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: go-licenses
+        shell: bash
+        run: go install github.com/google/go-licenses/v2@latest
+
+      - name: Slim rclone sidecar + licence notices
+        shell: pwsh
+        run: |
+          ./tools/rclone-build/build-slim-rclone.ps1
+          ./tools/rclone-build/stage-sidecar.ps1
+
+      - name: CLI as a bundled binary
+        shell: bash
+        run: packaging/stage-cli.sh
+
+      - name: Frontend
+        run: npm ci
+
+      - name: NSIS installer
+        shell: bash
+        env:
+          NO_STRIP: "true"
+        run: npx tauri build --config src-tauri/tauri.bundle.conf.json --bundles nsis
+
+      - name: Installer contents (7-Zip)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          if (-not $exe) { throw "no installer built" }
+          Write-Host "installer: $($exe.Name) $([math]::Round($exe.Length / 1MB, 1)) MiB"
+          $list = & 7z l $exe.FullName | Out-String
+          Write-Host $list
+          foreach ($f in 'rustash-gui.exe', 'rustash.exe', 'rustash-rclone.exe') {
+            if ($list -notmatch [regex]::Escape($f)) { throw "$f missing from the installer" }
+          }
+
+      - name: Silent install, PATH hook, uninstall
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1).FullName
+          $p = Start-Process -FilePath $exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exit $($p.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA 'Rustash'
+          Get-ChildItem -Recurse $dir | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+          foreach ($f in 'rustash-gui.exe', 'rustash.exe', 'rustash-rclone.exe') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "$f not installed in $dir" }
+          }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          Write-Host "user PATH: $userPath"
+          if (($userPath -split ';') -notcontains $dir) { throw "install folder not on the user PATH" }
+          & (Join-Path $dir 'rustash.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "rustash --version failed" }
+          & (Join-Path $dir 'rustash.exe') doctor
+          Write-Host "doctor exit $LASTEXITCODE (no config yet: non-zero is expected)"
+          $u = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "uninstaller exit $($u.ExitCode)" }
+          Start-Sleep -Seconds 5   # the NSIS uninstaller finishes in a copy of itself
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (($userPath -split ';') -contains $dir) { throw "install folder still on the user PATH after uninstall" }
+          if (Test-Path (Join-Path $dir 'rustash.exe')) { throw "rustash.exe left behind after uninstall" }
+          Write-Host "install + PATH + uninstall OK"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rustash-windows-nsis-unreleased
+          path: target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
