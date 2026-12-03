@@ -326,6 +326,20 @@ pub fn plan(
         }
     }
 
+    // Where a target entry will be after this run's case renames.
+    let current_path = |rel: &str| -> String {
+        let mut cur = String::new();
+        let mut actual = String::new();
+        for seg in rel.split('/') {
+            actual = names::join(&actual, seg);
+            cur = match dir_map.get(&actual) {
+                Some(mapped) => mapped.clone(),
+                None => names::join(&cur, seg),
+            };
+        }
+        cur
+    };
+
     // What remains at the target: keep (excluded / protected) or trash.
     let protected_keys: Vec<String> = protected.iter().map(|p| key(p)).collect();
     let mut kept: Vec<&str> = Vec::new();
@@ -343,7 +357,13 @@ pub fn plan(
             kept.push(&t.rel);
             continue;
         }
-        if matcher.check_with_parents(&t.rel, t.kind == EntryKind::Dir).is_some() {
+        // Judge exclusion by the path after renames: on a case-insensitive
+        // target a renamed parent can stop (or start) matching a
+        // case-sensitive pattern, and the next run would see that spelling.
+        if matcher
+            .check_with_parents(&current_path(&t.rel), t.kind == EntryKind::Dir)
+            .is_some()
+        {
             if t.kind != EntryKind::Dir {
                 out.stats.excluded_at_target += 1;
                 out.excluded_at_target.push(t.rel.clone());
@@ -367,18 +387,6 @@ pub fn plan(
         .filter(|t| t.kind == EntryKind::Dir && !has_kept_descendant.contains(t.rel.as_str()))
         .map(|t| t.rel.as_str())
         .collect();
-    let current_path = |rel: &str| -> String {
-        let mut cur = String::new();
-        let mut actual = String::new();
-        for seg in rel.split('/') {
-            actual = names::join(&actual, seg);
-            cur = match dir_map.get(&actual) {
-                Some(mapped) => mapped.clone(),
-                None => names::join(&cur, seg),
-            };
-        }
-        cur
-    };
     let mut trashes = Vec::new();
     for &i in &candidates {
         let t = &target[i];
@@ -945,6 +953,141 @@ mod proptests {
         }
     }
 
+    /// Turn a generated tree into one a case-insensitive file system could
+    /// actually hold: no two names that fold equal, every entry's parent is an
+    /// existing folder, and children are spelled under their parent's stored
+    /// spelling (as the file system would report them). Entries whose parent
+    /// folds to a file, or is missing, are dropped.
+    fn ci_target(generated: &Fs) -> Fs {
+        let k = |p: &str| names::match_key(p, true);
+        let mut by_key: BTreeMap<String, (String, Node)> = BTreeMap::new();
+        // Shallow entries first, so every parent is placed before its children
+        // whatever the spelling (BTreeMap order alone sorts "B/a" before "b").
+        let mut entries: Vec<(&String, &Node)> = generated.iter().collect();
+        entries.sort_by_key(|(p, _)| p.matches('/').count());
+        for (p, v) in entries {
+            let segs: Vec<&str> = p.split('/').collect();
+            let mut canon = String::new();
+            let mut ok = true;
+            for seg in &segs[..segs.len() - 1] {
+                let probe = if canon.is_empty() {
+                    (*seg).to_string()
+                } else {
+                    format!("{canon}/{seg}")
+                };
+                match by_key.get(&k(&probe)) {
+                    Some((spelled, Node::Dir)) => canon = spelled.clone(),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let leaf = segs[segs.len() - 1];
+            let full = if canon.is_empty() {
+                leaf.to_string()
+            } else {
+                format!("{canon}/{leaf}")
+            };
+            by_key.entry(k(&full)).or_insert((full, v.clone()));
+        }
+        by_key.into_values().collect()
+    }
+
+    #[test]
+    fn ci_target_drops_children_of_a_file_and_folds_parents() {
+        let g: Fs = [
+            ("AB".to_string(), Node::File(0, 0)),
+            ("aB".to_string(), Node::Dir),
+            ("aB/b".to_string(), Node::Dir),
+            ("aB/b/bB".to_string(), Node::File(3, 0)),
+            ("b".to_string(), Node::Dir),
+            ("B/a".to_string(), Node::File(1, 0)),
+        ]
+        .into_iter()
+        .collect();
+        let t = ci_target(&g);
+        let want: Fs = [
+            ("AB".to_string(), Node::File(0, 0)),
+            ("b".to_string(), Node::Dir),
+            ("b/a".to_string(), Node::File(1, 0)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(t, want);
+    }
+
+    /// Shrunk proptest case (valid form): source folder `aB/B/bB`, target holds
+    /// a file `AB` where the source has a folder. The planner must displace the
+    /// file and create the tree, and a second plan must be empty.
+    #[test]
+    fn ci_file_replaced_by_folder_regression() {
+        let m = matcher();
+        let src: Fs = [
+            ("aB".to_string(), Node::Dir),
+            ("aB/B".to_string(), Node::Dir),
+            ("aB/B/bB".to_string(), Node::File(3, 0)),
+        ]
+        .into_iter()
+        .collect();
+        let tgt: Fs = [("AB".to_string(), Node::File(0, 0))].into_iter().collect();
+        let opts = PlanOptions {
+            case_insensitive: true,
+            name_rules: NameRules::Posix,
+            mtime_tolerance_ns: 0,
+            compare: CompareMode::SizeMtime,
+            max_file_size: None,
+            symlinks_supported: false,
+        };
+        let pl = plan(&as_source(&src), &[], &as_target(&tgt), &m, &opts, &mut |_, _| None);
+        assert!(pl.skipped.is_empty(), "{:?}", pl.skipped);
+        let mut after = tgt.clone();
+        apply_ci(&mut after, &src, &pl);
+        assert_eq!(after, src);
+        let again = plan(&as_source(&src), &[], &as_target(&after), &m, &opts, &mut |_, _| None);
+        assert!(again.ops.is_empty(), "second plan not empty: {:?}", again.ops);
+    }
+
+    /// Shrunk proptest case: target folder `B/.B` matches the case-sensitive
+    /// exclude `*.B`, but the source spells it `B/.b`, so it is case-renamed.
+    /// Its unrelated child must be trashed in the same run (judged by the new
+    /// spelling), not one run later.
+    #[test]
+    fn ci_exclusion_judged_after_case_rename_regression() {
+        let m = matcher();
+        let src: Fs = [
+            ("B".to_string(), Node::Dir),
+            ("B/.b".to_string(), Node::Dir),
+            ("B/.b/a".to_string(), Node::File(0, 0)),
+        ]
+        .into_iter()
+        .collect();
+        let tgt: Fs = [
+            ("B".to_string(), Node::Dir),
+            ("B/.B".to_string(), Node::Dir),
+            ("B/.B/B".to_string(), Node::File(0, 0)),
+        ]
+        .into_iter()
+        .collect();
+        let opts = PlanOptions {
+            case_insensitive: true,
+            name_rules: NameRules::Posix,
+            mtime_tolerance_ns: 0,
+            compare: CompareMode::SizeMtime,
+            max_file_size: None,
+            symlinks_supported: false,
+        };
+        let pl = plan(&as_source(&src), &[], &as_target(&tgt), &m, &opts, &mut |_, _| None);
+        let mut after = tgt.clone();
+        apply_ci(&mut after, &src, &pl);
+        assert_eq!(after, src);
+        let again = plan(&as_source(&src), &[], &as_target(&after), &m, &opts, &mut |_, _| None);
+        assert!(again.ops.is_empty(), "second plan not empty: {:?}", again.ops);
+    }
+
     proptest! {
         /// Case-insensitive target: every non-colliding source entry ends up
         /// at the target under the source's spelling, colliding ones are
@@ -961,17 +1104,7 @@ mod proptests {
                 max_file_size: None,
                 symlinks_supported: false,
             };
-            // A case-insensitive file system cannot hold two names that fold equal.
-            let mut tgt = Fs::new();
-            for (p, v) in &target {
-                if !tgt.keys().any(|q| names::match_key(q, true) == names::match_key(p, true)) {
-                    tgt.insert(p.clone(), v.clone());
-                }
-            }
-            let tgt: Fs = tgt.iter()
-                .filter(|(p, _)| names::parent(p).is_empty() || tgt.contains_key(names::parent(p)))
-                .map(|(p, v)| (p.clone(), v.clone()))
-                .collect();
+            let tgt = ci_target(&target);
             let pl = plan(&as_source(&src), &[], &as_target(&tgt), &m, &opts, &mut |_, _| None);
             let skipped: Vec<&str> = pl.skipped.iter().map(|(p, _)| p.as_str()).collect();
             let mut after = tgt.clone();
