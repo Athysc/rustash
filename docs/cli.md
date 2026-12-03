@@ -138,6 +138,28 @@ cloud targets with `sign_in_needed` and exits **3**; local targets still run. `r
 reports the vault and each account. `config export` never contains secrets; use
 `rustash vault export` for those.
 
+### iCloud Drive
+
+```sh
+rustash config add-target Documents Rustash/Documents --kind icloud   # folder in iCloud Drive
+rustash account login icloud              # Apple ID, password (hidden), then the 6-digit code
+                                          # (type "sms" at the code prompt for a text message)
+rustash account login icloud              # again later: re-verifies the saved session (code only)
+rustash account login icloud --new-session --apple-id you@icloud.com   # start over
+rustash account status                    # "re-verify in N days" countdown; exit 3 once Apple wants a new code
+rustash account logout icloud             # removes the session and its key
+```
+
+iCloud runs through a bundled helper (`rustash-rclone`, a feature-trimmed rclone) that Rustash
+starts on `127.0.0.1` with random credentials and stops after the run. Its config, holding the
+Apple session, is encrypted with a key kept in the vault. Requirements: **Advanced Data
+Protection off** and **"Access iCloud Data on the Web" on**. Apple asks for a new two-factor
+code about every 30 days: from 5 days before, runs print a reminder on stderr; once Apple stops
+accepting the session, iCloud targets stop with `sign_in_needed` (exit **3**) until you
+re-verify. iCloud keeps no checksums, so changes are found by size and modification time.
+For scripts: `--password-command 'pass show apple'` gives the password, and codes are then
+read from stdin.
+
 ## Shell helpers
 
 Ready-made wrappers that turn exit codes into short messages live in [`shell/`](../shell/):

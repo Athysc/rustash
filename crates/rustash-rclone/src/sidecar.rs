@@ -66,9 +66,27 @@ pub fn isolate_env(cmd: &mut Command) {
     }
 }
 
+/// Every sidecar child this process started, so a hard exit (second Ctrl-C,
+/// app exit without destructors) can still stop them: see [`kill_all`].
+static LIVE: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<Child>>>> = std::sync::Mutex::new(Vec::new());
+
+/// Kill every sidecar this process started that is still running. Call it
+/// before `std::process::exit` and on application exit; normal shutdown goes
+/// through [`Sidecar::stop`] / `Drop`.
+pub fn kill_all() {
+    let live = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    for c in live.iter().filter_map(std::sync::Weak::upgrade) {
+        let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(c.try_wait(), Ok(None)) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
 /// A running `rclone rcd`.
 pub struct Sidecar {
-    child: Child,
+    child: std::sync::Arc<std::sync::Mutex<Child>>,
     client: RcClient,
     endpoint: RcEndpoint,
     pub version: String,
@@ -77,7 +95,7 @@ pub struct Sidecar {
 impl std::fmt::Debug for Sidecar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sidecar")
-            .field("pid", &self.child.id())
+            .field("pid", &self.pid())
             .field("base", &self.endpoint.base)
             .field("version", &self.version)
             .finish()
@@ -125,9 +143,15 @@ impl Sidecar {
             // CREATE_NO_WINDOW: no console window flashing up from the GUI.
             cmd.creation_flags(0x0800_0000);
         }
-        let child = cmd
-            .spawn()
-            .map_err(|e| RcError::Sidecar(format!("cannot start {}: {e}", o.binary.display())))?;
+        let child = std::sync::Arc::new(std::sync::Mutex::new(
+            cmd.spawn()
+                .map_err(|e| RcError::Sidecar(format!("cannot start {}: {e}", o.binary.display())))?,
+        ));
+        {
+            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            live.retain(|w| w.strong_count() > 0);
+            live.push(std::sync::Arc::downgrade(&child));
+        }
         let endpoint = RcEndpoint {
             base: format!("http://127.0.0.1:{port}"),
             user: user.to_string(),
@@ -141,7 +165,7 @@ impl Sidecar {
         };
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
-            if let Ok(Some(status)) = sc.child.try_wait() {
+            if let Ok(Some(status)) = sc.proc().try_wait() {
                 return Err(RcError::Sidecar(format!(
                     "the rclone sidecar exited during start-up ({status}); see {}",
                     o.dir.log_file().display()
@@ -176,17 +200,26 @@ impl Sidecar {
             .ok()
             .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_default();
-        tracing::debug!(pid = sc.child.id(), version = %sc.version, "rclone sidecar started");
+        tracing::debug!(pid = sc.pid(), version = %sc.version, "rclone sidecar started");
         Ok(sc)
     }
 
+    fn proc(&self) -> std::sync::MutexGuard<'_, Child> {
+        self.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.proc().id()
+    }
+
+    /// Where it listens, with its per-launch credentials.
+    pub fn endpoint(&self) -> &RcEndpoint {
+        &self.endpoint
     }
 
     /// `true` while the process is alive.
     pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.proc().try_wait(), Ok(None))
     }
 
     /// Ask rclone to quit, then kill it after a grace period.
@@ -196,14 +229,14 @@ impl Sidecar {
 
     fn shutdown(&mut self) {
         if !self.is_running() {
-            let _ = self.child.wait();
+            let _ = self.proc().wait();
             return;
         }
         let _ = self.client.call("core/quit", json!({}));
         let deadline = Instant::now() + STOP_GRACE;
         while Instant::now() < deadline {
             if !self.is_running() {
-                let _ = self.child.wait();
+                let _ = self.proc().wait();
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -212,8 +245,9 @@ impl Sidecar {
     }
 
     fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut c = self.proc();
+        let _ = c.kill();
+        let _ = c.wait();
     }
 
     /// Kill without asking (tests simulate a crash with this).

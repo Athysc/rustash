@@ -79,6 +79,13 @@ pub fn run() {
             commands::export_vault,
             commands::dev_mark,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Rustash");
+        .build(tauri::generate_context!())
+        .expect("error while building Rustash")
+        .run(|_, event| {
+            // The process exits without running destructors: stop the
+            // iCloud sidecar (if any) explicitly.
+            if let tauri::RunEvent::Exit = event {
+                rustash_rclone::kill_all_sidecars();
+            }
+        });
 }

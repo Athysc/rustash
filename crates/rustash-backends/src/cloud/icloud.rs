@@ -236,7 +236,6 @@ pub struct ICloudBackend {
     root: String,
     /// Folders known to exist (job-relative); `""` is the job root.
     known_dirs: Mutex<HashSet<String>>,
-    tmp_seq: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for ICloudBackend {
@@ -251,7 +250,6 @@ impl ICloudBackend {
             cloud,
             root: target.path.trim_matches('/').to_owned(),
             known_dirs: Mutex::new(HashSet::new()),
-            tmp_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -330,8 +328,11 @@ impl ICloudBackend {
             .map(|i| i["IsDir"].as_bool().unwrap_or(false)))
     }
 
+    /// A fresh local folder for one upload. The counter is process-wide:
+    /// several iCloud backends (sources, tests) may upload at once.
     fn scratch_dir(&self) -> PathBuf {
-        let n = self.tmp_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::env::temp_dir().join(format!("rustash-icloud-{}-{n}", std::process::id()))
     }
 }
@@ -665,8 +666,21 @@ fn after_round(cloud: &Cloud, rcd: &Rcd, apple_id: &str, p: Progress) -> Result<
 /// Sign in with Apple ID + password (replaces any saved session).
 pub fn begin_sign_in(cloud: &Cloud, apple_id: &str, password: &str) -> Result<Outcome, SignInError> {
     let rcd = cloud.icloud_fresh_for_sign_in().map_err(sidecar_err)?;
-    let p = signin::start(&*rcd, apple_id, password)?;
-    after_round(cloud, &rcd, apple_id.trim(), p)
+    let res = signin::start(&*rcd, apple_id, password).and_then(|p| after_round(cloud, &rcd, apple_id.trim(), p));
+    noted(cloud, res)
+}
+
+/// A failed step that left no usable session (everything but a wrong code)
+/// marks a saved account as needing re-verification, so the Accounts card,
+/// `account status` and runs agree with what rclone now holds.
+fn noted(cloud: &Cloud, res: Result<Outcome, SignInError>) -> Result<Outcome, SignInError> {
+    if let Err(e) = &res
+        && let Some(p) = e.problem()
+        && p.needs_sign_in()
+    {
+        cloud.icloud_mark_reauth(p);
+    }
+    res
 }
 
 /// Re-verify with the saved credentials (Apple sends a new code). If they
@@ -679,15 +693,15 @@ pub fn begin_reverify(cloud: &Cloud) -> Result<Outcome, SignInError> {
         .map(|r| r.account)
         .unwrap_or_default();
     let rcd = cloud.icloud_fresh_for_sign_in().map_err(sidecar_err)?;
-    let p = signin::reverify(&*rcd)?;
-    after_round(cloud, &rcd, &account, p)
+    let res = signin::reverify(&*rcd).and_then(|p| after_round(cloud, &rcd, &account, p));
+    noted(cloud, res)
 }
 
 /// Answer the current question.
 pub fn answer(cloud: &Cloud, flow: &Flow, answer: &str) -> Result<Outcome, SignInError> {
     let rcd = cloud.icloud_rcd().map_err(sidecar_err)?;
-    let p = signin::answer(&*rcd, &flow.pending, answer)?;
-    after_round(cloud, &rcd, &flow.apple_id, p)
+    let res = signin::answer(&*rcd, &flow.pending, answer).and_then(|p| after_round(cloud, &rcd, &flow.apple_id, p));
+    noted(cloud, res)
 }
 
 /// Sign out: stop the sidecar, delete the private rclone folder (session,

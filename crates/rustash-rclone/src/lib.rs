@@ -28,7 +28,7 @@ pub mod trust;
 pub use conf::PrivateDir;
 pub use problems::{Problem, classify};
 pub use rc::{Rc, RcClient, RcEndpoint, RcError};
-pub use sidecar::{Rcd, RcdSource, Sidecar, SidecarOptions};
+pub use sidecar::{Rcd, RcdSource, Sidecar, SidecarOptions, kill_all as kill_all_sidecars};
 pub use trust::{TrustState, TrustStatus};
 
 /// Vault entry holding the rclone config password.

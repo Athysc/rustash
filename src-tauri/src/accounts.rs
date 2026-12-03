@@ -738,6 +738,16 @@ mod tests {
         ));
         assert_eq!(view(&c, &cl, None).accounts[2].state, "signed_in");
 
+        // Re-verify while "Access iCloud Data on the Web" is off: the code is
+        // accepted, Drive answers 412, and the card must not stay Connected.
+        fi.set(|f| f.web_access_off = true);
+        icloud_reverify(&cl, &flows, None).unwrap();
+        let f = icloud_answer(&cl, &flows, FAKE_2FA_CODE).unwrap_err();
+        assert_eq!(f.problem, Some(rustash_rclone::Problem::WebAccessOff));
+        assert_eq!(view(&c, &cl, None).accounts[2].state, "needs_reauth");
+        fi.turn_on_web_access();
+        fi.set(|f| f.stale_session = false);
+
         // SMS path then cancel.
         icloud_begin(&cl, &flows, None, FAKE_APPLE_ID, FAKE_APPLE_PASSWORD.into()).unwrap();
         let ICloudStep::ChoosePhone { options, .. } = icloud_answer(&cl, &flows, "sms").unwrap() else {

@@ -483,6 +483,8 @@ fn run(explicit: Option<PathBuf>, a: RunArgs) -> ExitCode {
         let c = cancel.clone();
         let _ = ctrlc::set_handler(move || {
             if c.is_cancelled() {
+                // Destructors do not run on exit: stop the iCloud sidecar here.
+                rustash_rclone::kill_all_sidecars();
                 std::process::exit(130);
             }
             eprintln!("\nrustash: stopping after the current files (Ctrl-C again to quit immediately)…");

@@ -10,25 +10,28 @@ asks once before large deletes.
 - Design and roadmap: [`implementation_plan.md`](implementation_plan.md)
 - Approved UI mockup: [`mockup/`](mockup/) (open `mockup/index.html` in a browser)
 
-## Status: Phase 2 (vault, OneDrive, Google Drive), on branch `phase-2`
+## Status: Phase 3 (iCloud Drive), on branch `phase-3`
 
-Rustash backs up folders to local and mounted folders (external drives, NAS mounts), **OneDrive**
-(the `Apps/Rustash` app folder) and **Google Drive** (`drive.file`), from the terminal or the
-desktop app; both share the same config, history, locks and encrypted credential vault. iCloud
-Drive targets are accepted in the config but skipped until Phase 3. Verified on Arch Linux;
-Windows is untested so far. The cloud code is tested end to end against a local fake of the
-Microsoft and Google services; the live sign-in checks with real accounts are listed in
-[`docs/phase-2-live-checks.md`](docs/phase-2-live-checks.md) and have not been run yet. Google
-sign-in needs the client secret supplied at build time from a git-ignored file
+Rustash backs up folders to local and mounted folders (external drives, NAS mounts), **iCloud
+Drive** (through a bundled, feature-trimmed rclone helper), **OneDrive** (the `Apps/Rustash`
+app folder) and **Google Drive** (`drive.file`), from the terminal or the desktop app; both
+share the same config, history, locks and encrypted credential vault. Verified on Arch Linux;
+Windows is untested so far. The cloud code is tested end to end against local fakes: the
+Microsoft and Google services, and for iCloud the real slim rclone writing to a local folder
+plus a fake of Apple's side of the sign-in. Nobody has signed in to a real account yet; the
+live checks are in [`docs/phase-2-live-checks.md`](docs/phase-2-live-checks.md) and
+[`docs/phase-3-live-checks.md`](docs/phase-3-live-checks.md). Google sign-in needs the client
+secret supplied at build time from a git-ignored file
 ([`docs/oauth-runbook.md`](docs/oauth-runbook.md) §2.7).
 
 | Engine (`rustash-core`) | Scan → plan → guards → one confirmation → execute. Exclusions with live preview, case/Unicode-aware planner, atomic copies, trash folder with 30-day pruning, deletion limit, empty-source guard, per-source locks, cancellation, SQLite history |
 | Local backend (`rustash-backends`) | Atomic temp+rename writes, mtime and permissions kept, case-sensitivity probe, BLAKE3 for `checksum` mode |
 | OneDrive / Google Drive (`rustash-backends::cloud`) | Microsoft Graph app folder (upload sessions, quickXorHash, delta listing) and Drive v3 `drive.file` (path↔id cache, resumable uploads, md5); server-side trash moves; retries with backoff and `Retry-After`; uploads resume after an interruption (SQLite); hashes verified after upload |
+| iCloud Drive (`rustash-rclone`, `rustash-backends::cloud::icloud`) | Slim rclone `rcd` on loopback with random rc credentials, its config encrypted with a key from the vault, user `RCLONE_*` variables stripped, restarted if it crashes; Apple ID + password + 2FA (or SMS) sign-in, re-verify, ~30-day countdown with reminders, 412/421/expired/ADP explained; size+mtime comparison, folder tree created once, parallel transfers and trash moves, whole folders trashed in one move |
 | Vault + sign-in (`rustash-vault`, `rustash-auth`) | XChaCha20-Poly1305 `vault.bin`, key in the OS keyring (Windows Credential Manager / Secret Service) and/or an Argon2id recovery passphrase, `--passphrase-command` for headless runs, encrypted export; OAuth PKCE with a loopback redirect or device code, automatic refresh, tokens only in the vault |
-| `rustash` CLI | `run`, `preview`, `list`, `status`, `history`, `doctor`, `config` (comment-preserving edits), `account login/logout/status`, `vault …`, `completions`; human/json/ndjson output; exit codes 0–6, 130 (3 = sign-in needed). Guide: [`docs/cli.md`](docs/cli.md) |
+| `rustash` CLI | `run`, `preview`, `list`, `status`, `history`, `doctor`, `config` (comment-preserving edits), `account login/logout/status` (incl. iCloud), `vault …`, `completions`; human/json/ndjson output; exit codes 0–6, 130 (3 = sign-in needed). Guide: [`docs/cli.md`](docs/cli.md) |
 | Shell helpers | [`shell/`](shell/): PowerShell module, bash and fish functions |
-| `rustash-gui` | Tauri 2 app on the engine: onboarding, sources with Run-all switches, local and cloud destinations, exclusion editor with live preview, run view with progress/cancel and the single deletion confirmation, dry runs, history, Accounts (sign-in in the browser, sign out, re-auth, quota) and the vault card, settings (light/dark/system), automation script builder; shows sources a CLI run is holding |
+| `rustash-gui` | Tauri 2 app on the engine: onboarding, sources with Run-all switches, local and cloud destinations, exclusion editor with live preview, run view with progress/cancel and the single deletion confirmation, dry runs, history, Accounts (sign-in in the browser, iCloud Apple ID + code dialog with re-verify, sign out, re-auth, quota) and the vault card, re-verify reminder on the dashboard, settings (light/dark/system), automation script builder; shows sources a CLI run is holding |
 | iCloud spike | GO on Arch (D13): [`spike/icloud/README.md`](spike/icloud/README.md) |
 | Website | [`site/`](site/README.md): homepage, privacy policy, terms, served at <https://static.scdevspace.com/rustash/> from Athy's VPS ([`docs/site-deploy.md`](docs/site-deploy.md)) |
 | OAuth | Registration steps: [`docs/oauth-runbook.md`](docs/oauth-runbook.md) |
@@ -50,19 +53,19 @@ Cargo.toml              workspace (members below), shared lints
 crates/
   rustash-core/         engine: config, exclusions, scanner, planner, guards, executor, state
   rustash-cli/          binary "rustash"
-  rustash-backends/     local, OneDrive and Google Drive backends (iCloud in Phase 3)
-  rustash-rclone/       rclone sidecar lifecycle + rc client (Phase 3, empty now)
+  rustash-backends/     local, OneDrive, Google Drive and iCloud Drive backends
+  rustash-rclone/       rclone sidecar lifecycle, rc client, iCloud sign-in, trust countdown
   rustash-vault/        encrypted credential vault (keyring + recovery passphrase)
   rustash-auth/         OAuth PKCE loopback / device code; shipped public client IDs
-  rustash-fakecloud/    test-only fake of Microsoft identity + Graph and Google OAuth + Drive
+  rustash-fakecloud/    test-only fakes: Microsoft identity + Graph, Google OAuth + Drive, iCloud rc
 src-tauri/              binary "rustash-gui" (Tauri 2)
 ui/                     frontend (Vite + TypeScript, no framework); styles copied from mockup/
 mockup/                 approved clickable mockup (reference, do not edit)
-tools/rclone-build/     pinned slim rclone build (local + iclouddrive only)
+tools/rclone-build/     pinned slim rclone build (local + iclouddrive only), bundle staging + notices
 spike/icloud/           Phase 0 iCloud spike: harness + run instructions
 shell/                  PowerShell, bash and fish helpers
 site/                   static website (deployed to the VPS under /rustash/)
-docs/                   CLI guide, runbooks (OAuth registration, site deploy), Phase 2 live checks
+docs/                   CLI guide, runbooks (OAuth registration, site deploy), Phase 2 and 3 live checks
 secrets/                git-ignored: google-client-secret.txt for local builds (never committed)
 .github/workflows/      ci.yml, rclone-sidecar.yml
 ```
@@ -101,8 +104,12 @@ GUI screenshots and an end-to-end GUI backup on Hyprland: `tools/gui-shots/run.s
 
 On Wayland with NVIDIA, if the window is blank, try `WEBKIT_DISABLE_DMABUF_RENDERER=1 npm run tauri dev`.
 
-Slim rclone sidecar: `tools/rclone-build/build-slim-rclone.sh` (Linux) or `.ps1` (Windows); see
-[`tools/rclone-build/README.md`](tools/rclone-build/README.md).
+Slim rclone sidecar (needed for iCloud; development builds find it in `target/rclone-slim/`):
+`tools/rclone-build/build-slim-rclone.sh` (Linux) or `.ps1` (Windows). Its tests skip without it
+unless `RUSTASH_REQUIRE_RCLONE=1`. App bundle with the sidecar and its licence notices:
+`tools/rclone-build/stage-sidecar.sh` then `npx tauri build --config src-tauri/tauri.bundle.conf.json`;
+see [`tools/rclone-build/README.md`](tools/rclone-build/README.md). iCloud GUI screenshots against the
+fake: `GUI_SHOTS=icloud tools/gui-shots/run.sh <work-dir> <out-dir>`.
 
 ## Licence
 
@@ -111,3 +118,5 @@ option. Unless you explicitly state otherwise, any contribution intentionally su
 shall be dual licensed as above, without any additional terms or conditions.
 
 The bundled iCloud sidecar is a modified (feature-trimmed) build of [rclone](https://rclone.org), which is MIT licensed.
+App bundles ship its licence and the notices of every Go module linked into it
+(`licenses/rclone-COPYING.txt`, `licenses/rclone-THIRD-PARTY-NOTICES.txt`).
