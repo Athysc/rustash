@@ -3058,6 +3058,12 @@ version = "0.1.0"
 [[package]]
 name = "rustash-backends"
 version = "0.1.0"
+dependencies = [
+ "blake3",
+ "filetime",
+ "rustash-core",
+ "tempfile",
+]
 
 [[package]]
 name = "rustash-cli"
