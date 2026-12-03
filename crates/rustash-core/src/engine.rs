@@ -89,6 +89,8 @@ pub enum RunError {
     UnknownTarget(String),
     #[error("no sources to run: switch on \"Include in Run all\" for at least one source, or pass --source")]
     NothingSelected,
+    #[error("none of the selected sources has a target matching --target {}", .0.join(", "))]
+    NoMatchingTargets(Vec<String>),
     #[error("source {name}: {err}")]
     Rules { name: String, err: RuleError },
     #[error(transparent)]
@@ -257,6 +259,12 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
         if !known {
             return Err(RunError::UnknownTarget(f.clone()));
         }
+    }
+    if !sources
+        .iter()
+        .any(|s| s.targets.iter().any(|t| target_selected(t, &req.targets)))
+    {
+        return Err(RunError::NoMatchingTargets(req.targets.clone()));
     }
     // Compile all exclusion rules first: a typo is a config error (exit 2).
     let mut matchers = Vec::new();

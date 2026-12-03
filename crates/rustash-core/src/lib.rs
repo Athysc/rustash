@@ -20,6 +20,7 @@ pub mod model;
 pub mod names;
 pub mod paths;
 pub mod plan;
+pub mod preview;
 pub mod providers;
 pub mod report;
 pub mod scan;

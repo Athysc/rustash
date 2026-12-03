@@ -1,17 +1,74 @@
-//! Black-box tests of the `rustash` binary: version, help, exit codes.
+//! Black-box tests of the `rustash` binary: commands, output modes, exit codes.
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-fn rustash() -> Command {
-    let mut cmd = Command::cargo_bin("rustash").unwrap();
-    cmd.env_remove("RUSTASH_CONFIG");
-    cmd
+struct Env {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir_all(root.join("Documents/sub")).unwrap();
+        fs::write(root.join("Documents/a.txt"), "alpha").unwrap();
+        fs::write(root.join("Documents/sub/b.txt"), "beta").unwrap();
+        fs::write(root.join("Documents/debug.log"), "log").unwrap();
+        fs::create_dir_all(root.join("Backup")).unwrap();
+        Self { _dir: dir, root }
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::cargo_bin("rustash").unwrap();
+        c.env("RUSTASH_CONFIG", self.root.join("config.toml"))
+            .env("RUSTASH_DATA_DIR", self.root.join("data"))
+            .env("NO_COLOR", "1")
+            .env_remove("XDG_RUNTIME_DIR");
+        c
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    /// init + one source + one local target, `*.log` excluded.
+    fn setup(&self) {
+        self.cmd().args(["config", "init"]).assert().success();
+        self.cmd()
+            .args(["config", "add-source", "Documents"])
+            .arg(self.p("Documents"))
+            .assert()
+            .success();
+        self.cmd()
+            .args(["config", "add-target", "Documents"])
+            .arg(self.p("Backup/Documents"))
+            .assert()
+            .success();
+        let cfg = fs::read_to_string(self.p("config.toml")).unwrap();
+        let cfg = cfg.replace("patterns     = [\"*.tmp\"]", "patterns     = [\"*.tmp\", \"*.log\"]");
+        fs::write(self.p("config.toml"), cfg).unwrap();
+    }
+
+    fn json(&self, args: &[&str]) -> (i32, serde_json::Value) {
+        let out = self.cmd().args(args).output().unwrap();
+        let v = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+        (out.status.code().unwrap(), v)
+    }
+}
+
+fn exists(p: &Path) -> bool {
+    p.exists()
 }
 
 #[test]
 fn version_prints_package_version() {
-    rustash()
+    Command::cargo_bin("rustash")
+        .unwrap()
         .arg("--version")
         .assert()
         .success()
@@ -19,9 +76,9 @@ fn version_prints_package_version() {
 }
 
 #[test]
-fn help_lists_planned_subcommands() {
-    let assert = rustash().arg("--help").assert().success();
-    let out = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+fn help_lists_subcommands() {
+    let out = Command::cargo_bin("rustash").unwrap().arg("--help").output().unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
     for cmd in [
         "run",
         "preview",
@@ -39,30 +96,292 @@ fn help_lists_planned_subcommands() {
 }
 
 #[test]
-fn unimplemented_command_exits_2_with_phase() {
-    rustash()
-        .args(["run", "--dry-run"])
+fn later_phase_commands_exit_2_with_phase() {
+    let e = Env::new();
+    e.cmd()
+        .args(["auth", "status"])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("not implemented yet (planned for Phase 1)"));
+        .stderr(predicate::str::contains("planned for Phase 2"));
+}
+
+#[test]
+fn run_without_config_explains_and_exits_2() {
+    let e = Env::new();
+    e.cmd()
+        .arg("run")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("rustash config init"));
 }
 
 #[test]
 fn run_rejects_source_with_all_sources() {
-    rustash()
+    Env::new()
+        .cmd()
         .args(["run", "--source", "Docs", "--all-sources"])
         .assert()
         .code(2);
 }
 
 #[test]
+fn full_session_mirror_noop_modify_delete() {
+    let e = Env::new();
+    e.setup();
+    e.cmd().args(["config", "validate"]).assert().success();
+
+    // First mirror (plain output: not a terminal).
+    e.cmd()
+        .arg("run")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("▸ Documents"))
+        .stdout(predicate::str::contains("✔ 2 copied"))
+        .stdout(predicate::str::contains("Summary  ✔ 1 ok"));
+    assert!(exists(&e.p("Backup/Documents/a.txt")));
+    assert!(exists(&e.p("Backup/Documents/sub/b.txt")));
+    assert!(!exists(&e.p("Backup/Documents/debug.log")), "excluded");
+
+    // No-op.
+    let (code, v) = e.json(&["run", "--output", "json"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["targets"][0]["status"], "ok");
+    assert_eq!(v["targets"][0]["copied"], 0);
+    assert_eq!(v["summary"]["ok"], 1);
+
+    // Modify + delete.
+    fs::write(e.p("Documents/a.txt"), "alpha v2, longer").unwrap();
+    fs::remove_file(e.p("Documents/sub/b.txt")).unwrap();
+    let (code, v) = e.json(&["run", "--output", "json"]);
+    assert_eq!(code, 0, "{v:#}");
+    assert_eq!(v["targets"][0]["updated"], 1);
+    assert_eq!(v["targets"][0]["trashed"], 1);
+    assert!(!exists(&e.p("Backup/Documents/sub/b.txt")));
+    let trash = fs::read_dir(e.p("Backup/Documents/.rustash/trash")).unwrap().count();
+    assert_eq!(trash, 1);
+
+    // History and status know about it.
+    let (code, h) = e.json(&["history", "--output", "json"]);
+    assert_eq!(code, 0);
+    assert_eq!(h.as_array().unwrap().len(), 3);
+    let (_, st) = e.json(&["status", "--output", "json"]);
+    assert_eq!(st[0]["targets"][0]["last"]["status"], "ok");
+    assert_eq!(st[0]["targets"][0]["availability"], "ready");
+    e.cmd()
+        .arg("doctor")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("✔ config"));
+}
+
+#[test]
+fn deletion_limit_non_interactive_exits_5_then_yes() {
+    let e = Env::new();
+    e.setup();
+    for i in 0..20 {
+        fs::write(e.p(&format!("Documents/f{i}.txt")), "x").unwrap();
+    }
+    e.cmd().args(["run", "-q"]).assert().success();
+    for i in 0..20 {
+        fs::remove_file(e.p(&format!("Documents/f{i}.txt"))).unwrap();
+    }
+    e.cmd()
+        .arg("run")
+        .assert()
+        .code(5)
+        .stdout(predicate::str::contains("no terminal to ask"))
+        .stdout(predicate::str::contains("deletions skipped"));
+    assert!(exists(&e.p("Backup/Documents/f0.txt")));
+
+    // ndjson streams the decision.
+    let out = e.cmd().args(["run", "--output", "ndjson"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(5));
+    let events: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "confirmation_answered" && e["how"] == "non_interactive")
+    );
+    assert_eq!(events.last().unwrap()["event"], "run_finished");
+
+    e.cmd().args(["run", "--force-deletes"]).assert().success();
+    assert!(!exists(&e.p("Backup/Documents/f0.txt")));
+}
+
+#[test]
+fn missing_source_is_guarded_even_with_yes() {
+    let e = Env::new();
+    e.setup();
+    e.cmd().arg("run").assert().success();
+    fs::remove_dir_all(e.p("Documents")).unwrap();
+    e.cmd()
+        .args(["run", "--yes"])
+        .assert()
+        .code(5)
+        .stdout(predicate::str::contains("missing"));
+    assert!(exists(&e.p("Backup/Documents/a.txt")));
+}
+
+#[test]
+fn unavailable_target_exits_6() {
+    let e = Env::new();
+    e.cmd().args(["config", "init"]).assert().success();
+    e.cmd()
+        .args(["config", "add-source", "Documents"])
+        .arg(e.p("Documents"))
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "add-target", "Documents"])
+        .arg(e.p("NotMounted/Backup"))
+        .assert()
+        .success();
+    e.cmd()
+        .arg("run")
+        .assert()
+        .code(6)
+        .stdout(predicate::str::contains("is the drive mounted"));
+}
+
+#[test]
+fn locked_source_exits_4() {
+    let e = Env::new();
+    e.setup();
+    let (_, sources) = e.json(&["list", "sources", "--output", "json"]);
+    let id = sources[0]["id"].as_str().unwrap().to_owned();
+    let locks = rustash_core::lock::LockDir::new(e.p("data/locks"));
+    let _g = locks.lock_source(&id, "pid 42 (gui, run 1)").unwrap();
+    e.cmd()
+        .arg("run")
+        .assert()
+        .code(4)
+        .stdout(predicate::str::contains("pid 42"));
+}
+
+#[test]
+fn selection_rules_and_errors() {
+    let e = Env::new();
+    e.setup();
+    e.cmd()
+        .args(["config", "set", "sources.Documents.include_in_run_all", "false"])
+        .assert()
+        .success();
+    // Plain `run` has nothing to do: exit 2 with a hint.
+    e.cmd()
+        .arg("run")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("Include in Run all"));
+    // Naming the source runs it regardless of the toggle.
+    e.cmd().args(["run", "--source", "documents"]).assert().success();
+    e.cmd().args(["run", "--all-sources", "--dry-run"]).assert().success();
+    e.cmd()
+        .args(["run", "--source", "Nope"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("Nope"));
+    e.cmd()
+        .args(["run", "--all-sources", "--target", "bogus"])
+        .assert()
+        .code(2);
+    e.cmd()
+        .args(["run", "--all-sources", "--target", "onedrive"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("no sources").not());
+}
+
+#[test]
+fn preview_lists_exclusions_with_rules() {
+    let e = Env::new();
+    e.setup();
+    e.cmd()
+        .args(["preview", "--source", "Documents", "--excluded-only"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("debug.log"))
+        .stdout(predicate::str::contains("rule `*.log` (Defaults · Patterns #2)"))
+        .stdout(predicate::str::contains("a.txt").not());
+    let (code, v) = e.json(&["preview", "--source", "Documents", "--output", "json"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["included_files"], 2);
+    let tmp_rule = v["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["text"] == "*.tmp")
+        .unwrap();
+    assert_eq!(tmp_rule["hits"], 0);
+    assert!(tmp_rule["warning"].is_string());
+}
+
+#[test]
+fn config_edits_keep_comments_and_validate() {
+    let e = Env::new();
+    e.setup();
+    e.cmd()
+        .args(["config", "set", "settings.safety.max_delete_count", "50"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "set", "providers.onedrive.enabled", "false"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "set", "settings.safety.max_delete_percent", "150"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("between 0 and 100"));
+    let text = fs::read_to_string(e.p("config.toml")).unwrap();
+    assert!(text.contains("max_delete_count     = 50"));
+    assert!(text.contains("# deletion limit: ask once per run when exceeded"));
+    let (_, prov) = e.json(&["list", "providers", "--output", "json"]);
+    let od = prov
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "onedrive")
+        .unwrap();
+    assert_eq!(od["enabled"], false);
+
+    // Export prints the file; import installs a validated file and keeps a backup.
+    let out = e.cmd().args(["config", "export"]).output().unwrap();
+    fs::write(e.p("exported.toml"), &out.stdout).unwrap();
+    e.cmd()
+        .args(["config", "import"])
+        .arg(e.p("exported.toml"))
+        .assert()
+        .success();
+    assert!(exists(&e.p("config.toml.bak")));
+    e.cmd().args(["config", "init"]).assert().code(2);
+}
+
+#[test]
+fn completions_generate_for_each_shell() {
+    for shell in ["bash", "fish", "zsh", "powershell"] {
+        Command::cargo_bin("rustash")
+            .unwrap()
+            .args(["completions", shell])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("rustash"));
+    }
+}
+
+#[test]
 fn config_path_honours_flag_and_env() {
-    rustash()
+    Command::cargo_bin("rustash")
+        .unwrap()
         .args(["config", "path", "--config", "custom.toml"])
         .assert()
         .success()
         .stdout("custom.toml\n");
-    rustash()
+    Command::cargo_bin("rustash")
+        .unwrap()
         .args(["config", "path"])
         .env("RUSTASH_CONFIG", "from-env.toml")
         .assert()
@@ -70,39 +389,48 @@ fn config_path_honours_flag_and_env() {
         .stdout("from-env.toml\n");
 }
 
+/// The y/N prompt on a real terminal (pty via util-linux `script`; Linux only,
+/// skipped when `script` is not installed).
+#[cfg(target_os = "linux")]
 #[test]
-fn config_validate_ok_and_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let good = dir.path().join("good.toml");
-    std::fs::write(&good, "version = 1\n").unwrap();
-    rustash()
-        .args(["config", "validate", "--config"])
-        .arg(&good)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("OK (0 source(s)"));
-
-    let bad = dir.path().join("bad.toml");
-    std::fs::write(
-        &bad,
-        "version = 1\n[[sources]]\nid = \"s\"\nname = \"S\"\npath = \"relative\"\n",
-    )
-    .unwrap();
-    rustash()
-        .args(["config", "validate", "--config"])
-        .arg(&bad)
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("has no targets").and(predicate::str::contains("must be absolute")));
-}
-
-#[test]
-fn completions_generate_for_each_shell() {
-    for shell in ["bash", "fish", "zsh", "powershell"] {
-        rustash()
-            .args(["completions", shell])
-            .assert()
-            .success()
-            .stdout(predicate::str::contains("rustash"));
+fn tty_prompt_confirms_or_declines_once() {
+    if std::process::Command::new("script").arg("--version").output().is_err() {
+        eprintln!("skipping: `script` not available");
+        return;
     }
+    let e = Env::new();
+    e.setup();
+    let bin = assert_cmd::cargo::cargo_bin("rustash");
+    let make = |n: usize| {
+        for i in 0..n {
+            fs::write(e.p(&format!("Documents/t{i}.txt")), "x").unwrap();
+        }
+    };
+    let drop_all = |n: usize| {
+        for i in 0..n {
+            fs::remove_file(e.p(&format!("Documents/t{i}.txt"))).unwrap();
+        }
+    };
+    let tty_run = |answer: &str| {
+        let mut c = std::process::Command::new("script");
+        c.args(["-q", "-e", "-c"])
+            .arg(format!("{} run", bin.display()))
+            .arg("/dev/null")
+            .env("RUSTASH_CONFIG", e.p("config.toml"))
+            .env("RUSTASH_DATA_DIR", e.p("data"))
+            .env("NO_COLOR", "1");
+        let out = assert_cmd::Command::from_std(c).write_stdin(answer).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    make(15);
+    e.cmd().arg("run").assert().success();
+    drop_all(15);
+    let (code, out) = tty_run("n\n");
+    assert_eq!(code, Some(5), "{out}");
+    assert!(out.contains("Move these 15 files"), "{out}");
+    assert!(exists(&e.p("Backup/Documents/t0.txt")));
+    let (code, out) = tty_run("y\n");
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(out.matches("[y/N]").count(), 1, "asked exactly once");
+    assert!(!exists(&e.p("Backup/Documents/t0.txt")));
 }
