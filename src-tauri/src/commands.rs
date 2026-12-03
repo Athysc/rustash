@@ -278,3 +278,14 @@ pub fn dev_script(app: &AppHandle) {
         }
     });
 }
+
+/// Debug builds only: lets a `RUSTASH_DEV_SCRIPT` mark a step on stdout (the
+/// screenshot harness waits for it). A no-op in release builds.
+#[tauri::command]
+pub fn dev_mark(name: String) {
+    if cfg!(debug_assertions) {
+        use std::io::Write;
+        println!("RUSTASH_DEV_MARK {name}");
+        let _ = std::io::stdout().flush();
+    }
+}

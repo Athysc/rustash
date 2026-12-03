@@ -60,6 +60,7 @@ pub fn run() {
             commands::start_run,
             commands::answer_confirmation,
             commands::cancel_run,
+            commands::dev_mark,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rustash");

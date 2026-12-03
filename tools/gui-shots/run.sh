@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Screenshot + end-to-end harness for the Rustash GUI on Hyprland (Linux).
+# Runs the debug build on a private headless output with an isolated config
+# and data dir, drives it with drive.js, and saves PNGs.
+#
+#   tools/gui-shots/run.sh <work-dir> <out-dir>
+#
+# Needs: hyprctl, grim, a debug build (`npx tauri build --debug --no-bundle`).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+work=${1:?work dir}
+out=${2:?output dir}
+gui="$repo/target/debug/rustash-gui"
+cli="$repo/target/debug/rustash"
+mon=RSHOT
+mkdir -p "$out"
+rm -rf "$work"
+mkdir -p "$work"
+work=$(cd "$work" && pwd)
+
+# ---- test data (real files) ----
+docs="$work/data/Documents" projects="$work/data/Projects" bulk="$work/data/Bulk"
+mkdir -p "$work/backup"
+mkdir -p "$docs"/{Finance/receipts,Notes,"Archive/Old Scans",Archive/2019,Photos} \
+  "$projects"/{app/src,app/node_modules/react,app/target/debug,.git} "$bulk"
+for i in $(seq 1 60); do echo "note $i" >"$docs/Notes/note-$i.md"; done
+for i in $(seq 1 20); do head -c 40000 /dev/urandom >"$docs/Finance/receipts/r-$i.png"; done
+head -c 2500000 /dev/urandom >"$docs/Finance/2026 Taxes.pdf"
+head -c 30000000 /dev/urandom >"$docs/Photos/IMG_2041.HEIC"
+head -c 30000000 /dev/urandom >"$docs/Photos/IMG_2042.HEIC"
+head -c 9000000 /dev/urandom >"$docs/Archive/Old Scans/scan_001.tiff"
+echo old >"$docs/Archive/2019/report.bak"
+echo log >"$docs/debug.log"
+echo tmp >"$docs/install.tmp"
+echo 'fn main() {}' >"$projects/app/src/main.rs"
+echo x >"$projects/app/node_modules/react/index.js"
+head -c 5000000 /dev/urandom >"$projects/app/target/debug/app"
+echo ref >"$projects/.git/HEAD"
+python3 - "$bulk" <<'PY'
+import os, sys
+root = sys.argv[1]
+for d in range(40):
+    p = os.path.join(root, f"dir{d:02}")
+    os.makedirs(p, exist_ok=True)
+    for f in range(400):
+        with open(os.path.join(p, f"f{f:03}.txt"), "w") as fh:
+            fh.write(f"{d}/{f}\n" * 20)
+PY
+
+export RUSTASH_CONFIG="$work/config/config.toml" RUSTASH_DATA_DIR="$work/state"
+
+# Hyprland's Lua API (0.56+). The window opens on a private headless output
+# so the real desktop is left alone; focus is handed back afterwards.
+real_mon=$(hyprctl monitors -j | python3 -c 'import json,sys; print([m["name"] for m in json.load(sys.stdin) if m["focused"]][0])')
+real_x=$(hyprctl monitors -j | python3 -c "import json,sys; print([m['x'] for m in json.load(sys.stdin) if m['name']=='$real_mon'][0])")
+real_w=$(hyprctl monitors -j | python3 -c "import json,sys; print(max(m['x']+m['width'] for m in json.load(sys.stdin)))")
+cleanup() {
+  pkill -x rustash-gui >/dev/null 2>&1 || true
+  hyprctl eval 'hl.window_rule({ name = "rustash-shot", enabled = false })' >/dev/null 2>&1 || true
+  hyprctl output remove "$mon" >/dev/null 2>&1 || true
+  hyprctl eval "hl.dispatch(hl.dsp.focus({ monitor = \"$real_mon\" }))" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+hyprctl eval "hl.monitor({ output = \"$real_mon\", mode = \"preferred\", position = \"${real_x}x0\", scale = 1 })" >/dev/null
+hyprctl output create headless "$mon" >/dev/null
+hyprctl eval "hl.dispatch(hl.dsp.focus({ monitor = \"$mon\" }))" >/dev/null
+hyprctl eval "hl.dispatch(hl.dsp.focus({ workspace = \"name:rshot\" }))" >/dev/null
+hyprctl eval "hl.monitor({ output = \"$mon\", mode = \"1320x920@60\", position = \"${real_w}x0\", scale = 1 })" >/dev/null
+hyprctl eval "hl.window_rule({ name = \"rustash-shot\", enabled = true, match = { class = \"^(rustash-gui)\$\" }, workspace = \"name:rshot silent\" })" >/dev/null
+hyprctl eval "hl.dispatch(hl.dsp.focus({ monitor = \"$real_mon\" }))" >/dev/null
+
+shoot() { # $1 = name
+  local geo
+  geo=$(hyprctl clients -j | python3 -c '
+import json,sys
+for c in json.load(sys.stdin):
+    if c.get("class")=="rustash-gui":
+        x,y=c["at"]; w,h=c["size"]; print(f"{x},{y} {w}x{h}"); break')
+  grim -g "$geo" "$out/$1.png"
+  echo "shot $1"
+}
+
+pass() { # $1 = light|dark
+  local log="$work/gui-$1.log" js="$work/drive-$1.js"
+  { echo "const ENV = { pass: '$1', docs: '$docs', projects: '$projects', bulk: '$bulk', backup: '$work/backup' };"; cat "$here/drive.js"; } >"$js"
+  : >"$log"
+  RUSTASH_DEV_SCRIPT="$js" setsid "$gui" >"$log" 2>&1 </dev/null &
+  place
+  local seen=0
+  while :; do
+    sleep 0.15
+    mapfile -t marks < <(grep -a '^RUSTASH_DEV_MARK ' "$log" | cut -d' ' -f2-)
+    while ((seen < ${#marks[@]})); do
+      m=${marks[$seen]}
+      seen=$((seen + 1))
+      case $m in
+        done) cleanup_gui; return 0 ;;
+        error:*) echo "$m" >&2; shoot "error-$1"; cleanup_gui; return 1 ;;
+        delete-files) # over the deletion limit (25): 40 of 60 notes
+          for i in $(seq 1 40); do rm -f "$docs/Notes/note-$i.md"; done
+          [ "$1" = dark ] && for i in $(seq 1 15); do echo "note $i" >"$docs/Notes/note-$i.md"; done
+          # dark pass: delete again so the next run trips the limit
+          [ "$1" = dark ] && rm -f "$docs/Finance/receipts/"r-{1..20}.png "$docs"/Notes/note-4{1..9}.md "$docs"/Notes/note-5*.md
+          echo "deleted files" ;;
+        touch-bulk) # change every Bulk file so the next run has 16,000 updates
+          python3 - "$bulk" <<'PY'
+import os, sys
+for d, _, fs in os.walk(sys.argv[1]):
+    for f in fs:
+        with open(os.path.join(d, f), "a") as fh:
+            fh.write("changed\n")
+PY
+          echo "touched bulk" ;;
+        start-cli)
+          (RUSTASH_CONFIG="$RUSTASH_CONFIG" RUSTASH_DATA_DIR="$RUSTASH_DATA_DIR" "$cli" run --source Bulk --no-progress >"$work/cli.log" 2>&1; echo "cli exit $?" >>"$work/cli.log") &
+          echo "cli started" ;;
+        *) shoot "$m" ;;
+      esac
+    done
+    if ! pgrep -x rustash-gui >/dev/null && ((seen > 0)); then echo "app exited" >&2; return 1; fi
+  done
+}
+place() { # float the window at a fixed size below the bar of the headless output
+  local addr="" i
+  for i in $(seq 1 100); do
+    addr=$(hyprctl clients -j | python3 -c 'import json,sys; print(next((c["address"] for c in json.load(sys.stdin) if c["class"]=="rustash-gui"), ""))')
+    [ -n "$addr" ] && break
+    sleep 0.1
+  done
+  read -r mx top < <(hyprctl monitors -j | python3 -c "import json,sys; m=[m for m in json.load(sys.stdin) if m['name']=='$mon'][0]; print(m['x'], m['y']+m['reserved'][1])")
+  hyprctl eval "hl.dispatch(hl.dsp.window.float({ action = 'on', window = 'address:$addr' }))" >/dev/null
+  hyprctl eval "hl.dispatch(hl.dsp.window.resize({ x = 1280, y = 860, window = 'address:$addr' }))" >/dev/null
+  hyprctl eval "hl.dispatch(hl.dsp.window.move({ x = $((mx + 20)), y = $((top + 10)), window = 'address:$addr' }))" >/dev/null
+  hyprctl eval "hl.dispatch(hl.dsp.focus({ monitor = \"$real_mon\" }))" >/dev/null
+}
+cleanup_gui() {
+  sleep 0.3
+  pkill -x rustash-gui >/dev/null 2>&1 || true
+  sleep 1
+}
+
+pass light
+pass dark
+echo "--- CLI log"; cat "$work/cli.log" || true
+echo "--- backup tree"; (cd "$work/backup" && find . -maxdepth 3 | sort | head -50)

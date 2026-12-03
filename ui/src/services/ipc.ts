@@ -1,17 +1,61 @@
-// Typed wrappers over Tauri commands. TODO(phase-1b): generate these types
-// from Rust with ts-rs (plan §3.2).
-import { invoke, isTauri } from "@tauri-apps/api/core";
+// Typed wrappers over the Tauri commands in src-tauri/src/commands.rs.
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
+import type {
+  AppInfo,
+  CloudKind,
+  DirEntry,
+  EventRow,
+  GuiEvent,
+  ImportSummary,
+  PathInfo,
+  PollDto,
+  PreviewReport,
+  Providers,
+  RunRow,
+  RunSelection,
+  Settings,
+  Snapshot,
+  SourceInput,
+} from "./types";
 
-export interface AppInfo {
-  version: string;
-  platform: "linux" | "windows" | string;
-  configPath: string | null;
+export const inApp = isTauri();
+
+/** Errors from commands are plain strings meant for the user. */
+export function errText(e: unknown): string {
+  return typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e);
 }
 
-/** App info from the Rust side; falls back when opened in a plain browser (`npm run dev`). */
-export async function appInfo(): Promise<AppInfo> {
-  if (!isTauri()) {
-    return { version: "dev", platform: "browser", configPath: null };
-  }
-  return invoke<AppInfo>("app_info");
-}
+export const api = {
+  appInfo: (): Promise<AppInfo> =>
+    inApp
+      ? invoke("app_info")
+      : Promise.resolve({ version: "dev", platform: "browser", configPath: null, dataDir: null, cliCommand: "rustash", cliPath: null, cliOnPath: false }),
+  snapshot: (): Promise<Snapshot> => invoke("snapshot"),
+  poll: (): Promise<PollDto> => invoke("poll"),
+  initConfig: (providers: Providers): Promise<void> => invoke("init_config", { providers }),
+  setProviderEnabled: (kind: CloudKind, enabled: boolean): Promise<void> => invoke("set_provider_enabled", { kind, enabled }),
+  setInclude: (sourceId: string, on: boolean): Promise<void> => invoke("set_include", { sourceId, on }),
+  setSetting: <K extends keyof Settings>(key: K, value: Settings[K]): Promise<void> => invoke("set_setting", { key, value }),
+  saveSource: (input: SourceInput): Promise<string> => invoke("save_source", { input }),
+  deleteSource: (id: string): Promise<void> => invoke("delete_source", { id }),
+  previewDraft: (input: SourceInput): Promise<PreviewReport> => invoke("preview_draft", { input }),
+  listDirs: (root: string, rel: string): Promise<DirEntry[]> => invoke("list_dirs", { root, rel }),
+  pathInfo: (path: string): Promise<PathInfo> => invoke("path_info", { path }),
+  pickFolder: (title: string, start?: string): Promise<string | null> => invoke("pick_folder", { title, start: start || null }),
+  pickConfigFile: (save: boolean): Promise<string | null> => invoke("pick_config_file", { save }),
+  configText: (): Promise<string> => invoke("config_text"),
+  exportConfig: (dest: string): Promise<void> => invoke("export_config", { dest }),
+  inspectImport: (file: string): Promise<ImportSummary> => invoke("inspect_import", { file }),
+  installImport: (file: string): Promise<void> => invoke("install_import", { file }),
+  openPath: (path: string): Promise<void> => invoke("open_path", { path }),
+  revealPath: (path: string): Promise<void> => invoke("reveal_path", { path }),
+  history: (limit: number, sourceId?: string): Promise<RunRow[]> => invoke("history", { limit, sourceId: sourceId ?? null }),
+  runEvents: (runId: number): Promise<EventRow[]> => invoke("run_events", { runId }),
+  startRun: (selection: RunSelection, dryRun: boolean, onEvent: (e: GuiEvent) => void): Promise<void> => {
+    const channel = new Channel<GuiEvent>();
+    channel.onmessage = onEvent;
+    return invoke("start_run", { selection, dryRun, channel });
+  },
+  answerConfirmation: (confirmed: boolean): Promise<void> => invoke("answer_confirmation", { confirmed }),
+  cancelRun: (): Promise<boolean> => invoke("cancel_run"),
+};
