@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light" data-platform="win">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rustash — UI mockup</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!--
+    Rustash clickable UI mockup.
+    Everything here is fake and in-memory. Nothing touches disk or network.
+    Windows + Linux only. Structure mirrors a future Tauri 2 frontend: one window, sidebar nav, routed views.
+  -->
+  <div class="window" id="window">
+    <header class="titlebar" id="titlebar" data-tauri-drag-region>
+      <div class="tb-icon" aria-hidden="true"></div>
+      <div class="tb-title">Rustash</div>
+      <div class="tb-controls tb-win" aria-hidden="true">
+        <span class="wbtn">&#x2014;</span><span class="wbtn">&#x2610;</span><span class="wbtn wbtn-close">&#x2715;</span>
+      </div>
+    </header>
+
+    <div class="app">
+      <nav class="sidebar" id="sidebar" aria-label="Main navigation"></nav>
+      <main class="main" id="main" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+  <button class="notes-fab" id="notes-fab" data-action="toggle-notes" aria-expanded="false" aria-controls="notes-panel">
+    Mockup notes
+  </button>
+  <aside class="notes-panel" id="notes-panel" hidden aria-label="Mockup notes"></aside>
+
+  <script src="app.js"></script>
+</body>
+</html>

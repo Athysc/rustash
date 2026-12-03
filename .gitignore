@@ -1,0 +1,59 @@
+# --- Rust / Cargo ---
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# --- Node / frontend ---
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# --- Tauri ---
+src-tauri/target/
+src-tauri/gen/schemas/
+src-tauri/WixTools/
+
+# --- Packaging / release output ---
+release/
+*.AppImage
+*.dmg
+*.msi
+*.pkg.tar.zst
+packaging/arch/pkg/
+packaging/arch/src/
+
+# --- Test / coverage artifacts ---
+coverage/
+lcov.info
+*.profraw
+tests/.tmp/
+performance-results/
+logs/
+*.log
+
+# --- Local config & secrets (never commit) ---
+.env
+.env.*
+!.env.example
+*.vault
+*.key
+rustash.local.toml
+credentials*.json
+client_secret*.json
+
+# --- Editors / OS ---
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
