@@ -4,6 +4,8 @@
 import type { AutoOpts } from "./snippets";
 import type { ExclDraft, Rule } from "./exclusions";
 import type {
+  AccountView,
+  AccountsView,
   AppInfo,
   CloudKind,
   DirEntry,
@@ -28,6 +30,12 @@ import type { IconName } from "../ui/icons";
 
 export const DEST_KEYS: Kind[] = ["local", "icloud", "gdrive", "onedrive"];
 export const CLOUD: CloudKind[] = ["icloud", "gdrive", "onedrive"];
+/** Cloud providers this build mirrors to (iCloud arrives in Phase 3). */
+export type NativeCloud = "gdrive" | "onedrive";
+export const NATIVE: NativeCloud[] = ["gdrive", "onedrive"];
+export const isNative = (k: Kind): k is NativeCloud => k === "gdrive" || k === "onedrive";
+/** Shown before the destination path in the editor. */
+export const CLOUD_PREFIX: Record<CloudKind, string> = { icloud: "iCloud Drive /", gdrive: "My Drive /", onedrive: "OneDrive / Apps / Rustash /" };
 export const DEST: Record<Kind, { label: string; short: string; icon: IconName; c: string; desc: string; phase: number }> = {
   local: { label: "Local / external folder", short: "Local", icon: "hdd", c: "var(--c-local)", desc: "Another disk, external drive or network share", phase: 1 },
   icloud: { label: "iCloud Drive", short: "iCloud", icon: "cloud", c: "var(--c-icloud)", desc: "Apple ID with two-factor sign-in", phase: 3 },
@@ -45,7 +53,9 @@ export interface Draft {
   /** Local destination folders (existing ids kept). */
   locals: TargetDto[];
   localOn: boolean;
-  /** Cloud destinations already in the config: kept as written. */
+  /** Google Drive / OneDrive destinations (one per provider). */
+  clouds: Record<NativeCloud, { on: boolean; id: string; path: string }>;
+  /** iCloud destinations already in the config: kept as written until Phase 3. */
   kept: TargetDto[];
   ex: ExclDraft;
   pathInfo: PathInfo | null;
@@ -109,6 +119,7 @@ export const S = {
   history: [] as RunRow[],
   historyLoaded: false,
   events: new Map<number, EventRow[] | "loading">(),
+  accounts: null as AccountsView | null,
 };
 
 export const ui = {
@@ -135,8 +146,22 @@ export const getSource = (id: string): SourceView | undefined => sources().find(
 /** Provider switches. A disabled provider is hidden everywhere; local is always on. */
 export const provOn = (k: Kind): boolean => k === "local" || !!S.snap?.providers[k];
 export const visibleKeys = (): Kind[] => DEST_KEYS.filter(provOn);
-/** Destinations that would run in this build (local only until Phase 2). */
-export const runnableTargets = (s: { targets: TargetDto[] }): TargetDto[] => s.targets.filter((t) => t.kind === "local");
+/** Destinations that would run in this build: local folders, plus Google Drive and OneDrive when enabled (iCloud in Phase 3). */
+export const runnableTargets = (s: { targets: TargetDto[] }): TargetDto[] => s.targets.filter((t) => t.kind === "local" || (isNative(t.kind) && provOn(t.kind)));
+export const account = (k: CloudKind): AccountView | undefined => S.accounts?.accounts.find((a) => a.kind === k);
+/** Signed in (a sign-in that must be renewed still counts: the destination stays configured). */
+export const signedIn = (k: CloudKind): boolean => {
+  const st = account(k)?.state;
+  return st === "signed_in" || st === "needs_reauth";
+};
+/** A cloud destination path: relative, no `..`, not empty. */
+export function cloudPathError(p: string): string | null {
+  const t = p.trim();
+  if (!t) return "Choose a folder name";
+  if (/^([\\/]|[A-Za-z]:)/.test(t)) return "Use a folder path inside the provider, without a leading slash";
+  if (t.split(/[\\/]/).some((seg) => seg === "..")) return "The folder path cannot contain ..";
+  return null;
+}
 /** Destinations shown (enabled providers). */
 export const activeTargets = (s: { targets: TargetDto[] }): TargetDto[] => s.targets.filter((t) => provOn(t.kind));
 export const disabledUsed = (s: { targets: TargetDto[] }): CloudKind[] =>

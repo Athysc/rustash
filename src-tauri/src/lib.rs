@@ -4,12 +4,14 @@
 //!   import/export), unit-tested with temporary directories.
 //! - [`runner`]: runs on a worker thread, events streamed over an
 //!   `ipc::Channel`, the single deletion confirmation, cancellation.
+//! - [`accounts`]: sign-in, accounts and the vault (no Tauri).
 //! - [`commands`]: the `#[tauri::command]` wrappers the frontend invokes.
 //!
 //! Engine work never runs on the main thread: commands that touch the disk
 //! are `async` (Tauri runs them on its thread pool) and runs get their own
 //! thread. No command returns secrets; the config file holds none.
 
+pub mod accounts;
 pub mod commands;
 pub mod dto;
 pub mod runner;
@@ -60,6 +62,16 @@ pub fn run() {
             commands::start_run,
             commands::answer_confirmation,
             commands::cancel_run,
+            commands::accounts_view,
+            commands::begin_sign_in,
+            commands::finish_sign_in,
+            commands::cancel_sign_in,
+            commands::sign_out,
+            commands::refresh_account,
+            commands::unlock_vault,
+            commands::set_recovery_passphrase,
+            commands::set_keyring_unlock,
+            commands::export_vault,
             commands::dev_mark,
         ])
         .run(tauri::generate_context!())

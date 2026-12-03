@@ -74,6 +74,11 @@ impl Ctx {
         })
     }
 
+    /// `vault.bin`, next to the state DB.
+    pub fn vault_path(&self) -> PathBuf {
+        self.state_db.with_file_name("vault.bin")
+    }
+
     pub fn locks(&self) -> LockDir {
         LockDir::new(&self.lock_dir)
     }
@@ -238,9 +243,11 @@ pub fn set_setting(ctx: &Ctx, key: &str, value: &serde_json::Value) -> GResult<(
 
 /// Create or update a source from the editor. Returns its id.
 ///
-/// Phase 1b saves local destinations only; cloud destinations that already
-/// exist in the file (hand-written, or a provider switched off) are kept
-/// unchanged, but new ones are refused until their phase ships.
+/// Cloud destinations of this build (Google Drive, OneDrive) are accepted;
+/// whether the account is signed in is checked at run time (exit 3 /
+/// "Sign in needed"), so a config can be prepared before signing in.
+/// iCloud destinations that already exist in the file are kept unchanged,
+/// but new ones are refused until Phase 3.
 pub fn save_source(ctx: &Ctx, input: &SourceInput) -> GResult<String> {
     let cfg = ctx.config()?;
     let existing = cfg.sources.iter().find(|s| !input.id.is_empty() && s.id == input.id);
@@ -249,7 +256,11 @@ pub fn save_source(ctx: &Ctx, input: &SourceInput) -> GResult<String> {
             "this source no longer exists (was it deleted from the command line?)".into(),
         ));
     }
-    for t in input.targets.iter().filter(|t| t.kind.is_cloud()) {
+    for t in input
+        .targets
+        .iter()
+        .filter(|t| t.kind.is_cloud() && !rustash_core::providers::build_supports(t.kind))
+    {
         let kept = existing.is_some_and(|s| {
             s.targets
                 .iter()
@@ -257,7 +268,7 @@ pub fn save_source(ctx: &Ctx, input: &SourceInput) -> GResult<String> {
         });
         if !kept {
             return Err(GuiError(format!(
-                "{} destinations arrive in Phase {}; only local folders can be added in this version",
+                "{} destinations arrive in Phase {}",
                 t.kind.display_name(),
                 rustash_core::providers::delivered_in_phase(t.kind)
             )));
@@ -615,13 +626,28 @@ pub mod tests {
                 .contains("at least one destination")
         );
 
-        // New cloud destinations are refused in Phase 1b.
+        // New iCloud destinations are refused until Phase 3.
         input.targets.push(TargetDto {
             id: String::new(),
-            kind: TargetKind::Gdrive,
+            kind: TargetKind::Icloud,
             path: "Backups/A".into(),
         });
-        assert!(save_source(&c, &input).unwrap_err().0.contains("Phase 2"));
+        assert!(save_source(&c, &input).unwrap_err().0.contains("Phase 3"));
+        // Google Drive and OneDrive destinations are accepted.
+        input.targets[0] = TargetDto {
+            id: String::new(),
+            kind: TargetKind::Gdrive,
+            path: "Rustash/A".into(),
+        };
+        input.targets.push(TargetDto {
+            id: String::new(),
+            kind: TargetKind::Onedrive,
+            path: "A".into(),
+        });
+        let id = save_source(&c, &input).unwrap();
+        let cfg = c.config().unwrap();
+        let kinds: Vec<_> = cfg.find_source(&id).unwrap().targets.iter().map(|t| t.kind).collect();
+        assert_eq!(kinds, [TargetKind::Gdrive, TargetKind::Onedrive]);
 
         // Target inside the source: the core validation message comes through.
         let mut inside = local_source("B", &src, &src.join("backup"));

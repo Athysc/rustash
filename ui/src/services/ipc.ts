@@ -1,6 +1,7 @@
 // Typed wrappers over the Tauri commands in src-tauri/src/commands.rs.
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import type {
+  AccountsView,
   AppInfo,
   CloudKind,
   DirEntry,
@@ -14,6 +15,7 @@ import type {
   RunRow,
   RunSelection,
   Settings,
+  SignInStarted,
   Snapshot,
   SourceInput,
 } from "./types";
@@ -58,4 +60,14 @@ export const api = {
   },
   answerConfirmation: (confirmed: boolean): Promise<void> => invoke("answer_confirmation", { confirmed }),
   cancelRun: (): Promise<boolean> => invoke("cancel_run"),
+  accountsView: (): Promise<AccountsView> => invoke("accounts_view"),
+  beginSignIn: (kind: CloudKind): Promise<SignInStarted> => invoke("begin_sign_in", { kind }),
+  finishSignIn: (kind: CloudKind): Promise<void> => invoke("finish_sign_in", { kind }),
+  cancelSignIn: (): Promise<void> => invoke("cancel_sign_in"),
+  signOut: (kind: CloudKind): Promise<void> => invoke("sign_out", { kind }),
+  refreshAccount: (kind: CloudKind): Promise<void> => invoke("refresh_account", { kind }),
+  unlockVault: (passphrase: string): Promise<void> => invoke("unlock_vault", { passphrase }),
+  setRecoveryPassphrase: (passphrase: string): Promise<void> => invoke("set_recovery_passphrase", { passphrase }),
+  setKeyringUnlock: (on: boolean): Promise<void> => invoke("set_keyring_unlock", { on }),
+  exportVault: (passphrase: string): Promise<string | null> => invoke("export_vault", { passphrase }),
 };

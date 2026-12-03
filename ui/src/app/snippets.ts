@@ -30,7 +30,7 @@ export const EXIT_CODES: [number, string][] = [
   [0, "All selected jobs succeeded (warnings and disabled-provider skips allowed)"],
   [1, "Completed, but some files or destinations failed"],
   [2, "Usage or config error"],
-  [3, "Sign-in needed (cloud destinations, from Phase 2)"],
+  [3, "Sign-in needed: a cloud account must be signed in (again), or the credential vault is locked"],
   [4, "Another run (the app or another terminal) holds the lock for a requested source"],
   [5, "Safety guard: deletion limit hit and not confirmed (copies still ran; deletions were skipped), or the source folder is missing or empty"],
   [6, "Nothing could run: every selected destination unavailable (drive not mounted, provider disabled)"],

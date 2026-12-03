@@ -213,6 +213,7 @@ impl RunManager {
         selection: RunSelection,
         dry_run: bool,
         sink: Sink,
+        cloud: Option<Arc<rustash_backends::Cloud>>,
     ) -> GResult<std::thread::JoinHandle<()>> {
         let mut guard = self.lock();
         if guard.is_some() {
@@ -254,7 +255,7 @@ impl RunManager {
                 let res = (|| -> GResult<RunReport> {
                     let mut state = ctx.state()?;
                     let locks = ctx.locks();
-                    let open = |t: &rustash_core::config::Target| rustash_backends::open(t);
+                    let open = move |t: &rustash_core::config::Target| rustash_backends::open_with(t, cloud.as_ref());
                     engine::run(
                         RunEnv {
                             config: &config,
@@ -375,7 +376,7 @@ mod tests {
         let m = RunManager::default();
 
         let (s, log) = sink();
-        m.start(c.clone(), RunSelection::RunAll, true, s)
+        m.start(c.clone(), RunSelection::RunAll, true, s, None)
             .unwrap()
             .join()
             .unwrap();
@@ -391,10 +392,16 @@ mod tests {
         );
 
         let (s, log) = sink();
-        m.start(c.clone(), RunSelection::Sources { ids: vec![id.clone()] }, false, s)
-            .unwrap()
-            .join()
-            .unwrap();
+        m.start(
+            c.clone(),
+            RunSelection::Sources { ids: vec![id.clone()] },
+            false,
+            s,
+            None,
+        )
+        .unwrap()
+        .join()
+        .unwrap();
         let r = report(&log);
         assert_eq!(r.exit_code, 0, "{r:?}");
         assert_eq!(r.targets[0].status, JobStatus::Ok);
@@ -425,7 +432,7 @@ mod tests {
             service::set_setting(&c, "maxDeleteCount", &serde_json::json!(5)).unwrap();
             let m = RunManager::default();
             let (s, log) = sink();
-            m.start(c.clone(), RunSelection::RunAll, false, s)
+            m.start(c.clone(), RunSelection::RunAll, false, s, None)
                 .unwrap()
                 .join()
                 .unwrap();
@@ -435,7 +442,7 @@ mod tests {
             }
             assert!(m.answer(true).is_err(), "nothing to answer");
             let (s, log) = sink();
-            let h = m.start(c.clone(), RunSelection::RunAll, false, s).unwrap();
+            let h = m.start(c.clone(), RunSelection::RunAll, false, s, None).unwrap();
             wait_for(&log, |e| {
                 matches!(
                     e,
@@ -469,7 +476,7 @@ mod tests {
         service::set_setting(&c, "maxDeleteCount", &serde_json::json!(1)).unwrap();
         let m = RunManager::default();
         let (s, log) = sink();
-        m.start(c.clone(), RunSelection::RunAll, false, s)
+        m.start(c.clone(), RunSelection::RunAll, false, s, None)
             .unwrap()
             .join()
             .unwrap();
@@ -477,9 +484,9 @@ mod tests {
             std::fs::remove_file(src.join(format!("sub/f{i}.txt"))).unwrap();
         }
         let (s, log2) = sink();
-        let h = m.start(c.clone(), RunSelection::RunAll, false, s).unwrap();
+        let h = m.start(c.clone(), RunSelection::RunAll, false, s, None).unwrap();
         assert!(
-            m.start(c.clone(), RunSelection::RunAll, true, sink().0).is_err(),
+            m.start(c.clone(), RunSelection::RunAll, true, sink().0, None).is_err(),
             "one run at a time"
         );
         wait_for(&log2, |e| {
@@ -514,7 +521,7 @@ mod tests {
 
         let m = RunManager::default();
         let (s, log) = sink();
-        m.start(c.clone(), RunSelection::RunAll, false, s)
+        m.start(c.clone(), RunSelection::RunAll, false, s, None)
             .unwrap()
             .join()
             .unwrap();
@@ -530,7 +537,9 @@ mod tests {
         let (c, id, _src, _dst) = setup(d.path(), 1);
         service::set_include(&c, &id, false).unwrap();
         let m = RunManager::default();
-        let e = m.start(c.clone(), RunSelection::RunAll, false, sink().0).unwrap_err();
+        let e = m
+            .start(c.clone(), RunSelection::RunAll, false, sink().0, None)
+            .unwrap_err();
         assert!(e.0.contains("no sources to run"), "{e}");
         let e = m
             .start(
@@ -540,6 +549,7 @@ mod tests {
                 },
                 false,
                 sink().0,
+                None,
             )
             .unwrap_err();
         assert!(e.0.contains("nope"));

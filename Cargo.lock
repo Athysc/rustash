@@ -3814,8 +3814,11 @@ name = "rustash-gui"
 version = "0.1.0"
 dependencies = [
  "bytesize",
+ "rustash-auth",
  "rustash-backends",
  "rustash-core",
+ "rustash-fakecloud",
+ "rustash-vault",
  "serde",
  "serde_json",
  "tauri",

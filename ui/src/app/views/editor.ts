@@ -3,7 +3,7 @@
 import { bytes, esc, fmt } from "../../lib/format";
 import { icon } from "../../ui/icons";
 import { PRESETS, autoExcluded, exclCount, ruleText } from "../exclusions";
-import { CLOUD, DEST, S, getSource, provOn, sources, ui, type Draft } from "../state";
+import { CLOUD, CLOUD_PREFIX, DEST, NATIVE, S, account, cloudPathError, getSource, isNative, provOn, signedIn, sources, ui, type Draft } from "../state";
 import { destIcon, pill } from "./common";
 
 export interface Validation {
@@ -33,12 +33,17 @@ export function validate(d: Draft): Validation {
   if (!d.path.trim()) errors.push("Choose a source folder");
   else if (!isAbs(d.path)) errors.push("The source folder must be a full path");
   const locals = d.localOn ? d.locals : [];
-  const active = locals.length + d.kept.filter((t) => provOn(t.kind)).length;
+  const clouds = NATIVE.filter((k) => provOn(k) && d.clouds[k].on);
+  const active = locals.length + clouds.length;
   if (!active) errors.push(d.localOn ? "Add at least one local destination folder" : "Select at least one destination");
   for (const t of locals) {
     if (!isAbs(t.path)) errors.push(`Destination ${t.path} must be a full path`);
     else if (d.path && within(t.path, d.path)) errors.push("A destination folder cannot be inside the source folder");
     else if (d.path && within(d.path, t.path)) errors.push("The source folder cannot be inside a destination folder");
+  }
+  for (const k of clouds) {
+    const e = cloudPathError(d.clouds[k].path);
+    if (e) errors.push(`${DEST[k].label}: ${e}`);
   }
   const seen = new Set<string>();
   for (const t of locals) {
@@ -51,14 +56,18 @@ export function validate(d: Draft): Validation {
     const i = d.localInfo[t.path];
     if (i?.exists && !i.hasMarker && i.entries > 0 && !t.id) warnings.push(`${t.path} is not empty; the first run will ask before mirroring into it`);
   }
-  if (d.kept.some((t) => provOn(t.kind))) warnings.push("Cloud destinations are kept but skipped until their phase ships");
+  for (const k of clouds) {
+    if (!signedIn(k)) warnings.push(`${DEST[k].label} is not signed in: runs stop with “Needs sign-in” until you sign in on Accounts`);
+    else if (account(k)?.state === "needs_reauth") warnings.push(`${DEST[k].label} needs you to sign in again (Accounts)`);
+  }
+  if (d.kept.some((t) => provOn(t.kind))) warnings.push("iCloud Drive destinations are kept but skipped until Phase 3");
   return { errors, warnings };
 }
 
 export function viewEditor(): string {
   const d = ui.draft!;
   const v = validate(d);
-  const nDest = (d.localOn ? d.locals.length : 0) + d.kept.filter((t) => provOn(t.kind)).length;
+  const nDest = (d.localOn ? d.locals.length : 0) + NATIVE.filter((k) => provOn(k) && d.clouds[k].on).length;
   const tabs: [typeof ui.etab, string, string][] = [
     ["general", "General", ""],
     ["dests", "Destinations", `<span class="badge ${nDest ? "" : "err"}" id="tb-dests">${nDest}</span>`],
@@ -168,9 +177,8 @@ function edDests(d: Draft): string {
       ${body ? `<div class="dc-body">${body}</div>` : ""}
     </div>`;
   };
-  const cloudCard = (k: (typeof CLOUD)[number]) => {
+  const keptCard = (k: (typeof CLOUD)[number]) => {
     const kept = d.kept.find((t) => t.kind === k);
-    const prefix = { icloud: "iCloud Drive /", gdrive: "My Drive /", onedrive: "OneDrive / Apps / Rustash /" }[k];
     return `<div class="card dest-card ${kept ? "on" : ""}" style="${kept ? "" : "opacity:.72"}">
       <div class="dc-head" aria-disabled="true" data-tip="${kept ? "Kept from your config" : `Coming in Phase ${DEST[k].phase}`}">
         <span class="switch" aria-hidden="true"><input type="checkbox" tabindex="-1" disabled ${kept ? "checked" : ""}><span></span></span>
@@ -180,16 +188,59 @@ function edDests(d: Draft): string {
       </div>
       ${
         kept
-          ? `<div class="dc-body"><div class="small muted">Already in your config: <span class="mono">${esc(prefix)} ${esc(kept.path)}</span>. It is kept as written and skipped by runs until ${DEST[k].label} support ships.</div></div>`
+          ? `<div class="dc-body"><div class="small muted">Already in your config: <span class="mono">${esc(CLOUD_PREFIX[k])} ${esc(kept.path)}</span>. It is kept as written and skipped by runs until ${DEST[k].label} support ships.</div></div>`
           : ""
       }
     </div>`;
   };
-  const nDest = (d.localOn ? d.locals.length : 0) + d.kept.filter((t) => provOn(t.kind)).length;
-  const hidden = CLOUD.filter((k) => d.kept.some((t) => t.kind === k) && !provOn(k));
+  const cloudCard = (k: (typeof CLOUD)[number]) => {
+    if (!isNative(k)) return keptCard(k);
+    const c = d.clouds[k];
+    const a = account(k);
+    const ok = signedIn(k);
+    const usable = ok || c.on;
+    const status = !a
+      ? ""
+      : a.state === "signed_in"
+        ? `<span class="muted small ellipsis" style="max-width:220px">${esc(a.account ?? "")}</span>`
+        : a.state === "needs_reauth"
+          ? pill("err", "Sign in again")
+          : a.configured
+            ? pill("", "Not signed in")
+            : pill("warn", "Not in this build");
+    const pathErr = c.on ? cloudPathError(c.path) : null;
+    const body = c.on
+      ? `<div class="stack-sm">
+        <label class="label" for="cloud-${k}">Folder</label>
+        <div class="input-group"><span class="input-addon mono small">${esc(CLOUD_PREFIX[k])}</span>
+          <input class="input mono" id="cloud-${k}" data-input="draft" data-path="clouds.${k}.path" value="${esc(c.path)}" placeholder="${k === "gdrive" ? "Rustash/Documents" : "Documents"}" aria-label="${DEST[k].label} folder"></div>
+        <div class="hint">${
+          pathErr
+            ? `<span style="color:var(--err)">${esc(pathErr)}</span>`
+            : k === "onedrive"
+              ? "Inside the Rustash app folder; created on the first run. Rustash cannot see the rest of your OneDrive."
+              : "Created in My Drive on the first run. Rustash only sees the files it created."
+        }</div>
+        ${ok ? "" : `<div class="banner warn small">${icon("alert", 14)}<div class="grow">Not signed in to ${DEST[k].label}. <button class="link-btn" data-action="go" data-view="accounts">Sign in on Accounts</button></div></div>`}
+      </div>`
+      : "";
+    const tip = usable ? "" : a && !a.configured ? (a.notConfiguredReason ?? "") : `Sign in to ${DEST[k].label} on the Accounts screen first`;
+    return `<div class="card dest-card ${c.on ? "on" : ""}" style="${usable ? "" : "opacity:.72"}">
+      <div class="dc-head" role="switch" tabindex="${usable ? 0 : -1}" aria-checked="${c.on}" ${usable ? "" : 'aria-disabled="true"'} id="dc-${k}" ${usable ? `data-action="toggle-cloud" data-k="${k}"` : ""} ${tip ? `data-tip="${esc(tip)}"` : ""}>
+        <span class="switch" aria-hidden="true"><input type="checkbox" tabindex="-1" ${c.on ? "checked" : ""} ${usable ? "" : "disabled"}><span></span></span>
+        ${destIcon(k, { lg: true, tip: false })}
+        <div class="grow"><div class="t">${DEST[k].label}</div><div class="d">${DEST[k].desc}</div></div>
+        ${status}
+        ${!ok && a?.configured ? `<button class="btn sm" data-action="go" data-view="accounts">Sign in…</button>` : ""}
+      </div>
+      ${body ? `<div class="dc-body">${body}</div>` : ""}
+    </div>`;
+  };
+  const nDest = (d.localOn ? d.locals.length : 0) + NATIVE.filter((k) => provOn(k) && d.clouds[k].on).length;
+  const hidden = CLOUD.filter((k) => (isNative(k) ? d.clouds[k].on : d.kept.some((t) => t.kind === k)) && !provOn(k));
   const anyCloud = CLOUD.some(provOn);
   return `<div class="stack">
-    <p class="muted" style="margin:0">Every source needs <b>at least one</b> destination. This version mirrors to local folders, external drives and mounted network shares; cloud destinations follow in later phases.</p>
+    <p class="muted" style="margin:0">Every source needs <b>at least one</b> destination: local folders, external drives, mounted network shares, Google Drive or OneDrive. Each destination receives a full mirror.</p>
     ${nDest ? "" : `<div class="banner err">${icon("alert", 16)}<div class="grow"><b>No destinations selected</b>Pick at least one place to mirror this folder to. Saving is disabled until you do.</div></div>`}
     ${localCard()}
     ${CLOUD.filter(provOn).map(cloudCard).join("")}

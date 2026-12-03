@@ -1,38 +1,109 @@
-// Accounts (placeholder until Phase 2/3), Automation (script builder) and
+// Accounts (sign-ins, quota, vault), Automation (script builder) and
 // Settings (mockup: viewAccounts, viewAutomation, viewSettings).
-import { esc, fmt } from "../../lib/format";
+import { bytes, esc, fmt } from "../../lib/format";
+import type { CloudKind } from "../../services/types";
 import { brandMark, icon } from "../../ui/icons";
 import { EXIT_CODES, SCRIPT_NAME, SHELLS, oneLiner, snippet } from "../snippets";
-import { CLOUD, DEST, S, included, provOn, sources, ui } from "../state";
+import { CLOUD, DEST, S, account, included, isNative, provOn, sources, ui } from "../state";
 import { destIcon, pill } from "./common";
 import { providerRows } from "./dashboard";
 
-export function viewAccounts(): string {
-  const shown = CLOUD.filter(provOn);
-  const card = (k: (typeof CLOUD)[number]) => {
-    const users = sources().filter((s) => s.targets.some((t) => t.kind === k)).map((s) => s.name);
-    return `<div class="acct">
-      ${destIcon(k, { lg: true, tip: false })}
+const keyringName = (): string => (S.info?.platform === "windows" ? "Windows Credential Manager" : S.accounts?.vault.keyringName || "the system keyring");
+
+function acctCard(k: CloudKind): string {
+  const users = sources()
+    .filter((s) => s.targets.some((t) => t.kind === k))
+    .map((s) => s.name);
+  const a = account(k);
+  const ic = destIcon(k, { lg: true, tip: false });
+  if (!isNative(k) || !a) {
+    return `<div class="acct" id="acct-${k}">${ic}
       <div style="min-width:0">
         <div class="t">${DEST[k].label} ${pill("accent plain", `Coming in Phase ${DEST[k].phase}`)}</div>
-        <div class="d">${DEST[k].desc}. One account per provider; you will sign in here with one click${k === "icloud" ? " (Apple ID and a two-factor code)" : " in your browser"}.</div>
+        <div class="d">${DEST[k].desc}. You will sign in here with an Apple ID and a two-factor code.</div>
         ${users.length ? `<div class="d" style="color:var(--warn)">${esc(users.join(", "))} already list this destination; it is kept and skipped until then.</div>` : ""}
-        ${k === "icloud" ? `<div class="d" style="margin-top:6px">${icon("info", 12)} Will require iCloud <b>Advanced Data Protection</b> to be off, and “Access iCloud Data on the Web” to be on.</div>` : ""}
+        <div class="d" style="margin-top:6px">${icon("info", 12)} Will require iCloud <b>Advanced Data Protection</b> to be off, and “Access iCloud Data on the Web” to be on.</div>
       </div>
       <div class="row"><span data-tip="Arrives in Phase ${DEST[k].phase}"><button class="btn sm" disabled>Sign in</button></span></div>
     </div>`;
-  };
+  }
+  const label = k === "gdrive" ? "Sign in with Google" : "Sign in with Microsoft";
+  const st =
+    a.state === "signed_in" ? pill("ok", "Connected") : a.state === "needs_reauth" ? pill("err", "Sign in again") : a.configured ? pill("", "Not signed in") : pill("warn", "Not available in this build");
+  let actions: string;
+  if (!a.configured) actions = `<span data-tip="${esc(a.notConfiguredReason ?? "")}"><button class="btn sm" disabled>${label}</button></span>`;
+  else if (a.state === "signed_in")
+    actions = `<button class="btn sm" data-action="test-account" data-k="${k}">${icon("refresh", 13)} Test</button><button class="btn sm ghost danger" data-action="sign-out" data-k="${k}">Sign out</button>`;
+  else if (a.state === "needs_reauth")
+    actions = `<button class="btn sm primary" data-action="sign-in" data-k="${k}">Sign in again</button><button class="btn sm ghost danger" data-action="sign-out" data-k="${k}">Sign out</button>`;
+  else actions = `<button class="btn sm primary" data-action="sign-in" data-k="${k}">${label}</button>`;
+  const how = "OAuth token in the encrypted vault, refreshed automatically";
+  const used = a.quotaUsed ?? 0;
+  const total = a.quotaTotal ?? 0;
+  const pct = total ? Math.min(100, (used / total) * 100) : 0;
+  const quota =
+    a.state === "signed_out"
+      ? users.length
+        ? `<div class="d" style="color:var(--warn)">${esc(users.join(", "))} use this destination: sign in to back them up</div>`
+        : ""
+      : `<div class="quota"><div class="progress ${pct > 85 ? "err" : ""}"><div style="width:${pct}%"></div></div><div class="lbl">${
+          a.quotaUsed == null ? "Storage unknown" : total ? `${bytes(used)} of ${bytes(total)} used` : `${bytes(used)} used`
+        } · used by ${users.length ? esc(users.join(", ")) : "no sources yet"}</div></div>`;
+  const where = k === "onedrive" ? "Rustash only sees its own folder, <code>Apps/Rustash</code>." : "Rustash only sees the files it created.";
+  return `<div class="acct" id="acct-${k}">${ic}
+    <div style="min-width:0">
+      <div class="t">${DEST[k].label} ${st}</div>
+      <div class="d">${a.state === "signed_out" ? `${DEST[k].desc}. ${where}` : `${esc(a.account ?? "")} · ${how}`}</div>
+      ${a.state === "needs_reauth" ? `<div class="d" style="color:var(--err)">${esc(a.lastError ?? "The provider no longer accepts this sign-in")}. Runs to ${DEST[k].label} stop with “Needs sign-in” until you sign in again.</div>` : ""}
+      ${!a.configured && a.notConfiguredReason ? `<div class="d" style="color:var(--warn)">${esc(a.notConfiguredReason)}</div>` : ""}
+      ${quota}
+    </div>
+    <div class="row">${actions}</div>
+  </div>`;
+}
+
+function vaultCard(): string {
+  const v = S.accounts?.vault;
+  if (!v) return `<div class="card"><div class="card-pad muted">Loading…</div></div>`;
+  const kr = keyringName();
+  if (!v.exists)
+    return `<div class="card">
+      <div class="card-head">${icon("lock", 18)}<h3>Vault</h3>${pill("", "Not created yet")}
+        <div style="margin-left:auto" class="row"><button class="btn sm" data-action="recovery-pass">Add recovery passphrase…</button></div></div>
+      <div class="set-row"><div class="txt"><div class="t">${icon("shield", 14)} Encrypted at rest</div><div class="d">Created at your first sign-in: tokens live in <code>vault.bin</code> next to the history, encrypted with XChaCha20-Poly1305. ${v.keyringAvailable ? `The key is kept in ${esc(kr)}.` : "No system keyring was found, so you will choose a recovery passphrase."}</div></div></div>
+    </div>`;
+  const locked = !v.unlocked && !(v.keyringSlot && v.keyringHasKey);
+  const keyMissing = v.keyringSlot && v.keyringHasKey === false;
+  return `<div class="card">
+      <div class="card-head">${icon(locked ? "lock" : "unlock", 18)}<h3>Vault</h3>${v.error ? pill("err", "Damaged") : locked ? pill("warn", "Locked") : pill("ok", "Unlocked")}
+        <div style="margin-left:auto" class="row">
+          ${locked && v.passphraseSlot ? `<button class="btn sm primary" data-action="unlock-vault">${icon("unlock", 14)} Unlock…</button>` : ""}
+          <button class="btn sm" data-action="recovery-pass">${v.passphraseSlot ? "Change recovery passphrase…" : "Add recovery passphrase…"}</button>
+          <button class="btn sm" data-action="export-vault" ${locked ? "disabled" : ""}>${icon("download", 13)} Back up…</button>
+        </div></div>
+      ${v.error ? `<div style="padding:14px 18px 0"><div class="banner err">${icon("alert", 16)}<div class="grow"><b>The vault cannot be read</b>${esc(v.error)}</div></div></div>` : ""}
+      ${keyMissing ? `<div style="padding:14px 18px 0"><div class="banner err">${icon("alert", 16)}<div class="grow"><b>The vault key is missing from ${esc(kr)}</b>${v.passphraseSlot ? "Unlock with your recovery passphrase; then turn the keyring switch off and on to store the key again." : "Without a recovery passphrase the sign-ins cannot be recovered: sign in again to start a new vault."}</div></div></div>` : ""}
+      ${v.passphraseSlot ? "" : `<div style="padding:14px 18px 0"><div class="banner warn">${icon("alert", 16)}<div class="grow"><b>No recovery passphrase</b>The vault key lives only in ${esc(kr)}. Add a passphrase in case the keyring is reset or you move to another computer.</div></div></div>`}
+      <div class="set-row"><div class="txt"><div class="t">${icon("shield", 14)} Encrypted at rest</div><div class="d">Tokens live in <code>vault.bin</code> next to the history, encrypted with XChaCha20-Poly1305${v.keyringSlot ? `; the key is kept in ${esc(kr)}` : ""}${v.passphraseSlot ? `${v.keyringSlot ? " and" : ";"} can also be unlocked with your recovery passphrase (Argon2id)` : ""}. The config file never holds secrets.</div></div></div>
+      <div class="set-row"><div class="txt"><div class="t">Unlock automatically with ${esc(kr)}</div><div class="d">Recommended. The app and your scripts run without prompts. Turn off to type the recovery passphrase each session${v.passphraseSlot ? "" : " (add one first)"}.</div></div>
+        <label class="switch"><input type="checkbox" id="keyring-sw" data-change="keyring" ${v.keyringSlot ? "checked" : ""} ${(!v.keyringSlot && !v.keyringAvailable) || (v.keyringSlot && !v.passphraseSlot) || locked ? "disabled" : ""} aria-label="Unlock automatically with ${esc(kr)}"><span></span></label></div>
+      <div class="set-row"><div class="txt"><div class="t">Scripts and scheduled runs</div><div class="d">With the keyring they need nothing extra. Without it, pass the passphrase through a command: <code>rustash --passphrase-command "…" run</code> or <code>RUSTASH_PASSPHRASE_COMMAND</code>.</div></div></div>
+    </div>`;
+}
+
+export function viewAccounts(): string {
+  const shown = CLOUD.filter(provOn);
   return `<div class="page">
-    <div class="page-head"><div><h1>Accounts &amp; credentials</h1><p>Cloud sign-ins used as destinations. Secrets will always be stored encrypted, never in the config file.</p></div></div>
-    <div class="banner info" style="margin-bottom:16px">${icon("info", 18)}<div class="grow"><b>Cloud sign-in is not available in this version yet</b>
-      This version backs up to local folders, external drives and mounted network shares. Google Drive and OneDrive sign-in arrive in Phase 2, iCloud Drive in Phase 3, together with the encrypted credential vault.</div></div>
-    <div class="section-title" style="margin-top:0"><h2>Cloud accounts</h2><span class="muted">Only enabled providers are listed · <button class="link-btn" data-action="go" data-view="settings">Choose providers</button></span></div>
+    <div class="page-head"><div><h1>Accounts &amp; credentials</h1><p>Cloud sign-ins used as destinations. Secrets are always stored encrypted, never in the config file.</p></div></div>
+    <div class="section-title" style="margin-top:0"><h2>Cloud accounts</h2><span class="muted">One account per provider · <button class="link-btn" data-action="go" data-view="settings">Choose providers</button></span></div>
     <div class="card" style="margin-bottom:8px">${
       shown.length
-        ? shown.map(card).join("")
+        ? shown.map(acctCard).join("")
         : `<div class="list-empty" style="padding:26px">No cloud providers are enabled. Local folders and drives always work. <button class="link-btn" data-action="go" data-view="settings">Enable providers in Settings</button></div>`
     }</div>
-    <p class="muted small" style="margin-top:12px">${icon("info", 13)} Local folders need no credentials. Network shares use your system's own sign-in.</p>
+    <div class="section-title"><h2>Credential vault</h2><span class="muted">Where sign-ins are kept</span></div>
+    ${vaultCard()}
+    <p class="muted small" style="margin-top:12px">${icon("info", 13)} Local folders need no credentials. Network shares use your system's own sign-in. Command line: <code>rustash account status</code>, <code>rustash vault status</code>.</p>
   </div>`;
 }
 
@@ -175,7 +246,7 @@ export function viewSettings(): string {
       <div class="card-pad row">
         <div style="width:44px;height:44px">${brandMark(44)}</div>
         <div class="grow"><b>Rustash</b> ${esc(info.version)}<div class="muted small">One-way mirror backups for Windows and Linux. Built with Rust + Tauri.</div>
-          <div class="muted small" style="margin-top:2px">Cloud transfers to iCloud Drive will be powered by rclone.</div></div>
+          <div class="muted small" style="margin-top:2px">Google Drive and OneDrive through their official APIs; iCloud Drive transfers will be powered by rclone.</div></div>
         <button class="btn sm ghost" data-action="licenses">Licenses</button>
       </div>
     </div>
@@ -192,6 +263,9 @@ export function licensesBody(): string {
       <li><b>ignore</b>, <b>globset</b> (MIT / Unlicense): exclusion rules</li>
       <li><b>toml</b>, <b>toml_edit</b>, <b>serde</b> (MIT / Apache-2.0): configuration</li>
       <li><b>blake3</b> (CC0 / Apache-2.0): checksums</li>
+      <li><b>RustCrypto</b> chacha20poly1305, argon2, sha2, md-5 (MIT / Apache-2.0): the credential vault and checksums</li>
+      <li><b>keyring</b> (MIT / Apache-2.0): system keyring access</li>
+      <li><b>ureq</b>, <b>rustls</b> (MIT / Apache-2.0 / ISC): HTTPS to Google Drive and OneDrive</li>
       <li><b>rclone</b> (MIT): iCloud Drive transfers, bundled as a separate program from Phase 3</li>
     </ul>
     <p class="muted small" style="margin-bottom:0">Each release ships the full third-party notices alongside the program.</p>

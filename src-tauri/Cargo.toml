@@ -29,8 +29,11 @@ tauri-plugin-opener = "2.7.3"
 tauri-plugin-single-instance = "2.5.5"
 thiserror = "2.0.21"
 tracing = "0.1.44"
+rustash-auth = { version = "0.1.0", path = "../crates/rustash-auth" }
+rustash-vault = { version = "0.1.0", path = "../crates/rustash-vault" }
 
 [dev-dependencies]
+rustash-fakecloud = { path = "../crates/rustash-fakecloud" }
 tempfile = "3.27.0"
 
 [lints]

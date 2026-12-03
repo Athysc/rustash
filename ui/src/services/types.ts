@@ -304,3 +304,46 @@ export type GuiEvent =
   | { type: "planSample"; job: number; copy: string[]; update: string[]; trash: string[] }
   | { type: "finished"; report: RunReport }
   | { type: "failed"; message: string };
+
+/** `src-tauri/src/accounts.rs`: how the vault is unlocked. */
+export interface VaultView {
+  exists: boolean;
+  unlocked: boolean;
+  keyringSlot: boolean;
+  passphraseSlot: boolean;
+  keyringAvailable: boolean;
+  keyringHasKey: boolean | null;
+  keyringName: string;
+  error: string | null;
+}
+
+export type AccountState = "signed_in" | "needs_reauth" | "signed_out" | "not_available";
+
+/** One provider on the Accounts screen. Never carries a token. */
+export interface AccountView {
+  kind: CloudKind;
+  name: string;
+  enabled: boolean;
+  state: AccountState;
+  /** This build can sign in (Google needs its client secret at build time). */
+  configured: boolean;
+  notConfiguredReason: string | null;
+  account: string | null;
+  displayName: string | null;
+  signedInAt: string | null;
+  quotaUsed: number | null;
+  quotaTotal: number | null;
+  quotaAt: string | null;
+  lastError: string | null;
+}
+
+export interface AccountsView {
+  vault: VaultView;
+  accounts: AccountView[];
+}
+
+export interface SignInStarted {
+  kind: CloudKind;
+  url: string;
+  browserOpened: boolean;
+}

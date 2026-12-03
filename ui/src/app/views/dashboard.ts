@@ -5,14 +5,18 @@ import { brandMark, icon } from "../../ui/icons";
 import {
   CLOUD,
   DEST,
+  NATIVE,
   S,
+  account,
   disabledUsed,
+  isNative,
   included,
   live,
   lockHolder,
   provOn,
   runActive,
   runnableTargets,
+  signedIn,
   sources,
   ui,
   visibleKeys,
@@ -117,7 +121,7 @@ function sourceRow(s: SourceView): string {
       const ts = s.targets.filter((t) => t.kind === k);
       const on = ts.length > 0;
       const extra = k === "local" && on ? ` (${ts.length} folder${ts.length === 1 ? "" : "s"})` : "";
-      const later = k !== "local" && on ? `: kept, runs from Phase ${DEST[k].phase}` : "";
+      const later = k === "icloud" && on ? `: kept, runs from Phase ${DEST[k].phase}` : isNative(k) && on && !signedIn(k) && S.accounts ? ": not signed in" : "";
       return destIcon(k, { off: !on, tip: `${DEST[k].short}${extra}${!on ? ": off" : later}` });
     })
     .join("");
@@ -132,7 +136,12 @@ function sourceRow(s: SourceView): string {
   }
   for (const k of disabledUsed(s)) notes.push(`<div class="warnline note">${icon("info", 14)} ${DEST[k].label} disabled in settings: skipped</div>`);
   const n = runnableTargets(s).length;
-  if (!n) notes.push(`<div class="warnline warn">${icon("alert", 14)} No active destinations. Edit the source to add a local folder.</div>`);
+  if (!n) notes.push(`<div class="warnline warn">${icon("alert", 14)} No active destinations. Edit the source to add a folder or a cloud destination.</div>`);
+  const needSignIn = NATIVE.filter((k) => provOn(k) && s.targets.some((t) => t.kind === k) && S.accounts && (!signedIn(k) || account(k)?.state === "needs_reauth"));
+  if (needSignIn.length)
+    notes.push(
+      `<div class="warnline">${icon("key", 14)} ${needSignIn.map((k) => DEST[k].label).join(" and ")}: ${needSignIn.some((k) => account(k)?.state === "needs_reauth") ? "sign in again" : "not signed in"}. <button class="link-btn" data-action="go" data-view="accounts">Open Accounts</button></div>`,
+    );
   const last = lastRunOf(s);
   const busy = runActive() || !!holder;
   const runTip = holder ? ' data-tip="Running from the terminal"' : runActive() ? ' data-tip="A run is in progress"' : "";
@@ -187,14 +196,22 @@ export function providerRows(compact: boolean): string {
     CLOUD.map((k) => {
       const on = onb ? ui.onbProviders[k] : provOn(k);
       const uses = sources().filter((s) => s.targets.some((t) => t.kind === k)).length;
+      const a = account(k);
+      const signin = isNative(k)
+        ? a?.state === "signed_in"
+          ? `signed in as ${a.account ?? ""}`
+          : a?.state === "needs_reauth"
+            ? "sign in again on Accounts"
+            : "sign in on Accounts"
+        : `sign-in arrives in Phase ${DEST[k].phase}`;
       const desc = on
-        ? `${DEST[k].desc} · sign-in arrives in Phase ${DEST[k].phase}`
+        ? `${DEST[k].desc} · ${esc(signin)}`
         : uses
           ? `Hidden everywhere in the app · ${uses} source${uses === 1 ? " has a" : "s have"} ${DEST[k].label} destination${uses === 1 ? "" : "s"} that will be skipped`
           : "Hidden everywhere in the app";
       return `<div class="acct">${destIcon(k, { lg: true, tip: false, off: !on })}
       <div><div class="t">${DEST[k].label}</div><div class="d">${desc}</div></div>
-      <div class="row">${on && compact ? pill("", `Phase ${DEST[k].phase}`) : ""}<label class="switch"><input type="checkbox" id="prov-${k}" data-change="provider" data-k="${k}" ${on ? "checked" : ""} aria-label="Use ${DEST[k].label}"><span></span></label></div></div>`;
+      <div class="row">${on && compact && !isNative(k) ? pill("", `Phase ${DEST[k].phase}`) : ""}<label class="switch"><input type="checkbox" id="prov-${k}" data-change="provider" data-k="${k}" ${on ? "checked" : ""} aria-label="Use ${DEST[k].label}"><span></span></label></div></div>`;
     }).join("")
   );
 }

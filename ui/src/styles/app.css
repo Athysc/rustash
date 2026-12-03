@@ -14,3 +14,12 @@ body { display: block; background: var(--bg); }
 /* Views that arrive in Phase 1b. */
 .nav-item:disabled { opacity: .5; cursor: default; }
 .nav-item:disabled:hover { background: none; color: var(--text-2); }
+
+/* Phase 2: fixed prefix before a cloud folder path (editor). */
+.input-group .input-addon {
+  display: inline-flex; align-items: center; padding: 0 10px; white-space: nowrap;
+  border: 1px solid var(--border); border-right: 0; border-radius: var(--radius-sm, 6px) 0 0 var(--radius-sm, 6px);
+  background: var(--surface-2, var(--bg)); color: var(--text-2, inherit);
+}
+.input-group .input-addon + .input { border-top-left-radius: 0; border-bottom-left-radius: 0; border-top-right-radius: var(--radius-sm, 6px); border-bottom-right-radius: var(--radius-sm, 6px); }
+.signin-url { word-break: break-all; font-size: 12px; max-height: 64px; overflow: auto; }

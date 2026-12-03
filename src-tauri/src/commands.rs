@@ -2,6 +2,7 @@
 //! [`crate::service`] or [`crate::runner`]; commands that touch the disk are
 //! `async` so they run on Tauri's thread pool, never on the UI thread.
 
+use crate::accounts::{self, AccountsView, SignInStarted, SignIns};
 use crate::dto::*;
 use crate::runner::{GuiEvent, RunManager};
 use crate::service::{self, Ctx, GResult, GuiError};
@@ -21,6 +22,10 @@ pub struct AppState {
     runs: RunManager,
     /// Cancels the previous live preview when a newer one starts.
     preview: Mutex<Option<Cancel>>,
+    /// Vault, tokens and accounts (built on first use; stays unlocked
+    /// while the app runs).
+    cloud: Mutex<Option<Arc<rustash_backends::Cloud>>>,
+    signins: Arc<SignIns>,
 }
 
 impl AppState {
@@ -29,7 +34,20 @@ impl AppState {
             ctx: Ctx::from_env(),
             runs: RunManager::default(),
             preview: Mutex::new(None),
+            cloud: Mutex::new(None),
+            signins: Arc::new(SignIns::default()),
         }
+    }
+
+    fn cloud(&self) -> GResult<Arc<rustash_backends::Cloud>> {
+        let ctx = self.ctx()?;
+        let mut g = self.cloud.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(c) = g.as_ref() {
+            return Ok(c.clone());
+        }
+        let c = accounts::cloud_for(&ctx, ctx.config().ok().as_ref());
+        *g = Some(c.clone());
+        Ok(c)
     }
 
     fn ctx(&self) -> GResult<Ctx> {
@@ -239,12 +257,13 @@ pub async fn start_run(
 ) -> GResult<()> {
     let ctx = state.ctx()?;
     let runs = state.runs.clone();
+    let cloud = state.cloud().ok();
     let sink = Arc::new(move |e: GuiEvent| {
         if let Err(err) = channel.send(e) {
             tracing::warn!("run event not delivered: {err}");
         }
     });
-    blocking(move || runs.start(ctx, selection, dry_run, sink).map(|_| ())).await
+    blocking(move || runs.start(ctx, selection, dry_run, sink, cloud).map(|_| ())).await
 }
 
 #[tauri::command]
@@ -255,6 +274,95 @@ pub fn answer_confirmation(state: State<'_, AppState>, confirmed: bool) -> GResu
 #[tauri::command]
 pub fn cancel_run(state: State<'_, AppState>) -> bool {
     state.runs.cancel()
+}
+
+// ---------------------------------------------------------------- accounts & vault
+
+#[tauri::command]
+pub async fn accounts_view(state: State<'_, AppState>) -> GResult<AccountsView> {
+    let ctx = state.ctx()?;
+    let cloud = state.cloud()?;
+    blocking(move || Ok(accounts::view(&ctx, &cloud, ctx.config().ok().as_ref()))).await
+}
+
+/// Open the browser for a sign-in; then call [`finish_sign_in`].
+#[tauri::command]
+pub async fn begin_sign_in(state: State<'_, AppState>, kind: TargetKind) -> GResult<SignInStarted> {
+    let ctx = state.ctx()?;
+    let cloud = state.cloud()?;
+    let signins = state.signins.clone();
+    blocking(move || {
+        let (pending, started) = accounts::begin_sign_in(&cloud, kind, ctx.config().ok().as_ref())?;
+        signins.put(pending);
+        Ok(started)
+    })
+    .await
+}
+
+/// Wait (off the UI thread) until the browser comes back, then record the account.
+#[tauri::command]
+pub async fn finish_sign_in(state: State<'_, AppState>, kind: TargetKind) -> GResult<()> {
+    let cloud = state.cloud()?;
+    let pending = state.signins.take(kind)?;
+    blocking(move || accounts::finish_sign_in(&cloud, pending, rustash_auth::SIGN_IN_TIMEOUT)).await
+}
+
+#[tauri::command]
+pub fn cancel_sign_in(state: State<'_, AppState>) {
+    state.signins.cancel();
+}
+
+#[tauri::command]
+pub async fn sign_out(state: State<'_, AppState>, kind: TargetKind) -> GResult<()> {
+    let cloud = state.cloud()?;
+    blocking(move || accounts::sign_out(&cloud, kind)).await
+}
+
+#[tauri::command]
+pub async fn refresh_account(state: State<'_, AppState>, kind: TargetKind) -> GResult<()> {
+    let cloud = state.cloud()?;
+    blocking(move || accounts::refresh(&cloud, kind)).await
+}
+
+#[tauri::command]
+pub async fn unlock_vault(state: State<'_, AppState>, passphrase: String) -> GResult<()> {
+    let cloud = state.cloud()?;
+    blocking(move || accounts::unlock(&cloud, passphrase)).await
+}
+
+#[tauri::command]
+pub async fn set_recovery_passphrase(state: State<'_, AppState>, passphrase: String) -> GResult<()> {
+    let cloud = state.cloud()?;
+    blocking(move || accounts::set_recovery_passphrase(&cloud, passphrase)).await
+}
+
+#[tauri::command]
+pub async fn set_keyring_unlock(state: State<'_, AppState>, on: bool) -> GResult<()> {
+    let cloud = state.cloud()?;
+    blocking(move || accounts::set_keyring_unlock(&cloud, on)).await
+}
+
+/// Save dialog, then an encrypted vault backup. `Ok(None)` when cancelled.
+#[tauri::command]
+pub async fn export_vault(state: State<'_, AppState>, app: AppHandle, passphrase: String) -> GResult<Option<String>> {
+    let cloud = state.cloud()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_title("Save vault backup")
+        .set_file_name("rustash-vault-backup.rstx")
+        .save_file(move |p| {
+            let _ = tx.send(p);
+        });
+    blocking(move || {
+        let p = rx.recv().map_err(|e| GuiError(e.to_string()))?;
+        let Some(dest) = p.and_then(|p| p.into_path().ok()) else {
+            return Ok(None);
+        };
+        accounts::export_vault(&cloud, &dest, passphrase)?;
+        Ok(Some(dest.display().to_string()))
+    })
+    .await
 }
 
 /// Debug builds only: `RUSTASH_DEV_SCRIPT=<file.js>` evaluates a script in the

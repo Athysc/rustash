@@ -8,7 +8,10 @@ import { MODAL, closeModal, confirmModal, copyText, dismissModal, openModal, ren
 import { fromDto, newSourceDraft, normExt, normRel, toDto, toggleUnchecked } from "./exclusions";
 import { oneLiner, snippet } from "./snippets";
 import {
+  DEST,
+  NATIVE,
   S,
+  account,
   getSource,
   included,
   live,
@@ -17,6 +20,7 @@ import {
   ui,
   type Draft,
   type JobView,
+  type NativeCloud,
   type RunView,
   type View,
 } from "./state";
@@ -81,6 +85,7 @@ export function go(view: View): void {
   ui.view = view;
   ui.menu = null;
   if (view === "history" || view === "activity") void loadHistory();
+  if (view === "accounts" || view === "editor" || view === "dashboard") void loadAccounts();
   render();
   $("#main")!.scrollTop = 0;
   $("#main")!.focus({ preventScroll: true });
@@ -101,6 +106,117 @@ async function loadHistory(): Promise<void> {
   } catch (e) {
     toast(errText(e), "err");
   }
+}
+
+async function loadAccounts(): Promise<void> {
+  try {
+    S.accounts = await api.accountsView();
+    if (ui.view === "accounts" || ui.view === "editor" || ui.view === "dashboard" || ui.view === "settings") render();
+  } catch {
+    /* the Accounts screen shows "Loading…"; try again on the next visit */
+  }
+}
+
+/** Run an account/vault action, then refresh the Accounts screen. */
+async function accountAction(p: Promise<unknown>, ok?: string): Promise<boolean> {
+  try {
+    await p;
+    if (ok) toast(ok);
+    return true;
+  } catch (e) {
+    toast(errText(e), "err");
+    return false;
+  } finally {
+    await loadAccounts();
+  }
+}
+
+/* ---------- sign-in (browser, loopback redirect) ---------- */
+async function signIn(k: CloudKind): Promise<void> {
+  const label = DEST[k].label;
+  let started;
+  try {
+    started = await api.beginSignIn(k);
+  } catch (e) {
+    const msg = errText(e);
+    if (/vault is locked/i.test(msg)) openUnlock(() => void signIn(k));
+    else toast(msg, "err");
+    return;
+  }
+  openModal({
+    id: "signin",
+    title: k === "gdrive" ? "Sign in with Google" : "Sign in with Microsoft",
+    state: { k, url: started.url, step: 0, err: "" },
+    body: () => {
+      const st = MODAL!.state;
+      if (st.step === 0)
+        return `<div class="empty" style="padding:20px"><div class="ill" style="width:60px;height:60px">${icon("ext", 26)}</div>
+          <h2>Finish in your browser</h2><p>${started.browserOpened ? "We opened" : "Open"} the ${k === "gdrive" ? "Google" : "Microsoft"} sign-in page and approve Rustash there, then come back. ${k === "onedrive" ? "Rustash only gets access to its own app folder." : "Rustash only gets access to the files it creates."}</p>
+          <div class="progress indet" style="max-width:240px;margin:18px auto 0"><div></div></div>
+          <p class="small">Browser didn't open? <button class="link-btn" data-action="copy-signin-link">Copy sign-in link</button></p></div>`;
+      if (st.step === 1)
+        return `<div class="empty" style="padding:20px"><div class="ill" style="width:60px;height:60px;background:var(--ok-soft);color:var(--ok)">${icon("check", 28)}</div>
+          <h2>${label} connected</h2><p>Signed in as <b>${esc(st.acct ?? "")}</b>. You can close the browser tab.</p></div>`;
+      return `<div class="banner err">${icon("alert", 16)}<div class="grow"><b>Sign-in did not complete</b>${esc(st.err)}</div></div>`;
+    },
+    foot: () => {
+      const st = MODAL!.state;
+      if (st.step === 0) return `<button class="btn" data-action="cancel-signin">Cancel</button>`;
+      if (st.step === 1) return `<button class="btn primary" data-action="close-modal">Done</button>`;
+      return `<button class="btn" data-action="close-modal">Close</button><button class="btn primary" data-action="sign-in" data-k="${k}">Try again</button>`;
+    },
+    onDismiss: () => void api.cancelSignIn(),
+  });
+  try {
+    await api.finishSignIn(k);
+    await loadAccounts();
+    if (MODAL?.id === "signin") {
+      MODAL.state.step = 1;
+      MODAL.state.acct = account(k)?.account ?? "";
+      renderModal();
+    }
+    toast(`${label} connected`);
+  } catch (e) {
+    if (MODAL?.id === "signin") {
+      MODAL.state.step = 2;
+      MODAL.state.err = errText(e);
+      renderModal();
+    }
+    await loadAccounts();
+  }
+}
+
+/* ---------- vault dialogs ---------- */
+function passField(id: string, label: string, k: string, enter?: string): string {
+  return `<div class="field"><label for="${id}">${label}</label><input class="input" id="${id}" type="password" autocomplete="off" data-input="modal" data-k="${k}" ${enter ? `data-enter="${enter}"` : ""}></div>`;
+}
+
+function openUnlock(after?: () => void): void {
+  openModal({
+    id: "unlock",
+    title: "Unlock vault",
+    icon: `<span style="color:var(--warn)">${icon("lock", 18)}</span>`,
+    state: { pw: "", err: "", busy: false, after },
+    body: () => `<p style="margin-top:0" class="muted">The system keyring did not unlock the vault. Enter your recovery passphrase to use your cloud sign-ins while Rustash is open.</p>
+      ${passField("unlock-pw", "Recovery passphrase", "pw", "unlock-ok")}
+      ${MODAL!.state.err ? `<div class="banner err" style="margin-top:10px">${icon("alert", 16)}<div class="grow">${esc(MODAL!.state.err)}</div></div>` : ""}`,
+    foot: () => `<button class="btn" data-action="dismiss-modal">Cancel</button><button class="btn primary" data-action="unlock-ok" ${MODAL!.state.busy ? "disabled" : ""}>${MODAL!.state.busy ? "Unlocking…" : "Unlock"}</button>`,
+  });
+  restoreFocus("unlock-pw");
+}
+
+/** A new passphrase, typed twice (recovery passphrase, backup). */
+function openNewPassphrase(opts: { title: string; text: string; ok: string; run: (p: string) => Promise<unknown>; done: string }): void {
+  openModal({
+    id: "newpass",
+    title: opts.title,
+    state: { a: "", b: "", err: "", busy: false, opts },
+    body: () => `<p style="margin-top:0" class="muted">${opts.text}</p>
+      <div class="stack-sm">${passField("np-a", "Passphrase (at least 8 characters)", "a")}${passField("np-b", "Repeat it", "b", "newpass-ok")}</div>
+      ${MODAL!.state.err ? `<div class="banner err" style="margin-top:10px">${icon("alert", 16)}<div class="grow">${esc(MODAL!.state.err)}</div></div>` : ""}`,
+    foot: () => `<button class="btn" data-action="dismiss-modal">Cancel</button><button class="btn primary" data-action="newpass-ok" ${MODAL!.state.busy ? "disabled" : ""}>${MODAL!.state.busy ? "Working…" : opts.ok}</button>`,
+  });
+  restoreFocus("np-a");
 }
 
 /** Run a config change, then reload the snapshot. */
@@ -154,12 +270,27 @@ function draftFrom(s: SourceView | null, path = ""): Draft {
     include: s?.includeInRunAll ?? true,
     locals: locals.map((t) => ({ ...t })),
     localOn: s ? locals.length > 0 : true,
-    kept: s ? s.targets.filter((t) => t.kind !== "local").map((t) => ({ ...t })) : [],
+    clouds: {
+      gdrive: cloudDraft(s, "gdrive"),
+      onedrive: cloudDraft(s, "onedrive"),
+    },
+    kept: s ? s.targets.filter((t) => t.kind === "icloud").map((t) => ({ ...t })) : [],
     ex: s ? fromDto(s.exclude) : newSourceDraft(),
     pathInfo: null,
     localInfo: {},
     saving: false,
   };
+}
+
+function cloudDraft(s: SourceView | null, k: NativeCloud): Draft["clouds"][NativeCloud] {
+  const t = s?.targets.find((x) => x.kind === k);
+  return { on: !!t, id: t?.id ?? "", path: t?.path ?? "" };
+}
+
+/** Default folder for a new cloud destination: named after the source. */
+export function defaultCloudPath(k: NativeCloud, name: string): string {
+  const n = name.trim().replace(/[\\/:*?"<>|]+/g, "-") || "Backup";
+  return k === "gdrive" ? `Rustash/${n}` : n;
 }
 
 function draftInput(d: Draft): SourceInput {
@@ -169,7 +300,11 @@ function draftInput(d: Draft): SourceInput {
     path: d.path.trim(),
     includeInRunAll: d.include,
     exclude: toDto(d.ex),
-    targets: [...(d.localOn ? d.locals : []), ...d.kept],
+    targets: [
+      ...(d.localOn ? d.locals : []),
+      ...NATIVE.filter((k) => d.clouds[k].on).map((k) => ({ id: d.clouds[k].id, kind: k, path: d.clouds[k].path.trim() })),
+      ...d.kept,
+    ],
   };
 }
 
@@ -181,6 +316,7 @@ function startEdit(s: SourceView | null, opts: { path?: string; copyOf?: SourceV
     ui.draft.name = `${opts.copyOf.name} (copy)`;
     ui.draft.locals = [];
     ui.draft.kept = [];
+    for (const k of NATIVE) ui.draft.clouds[k] = { on: false, id: "", path: "" };
   }
   ui.draftNew = !s;
   ui.etab = "general";
@@ -491,6 +627,7 @@ function onRunEvent(r: RunView, ev: GuiEvent): void {
 function runEnded(r: RunView): void {
   if (MODAL?.id === "confirm") closeModal();
   void reload().then(() => loadHistory());
+  void loadAccounts();
   if (r.dry) {
     if (MODAL?.id === "dry") renderModal();
     else if (r.error) toast(r.error, "err");
@@ -498,6 +635,7 @@ function runEnded(r: RunView): void {
   }
   const rep = r.report;
   if (r.error) toast(r.error, "err");
+  else if (rep && rep.targets.some((t) => t.status === "sign_in_needed")) toast("Some destinations need you to sign in (Accounts)", "err");
   else if (rep?.cancelled) toast("Run cancelled. Partial progress kept", "warn");
   else if (rep && rep.targets.some((t) => ["failed", "unavailable", "partial"].includes(t.status))) toast("Run finished with problems", "err");
   else if (rep && rep.targets.some((t) => t.status === "locked")) toast("Some sources were skipped: running from the terminal", "warn");
@@ -688,6 +826,100 @@ const A: Record<string, Act> = {
     });
   },
   "import-config": () => void importConfig(),
+
+  /* accounts & vault */
+  "sign-in": (el) => {
+    if (MODAL?.id === "signin") closeModal();
+    void signIn(el.dataset.k as CloudKind);
+  },
+  "cancel-signin": () => {
+    void api.cancelSignIn();
+    closeModal();
+  },
+  "copy-signin-link": () => copyText(MODAL?.state.url as string, "Sign-in link copied"),
+  "sign-out": (el) => {
+    const k = el.dataset.k as CloudKind;
+    confirmModal({
+      title: `Sign out of ${DEST[k].label}?`,
+      danger: true,
+      ok: "Sign out",
+      text: `Rustash forgets this sign-in and removes its tokens from the vault. <b>Files already in ${DEST[k].label} are kept.</b> Sources with ${DEST[k].label} destinations stop with “Needs sign-in” until you sign in again.`,
+      onOk: () => void accountAction(api.signOut(k), `Signed out of ${DEST[k].label}`),
+    });
+  },
+  "test-account": (el) => {
+    const k = el.dataset.k as CloudKind;
+    void accountAction(api.refreshAccount(k), `${DEST[k].label}: the sign-in works`);
+  },
+  "unlock-vault": () => openUnlock(),
+  "unlock-ok": async () => {
+    const st = MODAL!.state;
+    if (!st.pw) return;
+    st.busy = true;
+    st.err = "";
+    renderModal();
+    try {
+      await api.unlockVault(st.pw as string);
+      const after = st.after as (() => void) | undefined;
+      closeModal();
+      toast("Vault unlocked");
+      await loadAccounts();
+      after?.();
+    } catch (e) {
+      st.busy = false;
+      st.err = errText(e);
+      renderModal();
+      restoreFocus("unlock-pw");
+    }
+  },
+  "recovery-pass": () => {
+    const had = !!S.accounts?.vault.passphraseSlot;
+    openNewPassphrase({
+      title: had ? "Change recovery passphrase" : "Add recovery passphrase",
+      text: `It unlocks the vault if the system keyring is reset or you move to another computer, and lets scripts unlock it with <code>--passphrase-command</code>. Rustash cannot recover it for you: keep it in a password manager.`,
+      ok: had ? "Change passphrase" : "Add passphrase",
+      run: (p) => api.setRecoveryPassphrase(p),
+      done: had ? "Recovery passphrase changed" : "Recovery passphrase added",
+    });
+  },
+  "export-vault": () =>
+    openNewPassphrase({
+      title: "Back up the vault",
+      text: "Saves an encrypted copy of your sign-ins to a file of your choice, protected by its own passphrase. Restore it with <code>rustash vault import</code>.",
+      ok: "Choose file…",
+      run: (p) => api.exportVault(p).then((f) => (f ? toast(`Backup saved to ${f}`) : undefined)),
+      done: "",
+    }),
+  "newpass-ok": async () => {
+    const st = MODAL!.state;
+    const opts = st.opts as { run: (p: string) => Promise<unknown>; done: string };
+    const a = (st.a as string) ?? "";
+    if (a.length < 8) st.err = "Use at least 8 characters";
+    else if (a !== st.b) st.err = "The two entries differ";
+    else st.err = "";
+    if (st.err) return renderModal();
+    st.busy = true;
+    renderModal();
+    try {
+      await opts.run(a);
+      closeModal();
+      if (opts.done) toast(opts.done);
+    } catch (e) {
+      st.busy = false;
+      st.err = errText(e);
+      renderModal();
+    }
+    await loadAccounts();
+  },
+  "toggle-cloud": (el) => {
+    const d = ui.draft!;
+    const k = el.dataset.k as NativeCloud;
+    const c = d.clouds[k];
+    c.on = !c.on;
+    if (c.on && !c.path.trim()) c.path = defaultCloudPath(k, d.name);
+    render();
+    restoreFocus(c.on ? `cloud-${k}` : `dc-${k}`);
+  },
   "import-ok": () => {
     const file = MODAL?.state.file as string;
     closeModal();
@@ -971,6 +1203,10 @@ function draftChanged(path: string): void {
 }
 
 const C: Record<string, (el: HTMLInputElement) => void> = {
+  keyring: (el) => {
+    const on = el.checked;
+    void accountAction(api.setKeyringUnlock(on), on ? "The system keyring unlocks the vault" : "The keyring no longer unlocks the vault; you will need the recovery passphrase");
+  },
   "draft-bool": (el) => {
     setPath(ui.draft as unknown as Record<string, unknown>, el.dataset.path!, el.checked);
     draftChanged(el.dataset.path!);
@@ -1026,6 +1262,9 @@ const C: Record<string, (el: HTMLInputElement) => void> = {
 };
 
 const I: Record<string, (el: HTMLInputElement) => void> = {
+  modal: (el) => {
+    if (MODAL) MODAL.state[el.dataset.k!] = el.value;
+  },
   draft: (el) => {
     const d = ui.draft!;
     setPath(d as unknown as Record<string, unknown>, el.dataset.path!, el.value);
@@ -1115,6 +1354,12 @@ function wire(): void {
       }
       return;
     }
+    if (e.key === "Enter" && t.dataset?.enter && A[t.dataset.enter]) {
+      e.preventDefault();
+      if (MODAL && t.dataset.k) MODAL.state[t.dataset.k] = (t as HTMLInputElement).value;
+      A[t.dataset.enter](t, e);
+      return;
+    }
     if (key === "rule" && e.key === "Enter") {
       e.preventDefault();
       addRule();
@@ -1152,6 +1397,7 @@ export async function boot(): Promise<void> {
   }
   if (S.snap!.exists && !S.snap!.sources.length) ui.onbStep = 2;
   void loadHistory();
+  void loadAccounts();
   void poll();
   setInterval(() => void poll(), 3000);
   // Keep elapsed times ticking during runs.
@@ -1159,5 +1405,5 @@ export async function boot(): Promise<void> {
     if (runActive()) renderSoon();
   }, 1000);
   // Inspection hook for the debug-build screenshot/E2E harness (tools/gui-shots).
-  (window as unknown as { __rustash: unknown }).__rustash = { S, ui, live, go, render, A, startEdit, runnableTargets };
+  (window as unknown as { __rustash: unknown }).__rustash = { S, ui, live, go, render, A, startEdit, runnableTargets, loadAccounts };
 }
