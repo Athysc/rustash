@@ -350,6 +350,7 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     const PLAN_SAMPLE: &str = include_str!("../fixtures/plan_sample_config.toml");
 
     #[test]

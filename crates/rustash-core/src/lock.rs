@@ -20,13 +20,19 @@ pub struct LockDir {
 /// A held lock; released on drop.
 #[derive(Debug)]
 pub struct LockGuard {
-    _file: File,
+    file: Option<File>,
     info: PathBuf,
+    /// Run locks are unique per run, so their file can go too.
+    remove: Option<PathBuf>,
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.info);
+        drop(self.file.take());
+        if let Some(p) = &self.remove {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -73,7 +79,11 @@ impl LockDir {
                 if let Ok(mut f) = File::create(&info) {
                     let _ = write!(f, "{holder}");
                 }
-                Ok(TryLock::Acquired(LockGuard { _file: file, info }))
+                Ok(TryLock::Acquired(LockGuard {
+                    file: Some(file),
+                    info,
+                    remove: None,
+                }))
             }
             Err(TryLockError::WouldBlock) => Ok(TryLock::Held(std::fs::read_to_string(&info).ok())),
             Err(TryLockError::Error(e)) => Err(e),
@@ -95,7 +105,12 @@ impl LockDir {
 
     /// Lock held for the whole duration of a run.
     pub fn lock_run(&self, run_id: i64) -> std::io::Result<TryLock> {
-        self.try_lock_file(&format!("run-{run_id}"), &format!("pid {}", std::process::id()))
+        let name = format!("run-{run_id}");
+        let mut r = self.try_lock_file(&name, &format!("pid {}", std::process::id()))?;
+        if let TryLock::Acquired(g) = &mut r {
+            g.remove = Some(self.dir.join(format!("{name}.lock")));
+        }
+        Ok(r)
     }
 
     /// `true` if the process of `run_id` still holds its run lock.
@@ -144,5 +159,6 @@ mod tests {
         assert!(l.run_is_alive(7));
         drop(g);
         assert!(!l.run_is_alive(7));
+        assert!(!d.path().join("run-7.lock").exists(), "run lock files are removed");
     }
 }

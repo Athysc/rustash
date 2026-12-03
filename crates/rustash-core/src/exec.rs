@@ -5,7 +5,7 @@
 //! `concurrency`) → trash moves last, only if nothing fatal happened, each
 //! re-checked against the source first.
 
-use crate::backend::{Backend, BackendError, Meta, PART_INFIX};
+use crate::backend::{Backend, BackendError, Meta};
 use crate::cancel::Cancel;
 use crate::config::DeletionMode;
 use crate::names;
@@ -145,7 +145,12 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
         }
         match op {
             Op::CaseRename { from, to } => {
-                let tmp = names::join(names::parent(to), &format!(".{}{PART_INFIX}case", names::file_name(to)));
+                // Not a `PART_INFIX` name: if the second step fails, the entry must
+                // not be mistaken for a leftover temp file and deleted next run.
+                let tmp = names::join(
+                    names::parent(to),
+                    &format!(".{}.rustash-case-tmp", names::file_name(to)),
+                );
                 let res = b.rename(from, &tmp).and_then(|()| b.rename(&tmp, to));
                 match res {
                     Ok(()) => ui.event(&Event::FileDone {

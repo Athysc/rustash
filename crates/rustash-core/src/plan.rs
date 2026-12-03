@@ -865,6 +865,36 @@ mod proptests {
             .collect()
     }
 
+    /// Apply a plan to an in-memory case-insensitive target (keys compared folded).
+    fn apply_ci(target: &mut Fs, source: &Fs, pl: &Plan) {
+        let k = |p: &str| names::match_key(p, true);
+        let within = |p: &str, a: &str| names::is_within(&k(p), &k(a));
+        for op in &pl.ops {
+            match op {
+                Op::CaseRename { from, to } => {
+                    let moved: Vec<_> = target.keys().filter(|p| within(p, from)).cloned().collect();
+                    for p in moved {
+                        let v = target.remove(&p).unwrap();
+                        target.insert(format!("{to}{}", &p[from.len()..]), v);
+                    }
+                }
+                Op::Displace { path, .. } | Op::Trash { path, .. } => {
+                    target.retain(|p, _| !within(p, path));
+                }
+                Op::MkDir { path } => {
+                    if !target.keys().any(|p| k(p) == k(path)) {
+                        target.insert(path.clone(), Node::Dir);
+                    }
+                }
+                Op::Copy { path, .. } | Op::Update { path, .. } | Op::SetMeta { path } => {
+                    target.retain(|p, _| k(p) != k(path));
+                    target.insert(path.clone(), source[path].clone());
+                }
+                Op::Symlink { .. } => unreachable!(),
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn plan_converges_and_is_idempotent(source in tree(), target in tree()) {
@@ -912,6 +942,48 @@ mod proptests {
             let gone = target.iter().filter(|(k, v)| **v != Node::Dir && !after.contains_key(*k)).count() as u64;
             let replaced = target.iter().filter(|(k, v)| **v != Node::Dir && matches!(after.get(*k), Some(Node::Dir))).count() as u64;
             prop_assert!(pl.stats.trash_files >= gone.saturating_sub(replaced));
+        }
+    }
+
+    proptest! {
+        /// Case-insensitive target: every non-colliding source entry ends up
+        /// at the target under the source's spelling, colliding ones are
+        /// reported, and a second plan is empty.
+        #[test]
+        fn plan_converges_on_case_insensitive_target(source in tree(), target in tree()) {
+            let m = matcher();
+            let src = filtered(&source, &m);
+            let opts = PlanOptions {
+                case_insensitive: true,
+                name_rules: NameRules::Posix,
+                mtime_tolerance_ns: 0,
+                compare: CompareMode::SizeMtime,
+                max_file_size: None,
+                symlinks_supported: false,
+            };
+            // A case-insensitive file system cannot hold two names that fold equal.
+            let mut tgt = Fs::new();
+            for (p, v) in &target {
+                if !tgt.keys().any(|q| names::match_key(q, true) == names::match_key(p, true)) {
+                    tgt.insert(p.clone(), v.clone());
+                }
+            }
+            let tgt: Fs = tgt.iter()
+                .filter(|(p, _)| names::parent(p).is_empty() || tgt.contains_key(names::parent(p)))
+                .map(|(p, v)| (p.clone(), v.clone()))
+                .collect();
+            let pl = plan(&as_source(&src), &[], &as_target(&tgt), &m, &opts, &mut |_, _| None);
+            let skipped: Vec<&str> = pl.skipped.iter().map(|(p, _)| p.as_str()).collect();
+            let mut after = tgt.clone();
+            apply_ci(&mut after, &src, &pl);
+            for (p, v) in &src {
+                if skipped.contains(&p.as_str()) {
+                    continue;
+                }
+                prop_assert_eq!(after.get(p), Some(v), "missing or different: {}", p);
+            }
+            let again = plan(&as_source(&src), &[], &as_target(&after), &m, &opts, &mut |_, _| None);
+            prop_assert!(again.ops.is_empty(), "second plan not empty: {:?}", again.ops);
         }
     }
 }

@@ -303,6 +303,11 @@ impl Walker<'_> {
                 );
                 continue;
             };
+            // A source that is itself a Rustash target: never copy its
+            // internal folder or marker (they would mix with the new target's).
+            if rel_dir.is_empty() && (name == crate::backend::INTERNAL_DIR || name == crate::backend::MARKER_FILE) {
+                continue;
+            }
             let rel = names::join(rel_dir, &name);
             self.visit(&path, rel, &name)?;
         }
@@ -480,6 +485,8 @@ mod tests {
         fs::write(r.join("a/c.log"), "log").unwrap();
         fs::write(r.join("Thumbs.db"), "junk").unwrap();
         fs::write(r.join("z.txt"), "z").unwrap();
+        fs::create_dir_all(r.join(".rustash/trash")).unwrap();
+        fs::write(r.join(".rustash-job"), "job").unwrap();
         let m = matcher(|e| {
             e.folders = vec!["node_modules".into()];
             e.patterns = vec!["*.log".into()];
