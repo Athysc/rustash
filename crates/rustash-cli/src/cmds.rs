@@ -30,8 +30,8 @@ fn kind_short(k: TargetKind) -> &'static str {
     }
 }
 
-fn open_backend(t: &Target) -> Result<Box<dyn rustash_core::backend::Backend>, String> {
-    rustash_backends::open(t)
+fn open_backend(c: &Config, t: &Target) -> Result<Box<dyn rustash_core::backend::Backend>, String> {
+    rustash_backends::open_with(t, crate::cloud_cmds::cloud(c).as_ref())
 }
 
 // ---------------------------------------------------------------- preview
@@ -51,7 +51,15 @@ pub fn preview(
         eprintln!("rustash: no source named or with id {source:?}");
         return ExitCode::UsageOrConfig;
     };
-    let rep = match build_preview(&c, src, &open_backend, &Cancel::new()) {
+    let rep = match build_preview(
+        &c,
+        src,
+        &{
+            let cl = crate::cloud_cmds::cloud(&c);
+            move |t: &Target| rustash_backends::open_with(t, cl.as_ref())
+        },
+        &Cancel::new(),
+    ) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("rustash: {e}");
@@ -306,7 +314,7 @@ struct StatusTarget {
 fn target_health(c: &Config, t: &Target) -> String {
     let reg = Registry::new(c);
     match reg.availability(t) {
-        Availability::Runnable => match open_backend(t).map(|b| b.probe()) {
+        Availability::Runnable => match open_backend(c, t).map(|b| b.probe()) {
             Ok(Health::Ready) => "ready".into(),
             Ok(Health::Unavailable(m)) => format!("unavailable: {m}"),
             Ok(Health::SignInNeeded(m)) => format!("sign-in needed: {m}"),
@@ -608,7 +616,7 @@ pub fn doctor(cfg: Option<PathBuf>, output: Output) -> ExitCode {
                     add("warn", what, reg.availability(t).message(t.kind));
                     continue;
                 }
-                let b = match open_backend(t) {
+                let b = match open_backend(c, t) {
                     Ok(b) => b,
                     Err(e) => {
                         add("error", what, e);
@@ -679,11 +687,57 @@ pub fn doctor(cfg: Option<PathBuf>, output: Output) -> ExitCode {
             }
         }
     }
-    add(
-        "info",
-        "vault / keyring".into(),
-        "not used yet (cloud sign-in arrives in Phase 2)".into(),
-    );
+    if let Some(vp) = rustash_core::paths::vault_path() {
+        let store = rustash_vault::keystore::default_store();
+        let st = rustash_vault::status(&vp, &*store);
+        match (&st.error, st.exists) {
+            (Some(e), _) => add("error", "vault".into(), e.clone()),
+            (None, false) => add(
+                "info",
+                "vault".into(),
+                "not created yet (created at the first sign-in)".into(),
+            ),
+            (None, true) => {
+                let mut how = Vec::new();
+                if st.keyring_slot {
+                    how.push(match st.keyring_has_key {
+                        Some(true) => format!("keyring ({})", st.keyring_name),
+                        Some(false) => format!("keyring key MISSING from {}", st.keyring_name),
+                        None => format!("keyring ({} not reachable)", st.keyring_name),
+                    });
+                }
+                if st.passphrase_slot {
+                    how.push("recovery passphrase".into());
+                }
+                let level = if st.keyring_slot && st.keyring_has_key == Some(true) || st.passphrase_slot {
+                    if st.passphrase_slot { "ok" } else { "warn" }
+                } else {
+                    "error"
+                };
+                let mut detail = format!("unlocks with: {}", how.join(", "));
+                if !st.passphrase_slot {
+                    detail.push_str(" · no recovery passphrase (rustash vault set-passphrase)");
+                }
+                add(level, "vault".into(), detail);
+            }
+        }
+    }
+    if let Some(db) = rustash_core::paths::state_db_path()
+        && let Ok(rows) = rustash_core::state::StateDb::open(&db).and_then(|d| d.accounts())
+    {
+        for r in rows {
+            let what = format!("account {}", r.provider);
+            if r.needs_reauth {
+                add(
+                    "error",
+                    what,
+                    format!("{}: sign in again (rustash account login {})", r.account, r.provider),
+                );
+            } else {
+                add("ok", what, r.account);
+            }
+        }
+    }
     add(
         "info",
         "rclone sidecar".into(),
@@ -947,7 +1001,7 @@ pub fn config_edit(explicit: Option<PathBuf>) -> ExitCode {
 pub fn config_export(explicit: Option<PathBuf>, with_secrets: bool) -> ExitCode {
     if with_secrets {
         eprintln!(
-            "rustash: `config export --with-secrets` needs the vault (planned for Phase 2). The config itself never holds secrets."
+            "rustash: the config never holds secrets. Back up your sign-ins separately, encrypted: rustash vault export <FILE>"
         );
         return ExitCode::UsageOrConfig;
     }

@@ -86,7 +86,7 @@ fn help_lists_subcommands() {
         "status",
         "history",
         "doctor",
-        "auth",
+        "account",
         "vault",
         "config",
         "completions",
@@ -99,10 +99,10 @@ fn help_lists_subcommands() {
 fn later_phase_commands_exit_2_with_phase() {
     let e = Env::new();
     e.cmd()
-        .args(["auth", "status"])
+        .args(["account", "login", "icloud"])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("planned for Phase 2"));
+        .stderr(predicate::str::contains("Phase 3"));
 }
 
 #[test]

@@ -83,6 +83,7 @@ impl Fx {
             onedrive_client_id: None,
             fake_base: Some(fake.base().to_owned()),
             tuning: Tuning::for_tests(),
+            prompt: None,
         });
         Self {
             db: StateDb::open(&state_db).unwrap(),

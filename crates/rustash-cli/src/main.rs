@@ -4,6 +4,7 @@
 //! deletion prompt live here; every behaviour lives in the engine, so the
 //! GUI and the CLI always agree.
 
+mod cloud_cmds;
 mod cmds;
 mod run_cmd;
 mod style;
@@ -24,12 +25,19 @@ use std::path::PathBuf;
     about = "One-way mirror backups to local folders, iCloud Drive, Google Drive and OneDrive",
     after_help = "Exit codes: 0 ok, 1 partial failure, 2 usage/config error, 3 sign-in needed, \
 4 source locked, 5 safety guard, 6 nothing could run, 130 interrupted.\n\
-Environment: RUSTASH_CONFIG (config file), RUSTASH_DATA_DIR (state, locks), NO_COLOR."
+Environment: RUSTASH_CONFIG (config file), RUSTASH_DATA_DIR (state, locks, vault), \
+RUSTASH_PASSPHRASE_COMMAND (vault passphrase for unattended runs), RUSTASH_NO_KEYRING=1 (never use the \
+system keyring), NO_COLOR."
 )]
 struct Cli {
     /// Use this config file instead of the default (also: RUSTASH_CONFIG).
     #[arg(long, global = true, value_name = "FILE", env = paths::CONFIG_ENV)]
     config: Option<PathBuf>,
+
+    /// Command that prints the vault's recovery passphrase (unattended runs
+    /// on machines without a keyring; also: RUSTASH_PASSPHRASE_COMMAND).
+    #[arg(long, global = true, value_name = "CMD", env = rustash_vault::unlock::PASSPHRASE_COMMAND_ENV)]
+    passphrase_command: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -83,9 +91,9 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Output::Human)]
         output: Output,
     },
-    /// Sign in to or out of a cloud provider.
-    #[command(subcommand)]
-    Auth(AuthCommand),
+    /// Sign in to or out of a cloud provider, and show who is signed in.
+    #[command(subcommand, visible_alias = "auth")]
+    Account(AccountCommand),
     /// Manage the encrypted credential vault.
     #[command(subcommand)]
     Vault(VaultCommand),
@@ -136,30 +144,68 @@ struct RunArgs {
 }
 
 #[derive(Subcommand, Debug)]
-enum AuthCommand {
-    /// Sign in (opens the browser; iCloud asks for Apple ID and a 2FA code).
+enum AccountCommand {
+    /// Sign in (opens the browser; --device-code for machines without one).
     Login {
         #[arg(value_enum)]
-        provider: Provider,
-        /// Use the device-code flow (Google Drive / OneDrive, headless machines).
+        provider: cloud_cmds::ProviderArg,
+        /// Use the device-code flow: enter a code on any other device.
         #[arg(long)]
         device_code: bool,
+        /// Print the sign-in address instead of opening a browser.
+        #[arg(long, conflicts_with = "device_code")]
+        no_browser: bool,
     },
-    /// Sign out and remove saved credentials.
+    /// Sign out and remove the provider's tokens from the vault.
     Logout {
         #[arg(value_enum)]
-        provider: Provider,
+        provider: cloud_cmds::ProviderArg,
     },
-    /// Show sign-in state per provider.
-    Status,
+    /// Show sign-in state and storage per provider.
+    Status {
+        /// Confirm each sign-in online and refresh the storage figures (exit 3 if one needs signing in again).
+        #[arg(long)]
+        check: bool,
+        #[arg(long, value_enum, default_value_t = Output::Human)]
+        output: Output,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 enum VaultCommand {
-    SetPassphrase,
-    ChangePassphrase,
+    /// Show how the vault is unlocked (keyring, recovery passphrase).
+    Status {
+        #[arg(long, value_enum, default_value_t = Output::Human)]
+        output: Output,
+    },
+    /// Add a recovery passphrase (asked twice; or --new-passphrase-command).
+    SetPassphrase {
+        #[arg(long, value_name = "CMD")]
+        new_passphrase_command: Option<String>,
+    },
+    /// Replace the recovery passphrase.
+    ChangePassphrase {
+        #[arg(long, value_name = "CMD")]
+        new_passphrase_command: Option<String>,
+    },
+    /// Remove the recovery passphrase (only if the keyring unlocks the vault).
+    RemovePassphrase,
+    /// Let the system keyring unlock the vault.
     AddKeyringSlot,
+    /// Stop using the system keyring (needs a recovery passphrase).
     RemoveKeyringSlot,
+    /// Write an encrypted backup of the vault, protected by its own passphrase.
+    Export {
+        file: PathBuf,
+        #[arg(long, value_name = "CMD")]
+        new_passphrase_command: Option<String>,
+    },
+    /// Restore sign-ins from a backup made with `vault export`.
+    Import {
+        file: PathBuf,
+        #[arg(long, value_name = "CMD")]
+        backup_passphrase_command: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -199,7 +245,7 @@ enum ConfigCommand {
     RemoveTarget { target: String },
     /// Set a value: settings.*, settings.safety.*, providers.<kind>.enabled, sources.<name>.include_in_run_all.
     Set { key: String, value: String },
-    /// Print the config (secrets are never in it; --with-secrets needs the vault, Phase 2).
+    /// Print the config (it never holds secrets; back up sign-ins with `rustash vault export`).
     Export {
         #[arg(long)]
         with_secrets: bool,
@@ -220,13 +266,6 @@ pub enum Output {
     Human,
     Json,
     Ndjson,
-}
-
-#[derive(ValueEnum, Clone, Copy, Debug)]
-enum Provider {
-    Gdrive,
-    Onedrive,
-    Icloud,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -283,6 +322,7 @@ fn init_logging(verbose: u8) {
 
 fn dispatch(cli: Cli) -> ExitCode {
     let cfg = cli.config;
+    cloud_cmds::set_passphrase_command(cli.passphrase_command);
     match cli.command {
         Command::Run(args) => run(cfg, args),
         Command::Preview {
@@ -328,19 +368,39 @@ fn dispatch(cli: Cli) -> ExitCode {
             ConfigCommand::Import { file } => cmds::config_import(cfg, &file),
         },
         Command::Completions { shell } => completions(shell),
-        // TODO(phase-2): vault and OAuth sign-in; TODO(phase-3): iCloud sign-in.
-        Command::Auth(AuthCommand::Login {
-            provider: Provider::Icloud,
-            ..
-        }) => not_yet("auth login icloud", 3),
-        Command::Auth(_) => not_yet("auth", 2),
-        Command::Vault(_) => not_yet("vault", 2),
+        Command::Account(a) => match a {
+            AccountCommand::Login {
+                provider,
+                device_code,
+                no_browser,
+            } => cloud_cmds::login(cfg, provider, device_code, no_browser),
+            AccountCommand::Logout { provider } => cloud_cmds::logout(cfg, provider),
+            AccountCommand::Status { check, output } => cloud_cmds::status(cfg, output, check),
+        },
+        Command::Vault(v) => {
+            use cloud_cmds::SlotChange as S;
+            match v {
+                VaultCommand::Status { output } => cloud_cmds::vault_status(output),
+                VaultCommand::SetPassphrase { new_passphrase_command } => {
+                    cloud_cmds::vault_change(cfg, S::SetPassphrase, new_passphrase_command.as_deref())
+                }
+                VaultCommand::ChangePassphrase { new_passphrase_command } => {
+                    cloud_cmds::vault_change(cfg, S::ChangePassphrase, new_passphrase_command.as_deref())
+                }
+                VaultCommand::RemovePassphrase => cloud_cmds::vault_change(cfg, S::RemovePassphrase, None),
+                VaultCommand::AddKeyringSlot => cloud_cmds::vault_change(cfg, S::AddKeyring, None),
+                VaultCommand::RemoveKeyringSlot => cloud_cmds::vault_change(cfg, S::RemoveKeyring, None),
+                VaultCommand::Export {
+                    file,
+                    new_passphrase_command,
+                } => cloud_cmds::vault_export(cfg, &file, new_passphrase_command.as_deref()),
+                VaultCommand::Import {
+                    file,
+                    backup_passphrase_command,
+                } => cloud_cmds::vault_import(cfg, &file, backup_passphrase_command.as_deref()),
+            }
+        }
     }
-}
-
-fn not_yet(command: &str, phase: u8) -> ExitCode {
-    eprintln!("rustash: `{command}` is not implemented yet (planned for Phase {phase}).");
-    ExitCode::UsageOrConfig
 }
 
 /// Resolve the config path or explain why not.
@@ -433,7 +493,8 @@ fn run(explicit: Option<PathBuf>, a: RunArgs) -> ExitCode {
         Output::Json => &run_cmd::JsonUi,
         Output::Ndjson => &run_cmd::NdjsonUi,
     };
-    let open = |t: &config::Target| rustash_backends::open(t);
+    let cloud = cloud_cmds::cloud(&cfg);
+    let open = move |t: &config::Target| rustash_backends::open_with(t, cloud.as_ref());
     let res = engine::run(
         RunEnv {
             config: &cfg,

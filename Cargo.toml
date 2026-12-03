@@ -25,3 +25,14 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Key derivation and hashing are far too slow unoptimised; keep debug builds
+# and tests usable (the vault's Argon2id runs with production parameters).
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3

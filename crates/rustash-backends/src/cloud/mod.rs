@@ -96,7 +96,12 @@ pub struct CloudOptions {
     /// `RUSTASH_TEST_CLOUD` in debug builds.
     pub fake_base: Option<String>,
     pub tuning: Tuning,
+    /// Ask for the recovery passphrase interactively (CLI on a terminal).
+    pub prompt: Option<PassphrasePrompt>,
 }
+
+/// Interactive passphrase prompt: question → answer (`None` = give up).
+pub type PassphrasePrompt = Arc<dyn Fn(&str) -> Option<SecretString> + Send + Sync>;
 
 impl CloudOptions {
     /// The app's standard locations (`RUSTASH_DATA_DIR` aware) and key store.
@@ -111,6 +116,7 @@ impl CloudOptions {
             onedrive_client_id: config.providers.onedrive.client_id.clone(),
             fake_base: None,
             tuning: Tuning::default(),
+            prompt: None,
         })
     }
 }
@@ -161,6 +167,11 @@ impl Cloud {
     fn unlocker(&self) -> Unlocker<'_> {
         let mut u = Unlocker::from_env(&*self.opts.keystore, self.opts.passphrase_command.clone());
         u.env_passphrase = self.opts.env_passphrase;
+        u.prompt = self
+            .opts
+            .prompt
+            .as_deref()
+            .map(|p| p as &dyn Fn(&str) -> Option<SecretString>);
         u.given = self
             .given
             .lock()
