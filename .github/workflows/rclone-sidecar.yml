@@ -49,6 +49,7 @@ jobs:
 
       - name: Build slim + full (Linux)
         if: runner.os == 'Linux'
+        shell: bash # -o pipefail, so a failing build is not hidden by tee
         run: tools/rclone-build/build-slim-rclone.sh --full | tee build.log
 
       - name: Build slim + full (Windows)

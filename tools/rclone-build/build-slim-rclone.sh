@@ -46,12 +46,16 @@ goos="$(go env GOOS)"; goarch="$(go env GOARCH)"
 ext=""; [[ "$goos" == "windows" ]] && ext=".exe"
 
 src="$repo/target/rclone-build/rclone-$RCLONE_TAG"
-if [[ ! -d "$src/.git" ]]; then
+# Read HEAD from the clone's own .git only: "git -C" would walk up to the
+# Rustash repo if the clone is broken (e.g. a partial CI cache restore).
+src_head() { git --git-dir="$src/.git" rev-parse --verify --quiet HEAD 2>/dev/null; }
+if ! src_head >/dev/null; then
+  rm -rf "$src"
   mkdir -p "$(dirname "$src")"
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$RCLONE_TAG" \
     https://github.com/rclone/rclone.git "$src"
 fi
-actual="$(git -C "$src" rev-parse HEAD)"
+actual="$(src_head)"
 if [[ "$actual" != "$RCLONE_COMMIT" ]]; then
   echo "error: $RCLONE_TAG resolved to $actual, expected $RCLONE_COMMIT (pin mismatch)" >&2
   exit 1

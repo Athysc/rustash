@@ -42,12 +42,20 @@ $goos = (& go env GOOS).Trim(); $goarch = (& go env GOARCH).Trim()
 $ext = if ($goos -eq 'windows') { '.exe' } else { '' }
 
 $src = Join-Path $repo "target\rclone-build\rclone-$tag"
-if (-not (Test-Path (Join-Path $src '.git'))) {
+# Read HEAD from the clone's own .git only: "git -C" would walk up to the
+# Rustash repo if the clone is broken (e.g. a partial CI cache restore).
+function Get-SrcHead {
+    $h = & git --git-dir=(Join-Path $src '.git') rev-parse --verify --quiet HEAD 2>$null
+    if ($LASTEXITCODE -eq 0 -and $h) { return "$h".Trim() }
+    return $null
+}
+if (-not (Get-SrcHead)) {
+    if (Test-Path $src) { Remove-Item -Recurse -Force $src }
     New-Item -ItemType Directory -Force -Path (Split-Path $src) | Out-Null
     Invoke-Native git @('-c', 'advice.detachedHead=false', 'clone', '--quiet', '--depth', '1',
         '--branch', $tag, 'https://github.com/rclone/rclone.git', $src)
 }
-$actual = (& git -C $src rev-parse HEAD).Trim()
+$actual = Get-SrcHead
 if ($actual -ne $commit) { throw "$tag resolved to $actual, expected $commit (pin mismatch)" }
 
 $slimDir = Join-Path $src 'rustash\slim'
