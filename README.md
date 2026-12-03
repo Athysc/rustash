@@ -10,11 +10,12 @@ asks once before large deletes.
 - Design and roadmap: [`implementation_plan.md`](implementation_plan.md)
 - Approved UI mockup: [`mockup/`](mockup/) (open `mockup/index.html` in a browser)
 
-## Status: Phase 1 (engine + CLI, local targets)
+## Status: Phase 1b (engine, CLI and desktop app; local targets)
 
-`rustash` backs up folders to local and mounted folders (external drives, NAS mounts) from the
-terminal. Cloud targets are accepted in the config but skipped until Phase 2 (OneDrive, Google
-Drive) and Phase 3 (iCloud Drive). The desktop app is still the Phase 0 shell (Phase 1b).
+Rustash backs up folders to local and mounted folders (external drives, NAS mounts) from the
+terminal or the desktop app; both share the same config, history and locks. Cloud targets are
+accepted in the config but skipped until Phase 2 (OneDrive, Google Drive) and Phase 3 (iCloud
+Drive). The app is verified on Arch Linux; Windows is untested so far.
 
 | Area | State |
 |---|---|
@@ -22,7 +23,7 @@ Drive) and Phase 3 (iCloud Drive). The desktop app is still the Phase 0 shell (P
 | Local backend (`rustash-backends`) | Atomic temp+rename writes, mtime and permissions kept, case-sensitivity probe, BLAKE3 for `checksum` mode |
 | `rustash` CLI | `run`, `preview`, `list`, `status`, `history`, `doctor`, `config` (comment-preserving edits), `completions`; human/json/ndjson output; exit codes 0–6, 130. Guide: [`docs/cli.md`](docs/cli.md) |
 | Shell helpers | [`shell/`](shell/): PowerShell module, bash and fish functions |
-| `rustash-gui` | Tauri 2 shell with the approved layout (no engine wiring yet) |
+| `rustash-gui` | Tauri 2 app on the engine: onboarding, sources with Run-all switches, local destinations, exclusion editor with live preview, run view with progress/cancel and the single deletion confirmation, dry runs, history, settings (light/dark/system), automation script builder; shows sources a CLI run is holding |
 | iCloud spike | GO on Arch (D13): [`spike/icloud/README.md`](spike/icloud/README.md) |
 | Website | [`site/`](site/README.md): homepage, privacy policy, terms, served at <https://static.scdevspace.com/rustash/> from Athy's VPS ([`docs/site-deploy.md`](docs/site-deploy.md)) |
 | OAuth | Registration steps: [`docs/oauth-runbook.md`](docs/oauth-runbook.md) |
@@ -75,6 +76,7 @@ cargo build --workspace                  # CLI, GUI, spike harness, libraries
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+npm test                                 # frontend unit tests (vitest)
 ```
 
 Run:
@@ -86,6 +88,9 @@ cargo run -p rustash-cli -- run --dry-run  # uses ~/.config/rustash/config.toml
 npm run tauri dev                        # the desktop app with hot reload
 npx tauri build --no-bundle              # release GUI binary in target/release/rustash-gui
 ```
+
+GUI screenshots and an end-to-end GUI backup on Hyprland: `tools/gui-shots/run.sh <work-dir> <out-dir>`
+(debug build; it uses a private headless output and an isolated config).
 
 On Wayland with NVIDIA, if the window is blank, try `WEBKIT_DISABLE_DMABUF_RENDERER=1 npm run tauri dev`.
 
