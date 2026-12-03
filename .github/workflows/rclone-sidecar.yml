@@ -54,7 +54,8 @@ jobs:
       - name: Build slim + full (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./tools/rclone-build/build-slim-rclone.ps1 -Full | Tee-Object -FilePath build.log
+        # Write-Host goes to the information stream, not the pipeline: *>&1 so build.log gets it.
+        run: ./tools/rclone-build/build-slim-rclone.ps1 -Full *>&1 | Tee-Object -FilePath build.log
 
       - name: Size summary
         shell: bash
