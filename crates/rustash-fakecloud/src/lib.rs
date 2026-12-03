@@ -319,6 +319,14 @@ impl World {
         self.access.clear();
     }
 
+    /// Number of folders at a path below a root (duplicates count; tests).
+    pub fn folder_count(&self, root: &str, path: &str) -> usize {
+        self.items
+            .values()
+            .filter(|i| i.folder && self.is_within(&i.id, root) && self.path_of(&i.id).as_deref() == Some(path))
+            .count()
+    }
+
     /// Number of in-flight upload sessions.
     pub fn open_uploads(&self) -> usize {
         self.uploads.len()

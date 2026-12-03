@@ -208,8 +208,20 @@ pub fn sleep_cancellable(d: Duration, cancel: &Cancel) -> Result<(), BackendErro
 }
 
 impl Api {
-    pub fn new(tokens: Arc<TokenSource>, retry: RetryPolicy, on_expired: OnExpired, google: bool) -> Self {
+    /// `keep_alive: false` opens a connection per request. Only used
+    /// against the test fake: its HTTP server (tiny_http) can starve a new
+    /// connection while idle keep-alive connections hold its worker threads.
+    pub fn new(
+        tokens: Arc<TokenSource>,
+        retry: RetryPolicy,
+        on_expired: OnExpired,
+        google: bool,
+        keep_alive: bool,
+    ) -> Self {
+        let idle = if keep_alive { 10 } else { 0 };
         let agent = ureq::Agent::config_builder()
+            .max_idle_connections(idle)
+            .max_idle_connections_per_host(idle)
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(30)))

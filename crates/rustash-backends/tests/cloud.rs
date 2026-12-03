@@ -511,3 +511,41 @@ fn device_code_sign_in() {
         assert!(fx.cloud.api(p).is_ok());
     }
 }
+
+#[test]
+fn concurrent_uploads_create_each_folder_once() {
+    for kind in KINDS {
+        let fx = Fx::new();
+        fx.sign_in(rustash_backends::cloud::provider_of(kind).unwrap());
+        let t = fx.target(kind);
+        let b = std::sync::Arc::new(open_with(&t, Some(&fx.cloud)).unwrap());
+        b.create_root().unwrap();
+        let meta = Meta {
+            mtime_ns: 1_764_736_867_000_000_000,
+            mode: None,
+            readonly: false,
+        };
+        let mut hs = Vec::new();
+        for i in 0..8 {
+            let rel = format!("new/deep/f{i}.txt");
+            fx.write(&rel, format!("{i}").as_bytes());
+            let (b, src) = (b.clone(), fx.src.join(&rel));
+            hs.push(std::thread::spawn(move || {
+                b.put(&rel, &src, &meta, &mut |_| {}, &Cancel::new()).unwrap();
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let root = if kind == TargetKind::Onedrive { APPROOT } else { GROOT };
+        let w = fx.fake.world();
+        let files = w.files_under(root);
+        assert_eq!(files.len(), 8, "{kind:?}");
+        assert!(
+            files.iter().all(|(p, _)| p.starts_with("Rustash/Docs/new/deep/f")),
+            "{kind:?}: {files:?}"
+        );
+        assert_eq!(w.folder_count(root, "Rustash/Docs/new"), 1, "{kind:?}");
+        assert_eq!(w.folder_count(root, "Rustash/Docs/new/deep"), 1, "{kind:?}");
+    }
+}

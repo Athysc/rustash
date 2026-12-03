@@ -10,20 +10,25 @@ asks once before large deletes.
 - Design and roadmap: [`implementation_plan.md`](implementation_plan.md)
 - Approved UI mockup: [`mockup/`](mockup/) (open `mockup/index.html` in a browser)
 
-## Status: Phase 1b (engine, CLI and desktop app; local targets)
+## Status: Phase 2 (vault, OneDrive, Google Drive), on branch `phase-2`
 
-Rustash backs up folders to local and mounted folders (external drives, NAS mounts) from the
-terminal or the desktop app; both share the same config, history and locks. Cloud targets are
-accepted in the config but skipped until Phase 2 (OneDrive, Google Drive) and Phase 3 (iCloud
-Drive). The app is verified on Arch Linux; Windows is untested so far.
+Rustash backs up folders to local and mounted folders (external drives, NAS mounts), **OneDrive**
+(the `Apps/Rustash` app folder) and **Google Drive** (`drive.file`), from the terminal or the
+desktop app; both share the same config, history, locks and encrypted credential vault. iCloud
+Drive targets are accepted in the config but skipped until Phase 3. Verified on Arch Linux;
+Windows is untested so far. The cloud code is tested end to end against a local fake of the
+Microsoft and Google services; the live sign-in checks with real accounts are listed in
+[`docs/phase-2-live-checks.md`](docs/phase-2-live-checks.md) and have not been run yet. Google
+sign-in needs the client secret supplied at build time from a git-ignored file
+([`docs/oauth-runbook.md`](docs/oauth-runbook.md) §2.7).
 
-| Area | State |
-|---|---|
 | Engine (`rustash-core`) | Scan → plan → guards → one confirmation → execute. Exclusions with live preview, case/Unicode-aware planner, atomic copies, trash folder with 30-day pruning, deletion limit, empty-source guard, per-source locks, cancellation, SQLite history |
 | Local backend (`rustash-backends`) | Atomic temp+rename writes, mtime and permissions kept, case-sensitivity probe, BLAKE3 for `checksum` mode |
-| `rustash` CLI | `run`, `preview`, `list`, `status`, `history`, `doctor`, `config` (comment-preserving edits), `completions`; human/json/ndjson output; exit codes 0–6, 130. Guide: [`docs/cli.md`](docs/cli.md) |
+| OneDrive / Google Drive (`rustash-backends::cloud`) | Microsoft Graph app folder (upload sessions, quickXorHash, delta listing) and Drive v3 `drive.file` (path↔id cache, resumable uploads, md5); server-side trash moves; retries with backoff and `Retry-After`; uploads resume after an interruption (SQLite); hashes verified after upload |
+| Vault + sign-in (`rustash-vault`, `rustash-auth`) | XChaCha20-Poly1305 `vault.bin`, key in the OS keyring (Windows Credential Manager / Secret Service) and/or an Argon2id recovery passphrase, `--passphrase-command` for headless runs, encrypted export; OAuth PKCE with a loopback redirect or device code, automatic refresh, tokens only in the vault |
+| `rustash` CLI | `run`, `preview`, `list`, `status`, `history`, `doctor`, `config` (comment-preserving edits), `account login/logout/status`, `vault …`, `completions`; human/json/ndjson output; exit codes 0–6, 130 (3 = sign-in needed). Guide: [`docs/cli.md`](docs/cli.md) |
 | Shell helpers | [`shell/`](shell/): PowerShell module, bash and fish functions |
-| `rustash-gui` | Tauri 2 app on the engine: onboarding, sources with Run-all switches, local destinations, exclusion editor with live preview, run view with progress/cancel and the single deletion confirmation, dry runs, history, settings (light/dark/system), automation script builder; shows sources a CLI run is holding |
+| `rustash-gui` | Tauri 2 app on the engine: onboarding, sources with Run-all switches, local and cloud destinations, exclusion editor with live preview, run view with progress/cancel and the single deletion confirmation, dry runs, history, Accounts (sign-in in the browser, sign out, re-auth, quota) and the vault card, settings (light/dark/system), automation script builder; shows sources a CLI run is holding |
 | iCloud spike | GO on Arch (D13): [`spike/icloud/README.md`](spike/icloud/README.md) |
 | Website | [`site/`](site/README.md): homepage, privacy policy, terms, served at <https://static.scdevspace.com/rustash/> from Athy's VPS ([`docs/site-deploy.md`](docs/site-deploy.md)) |
 | OAuth | Registration steps: [`docs/oauth-runbook.md`](docs/oauth-runbook.md) |
@@ -45,10 +50,11 @@ Cargo.toml              workspace (members below), shared lints
 crates/
   rustash-core/         engine: config, exclusions, scanner, planner, guards, executor, state
   rustash-cli/          binary "rustash"
-  rustash-backends/     local backend (Phase 1); OneDrive / Google Drive / iCloud later
+  rustash-backends/     local, OneDrive and Google Drive backends (iCloud in Phase 3)
   rustash-rclone/       rclone sidecar lifecycle + rc client (Phase 3, empty now)
-  rustash-vault/        encrypted credential vault (Phase 2, empty now)
-  rustash-auth/         OAuth PKCE / device code; shipped client IDs (Phase 2)
+  rustash-vault/        encrypted credential vault (keyring + recovery passphrase)
+  rustash-auth/         OAuth PKCE loopback / device code; shipped public client IDs
+  rustash-fakecloud/    test-only fake of Microsoft identity + Graph and Google OAuth + Drive
 src-tauri/              binary "rustash-gui" (Tauri 2)
 ui/                     frontend (Vite + TypeScript, no framework); styles copied from mockup/
 mockup/                 approved clickable mockup (reference, do not edit)
@@ -56,7 +62,8 @@ tools/rclone-build/     pinned slim rclone build (local + iclouddrive only)
 spike/icloud/           Phase 0 iCloud spike: harness + run instructions
 shell/                  PowerShell, bash and fish helpers
 site/                   static website (deployed to the VPS under /rustash/)
-docs/                   CLI guide, runbooks (OAuth registration, site deploy)
+docs/                   CLI guide, runbooks (OAuth registration, site deploy), Phase 2 live checks
+secrets/                git-ignored: google-client-secret.txt for local builds (never committed)
 .github/workflows/      ci.yml, rclone-sidecar.yml
 ```
 

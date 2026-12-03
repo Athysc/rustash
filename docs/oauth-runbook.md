@@ -100,7 +100,20 @@ Google Auth Platform → **Branding**:
 3. After approval: Audience → **Publish app** (In production).
 
 ### 2.7 Record the values
-- `crates/rustash-auth/src/clients.rs`: `GOOGLE_CLIENT_ID` (and the desktop secret constant when Phase 2 adds it).
+- `crates/rustash-auth/src/clients.rs`: `GOOGLE_CLIENT_ID` (public; committed).
+- The **client secret is never committed** (not even though Google calls a Desktop secret
+  non-confidential). Builds read it from a git-ignored source, in this order:
+  1. environment variable `RUSTASH_GOOGLE_CLIENT_SECRET` **at build time** (`cargo build`,
+     `npx tauri build`): embedded into that build by `crates/rustash-auth/build.rs`;
+  2. otherwise the first line of `secrets/google-client-secret.txt` at the repository root
+     (`/secrets/` and `google-client-secret*` are in `.gitignore`), also at build time;
+  3. at **run time**, `RUSTASH_GOOGLE_CLIENT_SECRET` in the environment overrides what was
+     embedded (useful for a quick test without rebuilding).
+
+  A build without any of these shows Google Drive as "not configured in this build" (Accounts
+  screen, `rustash account login gdrive` exits 2 with that message); OneDrive is unaffected.
+  Release builds (CI) must set `RUSTASH_GOOGLE_CLIENT_SECRET` from a CI secret.
+  Before every commit: `git diff --cached | grep GOCSPX-` must print nothing.
 - Note the project ID and owning account in your password manager. Add a second owner to the project so it cannot be lost with one account.
 
 ## 3. Microsoft Entra: app registration for OneDrive
@@ -147,7 +160,8 @@ No admin consent is needed for personal accounts. Remove any other default permi
 
 ## 4. After registration
 
-- [ ] Both client IDs committed in `clients.rs` (Phase 2 wires them up).
+- [x] Both client IDs committed in `clients.rs` (wired up in Phase 2).
+- [ ] Google client secret kept outside git (password manager + CI secret), see §2.7.
 - [ ] Google consent screen shows "Rustash", logo, and the domain; status In production.
 - [ ] Microsoft consent screen shows "Rustash" and the verified publisher domain.
 - [ ] Privacy policy re-read against the final scopes.

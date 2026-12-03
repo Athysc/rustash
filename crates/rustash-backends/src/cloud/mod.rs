@@ -274,11 +274,14 @@ impl Cloud {
                 let _ = s.set_account_reauth(name, true, Some(msg));
             }
         });
+        // Keep-alive only against the real services (see `Api::new`).
+        let production = self.endpoints(p) == Endpoints::production(p);
         Ok(Api::new(
             tokens,
             self.opts.tuning.retry,
             on_expired,
             p == Provider::Google,
+            production,
         ))
     }
 }

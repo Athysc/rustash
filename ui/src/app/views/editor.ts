@@ -210,8 +210,8 @@ function edDests(d: Draft): string {
             : pill("warn", "Not in this build");
     const pathErr = c.on ? cloudPathError(c.path) : null;
     const body = c.on
-      ? `<div class="stack-sm">
-        <label class="label" for="cloud-${k}">Folder</label>
+      ? `<div class="field">
+        <label for="cloud-${k}">Folder</label>
         <div class="input-group"><span class="input-addon mono small">${esc(CLOUD_PREFIX[k])}</span>
           <input class="input mono" id="cloud-${k}" data-input="draft" data-path="clouds.${k}.path" value="${esc(c.path)}" placeholder="${k === "gdrive" ? "Rustash/Documents" : "Documents"}" aria-label="${DEST[k].label} folder"></div>
         <div class="hint">${
@@ -221,7 +221,7 @@ function edDests(d: Draft): string {
               ? "Inside the Rustash app folder; created on the first run. Rustash cannot see the rest of your OneDrive."
               : "Created in My Drive on the first run. Rustash only sees the files it created."
         }</div>
-        ${ok ? "" : `<div class="banner warn small">${icon("alert", 14)}<div class="grow">Not signed in to ${DEST[k].label}. <button class="link-btn" data-action="go" data-view="accounts">Sign in on Accounts</button></div></div>`}
+        ${ok ? "" : `<div class="banner warn small" style="margin-top:8px">${icon("alert", 14)}<div class="grow">Not signed in to ${DEST[k].label}. <button class="link-btn" data-action="go" data-view="accounts">Sign in on Accounts</button></div></div>`}
       </div>`
       : "";
     const tip = usable ? "" : a && !a.configured ? (a.notConfiguredReason ?? "") : `Sign in to ${DEST[k].label} on the Accounts screen first`;

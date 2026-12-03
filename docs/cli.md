@@ -76,7 +76,7 @@ Results go to stdout, diagnostics to stderr.
 | 0 | Every selected job succeeded (warnings and skipped disabled providers allowed) |
 | 1 | Finished, but some files or targets failed (also: a target was unavailable while others ran) |
 | 2 | Usage or config error |
-| 3 | Sign-in needed (cloud targets, Phase 2+) |
+| 3 | Sign-in needed: a cloud account must be signed in (again), or the vault is locked |
 | 4 | Another run (app or terminal) is backing up a requested source |
 | 5 | Safety stop: deletion limit not confirmed, missing/empty source, or a target folder that is not Rustash's |
 | 6 | Nothing could run: every selected target was unavailable (drive not mounted, provider disabled) |
@@ -103,6 +103,40 @@ rustash completions bash|fish|zsh|powershell
 
 Every `config` command keeps the comments in `config.toml` and refuses edits that would make it
 invalid.
+
+## Cloud accounts and the vault
+
+```sh
+rustash config add-target Documents Rustash/Documents --kind gdrive   # folder in My Drive
+rustash config add-target Documents Documents --kind onedrive         # folder in OneDrive/Apps/Rustash
+rustash account login onedrive            # opens the browser (alias: rustash auth login)
+rustash account login gdrive --device-code    # no browser here: enter a code on another device
+rustash account login gdrive --no-browser     # print the address instead of opening it
+rustash account status [--check] [--output json]   # who is signed in, storage; --check confirms online (exit 3 if not)
+rustash account logout onedrive
+rustash vault status
+rustash vault set-passphrase | change-passphrase | remove-passphrase
+rustash vault add-keyring-slot | remove-keyring-slot
+rustash vault export backup.rstx          # encrypted backup of the sign-ins, own passphrase
+rustash vault import backup.rstx
+```
+
+Sign-in tokens live only in `vault.bin` (next to `state.db`), encrypted with
+XChaCha20-Poly1305. The vault key is kept in the system keyring (Windows Credential Manager,
+Secret Service on Linux) and, optionally, behind a **recovery passphrase** (Argon2id). With the
+keyring, scripts need nothing extra. Without one (headless servers, `RUSTASH_NO_KEYRING=1`),
+give the passphrase through a command, never on the command line itself:
+
+```sh
+rustash --passphrase-command 'pass show rustash' run          # or:
+RUSTASH_PASSPHRASE_COMMAND='secret-tool lookup app rustash' rustash run
+```
+
+`RUSTASH_PASSPHRASE` also works but is visible to other processes of the same user; prefer the
+command. A run that cannot unlock the vault, or whose sign-in was revoked or expired, stops the
+cloud targets with `sign_in_needed` and exits **3**; local targets still run. `rustash doctor`
+reports the vault and each account. `config export` never contains secrets; use
+`rustash vault export` for those.
 
 ## Shell helpers
 

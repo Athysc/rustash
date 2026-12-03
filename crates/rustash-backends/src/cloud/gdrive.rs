@@ -58,6 +58,9 @@ pub struct GDriveBackend {
     state: Mutex<Option<StateDb>>,
     /// rel (job-root relative, `""` = root) → node.
     ids: Mutex<HashMap<String, Node>>,
+    /// Serialises folder creation: Drive allows duplicate names, so two
+    /// workers creating the same folder would otherwise make two.
+    mkdir: Mutex<()>,
 }
 
 impl std::fmt::Debug for GDriveBackend {
@@ -116,6 +119,7 @@ impl GDriveBackend {
             api: OnceLock::new(),
             state: Mutex::new(None),
             ids: Mutex::new(HashMap::new()),
+            mkdir: Mutex::new(()),
         }
     }
 
@@ -356,6 +360,7 @@ impl GDriveBackend {
     }
 
     fn mkdir_rel(&self, rel: &str, cancel: &Cancel) -> BResult<String> {
+        let _one_at_a_time = self.mkdir.lock().unwrap_or_else(|p| p.into_inner());
         let Some(root) = self.root_id(true, cancel)? else {
             return Err(BackendError::Other("cannot create the destination folder".into()));
         };
@@ -682,6 +687,7 @@ impl Backend for GDriveBackend {
     }
 
     fn create_root(&self) -> BResult<()> {
+        let _one_at_a_time = self.mkdir.lock().unwrap_or_else(|p| p.into_inner());
         self.root_id(true, &Cancel::new()).map(|_| ())
     }
 

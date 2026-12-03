@@ -4,8 +4,16 @@
 # and data dir, drives it with drive.js, and saves PNGs.
 #
 #   tools/gui-shots/run.sh <work-dir> <out-dir>
+#   GUI_SHOTS=cloud tools/gui-shots/run.sh <work-dir> <out-dir>
 #
-# Needs: hyprctl, grim, a debug build (`npx tauri build --debug --no-bundle`).
+# The cloud mode (Phase 2) drives the Accounts screen, the vault and the
+# editor's cloud destinations against the local fake cloud
+# (`rustash-fakecloud`), with the debug-only overrides RUSTASH_TEST_CLOUD,
+# RUSTASH_TEST_BROWSER=fetch and RUSTASH_TEST_KEYRING_FILE: no real account
+# or keyring is touched.
+#
+# Needs: hyprctl, grim, a debug build (`npx tauri build --debug --no-bundle`),
+# and for the cloud mode `cargo build -p rustash-fakecloud`.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -49,6 +57,21 @@ for d in range(40):
 PY
 
 export RUSTASH_CONFIG="$work/config/config.toml" RUSTASH_DATA_DIR="$work/state"
+mode=${GUI_SHOTS:-local}
+script="$here/drive.js"
+fake_pid=""
+if [ "$mode" = cloud ]; then
+  # Debug builds hash slowly; keep the cloud upload small.
+  rm -f "$docs"/Photos/*.HEIC "$docs/Archive/Old Scans/scan_001.tiff"
+  head -c 3000000 /dev/urandom >"$docs/Photos/IMG_2041.HEIC"
+  script="$here/drive-cloud.js"
+  "$repo/target/debug/rustash-fakecloud" >"$work/fakecloud.log" 2>&1 &
+  fake_pid=$!
+  for _ in $(seq 1 50); do grep -q '^FAKECLOUD ' "$work/fakecloud.log" && break; sleep 0.1; done
+  RUSTASH_TEST_CLOUD=$(grep '^FAKECLOUD ' "$work/fakecloud.log" | cut -d' ' -f2)
+  export RUSTASH_TEST_CLOUD RUSTASH_TEST_BROWSER=fetch RUSTASH_TEST_KEYRING_FILE="$work/test-keyring.json"
+  echo "fake cloud at $RUSTASH_TEST_CLOUD"
+fi
 
 # Hyprland's Lua API (0.56+). The window opens on a private headless output
 # so the real desktop is left alone; focus is handed back afterwards.
@@ -57,6 +80,7 @@ real_x=$(hyprctl monitors -j | python3 -c "import json,sys; print([m['x'] for m 
 real_w=$(hyprctl monitors -j | python3 -c "import json,sys; print(max(m['x']+m['width'] for m in json.load(sys.stdin)))")
 cleanup() {
   pkill -x rustash-gui >/dev/null 2>&1 || true
+  [ -n "${fake_pid:-}" ] && kill "$fake_pid" >/dev/null 2>&1 || true
   hyprctl eval 'hl.window_rule({ name = "rustash-shot", enabled = false })' >/dev/null 2>&1 || true
   hyprctl output remove "$mon" >/dev/null 2>&1 || true
   hyprctl eval "hl.dispatch(hl.dsp.focus({ monitor = \"$real_mon\" }))" >/dev/null 2>&1 || true
@@ -83,7 +107,7 @@ for c in json.load(sys.stdin):
 
 pass() { # $1 = light|dark
   local log="$work/gui-$1.log" js="$work/drive-$1.js"
-  { echo "const ENV = { pass: '$1', docs: '$docs', projects: '$projects', bulk: '$bulk', backup: '$work/backup' };"; cat "$here/drive.js"; } >"$js"
+  { echo "const ENV = { pass: '$1', docs: '$docs', projects: '$projects', bulk: '$bulk', backup: '$work/backup' };"; cat "$script"; } >"$js"
   : >"$log"
   RUSTASH_DEV_SCRIPT="$js" setsid "$gui" >"$log" 2>&1 </dev/null &
   place
@@ -142,5 +166,11 @@ cleanup_gui() {
 
 pass light
 pass dark
+if [ "$mode" = cloud ]; then
+  echo "--- CLI account status (same files, same fake cloud)"
+  "$cli" account status || true
+  "$cli" vault status || true
+  exit 0
+fi
 echo "--- CLI log"; cat "$work/cli.log" || true
 echo "--- backup tree"; (cd "$work/backup" && find . -maxdepth 3 | sort | head -50)
