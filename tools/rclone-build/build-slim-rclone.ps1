@@ -45,7 +45,8 @@ $src = Join-Path $repo "target\rclone-build\rclone-$tag"
 # Read HEAD from the clone's own .git only: "git -C" would walk up to the
 # Rustash repo if the clone is broken (e.g. a partial CI cache restore).
 function Get-SrcHead {
-    $h = & git --git-dir=(Join-Path $src '.git') rev-parse --verify --quiet HEAD 2>$null
+    $gitDir = '--git-dir=' + (Join-Path $src '.git')
+    $h = & git $gitDir rev-parse --verify --quiet HEAD 2>$null
     if ($LASTEXITCODE -eq 0 -and $h) { return "$h".Trim() }
     return $null
 }
