@@ -46,6 +46,9 @@ logs/
 rustash.local.toml
 credentials*.json
 client_secret*.json
+# Google Desktop OAuth client secret (embedded at build time, docs/oauth-runbook.md)
+/secrets/
+google-client-secret*
 
 # --- Editors / OS ---
 .idea/

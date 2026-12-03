@@ -548,7 +548,8 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 &matchers[si],
                 &opts,
                 &mut |s, t| {
-                    let a = exec::hash_file(&names::to_native(src_root, &s.rel), cancel).ok()?;
+                    let kind = caps.hash?;
+                    let a = exec::hash_file_kind(&names::to_native(src_root, &s.rel), kind, cancel).ok()?;
                     let c = b.hash(&t.rel, cancel).ok().flatten()?;
                     Some(a == c)
                 },
@@ -829,7 +830,11 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             JobStatus::Cancelled
         } else if let Some(f) = &res.fatal {
             rep.message = Some(f.clone());
-            JobStatus::Failed
+            if res.fatal_sign_in {
+                JobStatus::SignInNeeded
+            } else {
+                JobStatus::Failed
+            }
         } else if res.failed > 0 {
             JobStatus::Partial
         } else if tripped_job && !allow_deletes {

@@ -96,7 +96,79 @@ CREATE TABLE source_stats (
 );
 "#,
         ),
+        // Phase 2: cloud destinations (plan §7.5). Upload-session URLs are
+        // pre-authenticated: never logged, deleted on completion or expiry.
+        M::up(
+            r#"
+CREATE TABLE remote_dirs (
+  target_id TEXT NOT NULL,
+  rel_path  TEXT NOT NULL,
+  remote_id TEXT NOT NULL,
+  PRIMARY KEY (target_id, rel_path)
+) WITHOUT ROWID;
+CREATE TABLE upload_sessions (
+  target_id       TEXT NOT NULL,
+  rel_path        TEXT NOT NULL,
+  session_url     TEXT NOT NULL,
+  expires_at      INTEGER NOT NULL,
+  bytes_confirmed INTEGER NOT NULL,
+  src_size        INTEGER NOT NULL,
+  src_mtime_ns    INTEGER NOT NULL,
+  PRIMARY KEY (target_id, rel_path)
+);
+CREATE TABLE accounts (
+  provider     TEXT PRIMARY KEY,
+  account      TEXT NOT NULL,
+  display_name TEXT,
+  signed_in_at TEXT NOT NULL,
+  quota_used   INTEGER,
+  quota_total  INTEGER,
+  quota_at     TEXT,
+  needs_reauth INTEGER NOT NULL DEFAULT 0,
+  last_error   TEXT
+);
+"#,
+        ),
     ])
+}
+
+/// A resumable upload in progress (Graph upload session / Drive resumable session).
+#[derive(Clone, PartialEq, Eq)]
+pub struct UploadSession {
+    pub session_url: String,
+    /// Unix seconds.
+    pub expires_at: i64,
+    pub bytes_confirmed: u64,
+    pub src_size: u64,
+    pub src_mtime_ns: i64,
+}
+
+impl std::fmt::Debug for UploadSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The URL authorizes uploads by itself: never print it.
+        f.debug_struct("UploadSession")
+            .field("session_url", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .field("bytes_confirmed", &self.bytes_confirmed)
+            .field("src_size", &self.src_size)
+            .finish()
+    }
+}
+
+/// Non-secret account facts for status displays (tokens live in the vault).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRow {
+    pub provider: String,
+    pub account: String,
+    pub display_name: Option<String>,
+    pub signed_in_at: String,
+    pub quota_used: Option<u64>,
+    pub quota_total: Option<u64>,
+    pub quota_at: Option<String>,
+    /// The last refresh was rejected: sign in again.
+    pub needs_reauth: bool,
+    pub last_error: Option<String>,
 }
 
 /// Size of a source at its last scan (any run, dry runs included).
@@ -404,6 +476,176 @@ impl StateDb {
         Ok(())
     }
 
+    /// Cached folder id of a cloud target path (Google Drive).
+    pub fn remote_dir(&self, target_id: &str, rel: &str) -> SResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT remote_id FROM remote_dirs WHERE target_id = ?1 AND rel_path = ?2",
+                params![target_id, rel],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_remote_dir(&self, target_id: &str, rel: &str, remote_id: &str) -> SResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO remote_dirs (target_id, rel_path, remote_id) VALUES (?1, ?2, ?3)",
+            params![target_id, rel, remote_id],
+        )?;
+        Ok(())
+    }
+
+    /// Forget cached folder ids at and below `rel` (`""` = the whole target).
+    pub fn forget_remote_dirs(&self, target_id: &str, rel: &str) -> SResult<()> {
+        if rel.is_empty() {
+            self.conn
+                .execute("DELETE FROM remote_dirs WHERE target_id = ?1", [target_id])?;
+        } else {
+            let like = format!(
+                "{}/%",
+                rel.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+            );
+            self.conn.execute(
+                "DELETE FROM remote_dirs WHERE target_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\')",
+                params![target_id, rel, like],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upload_session(&self, target_id: &str, rel: &str) -> SResult<Option<UploadSession>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT session_url, expires_at, bytes_confirmed, src_size, src_mtime_ns
+                 FROM upload_sessions WHERE target_id = ?1 AND rel_path = ?2",
+                params![target_id, rel],
+                |r| {
+                    Ok(UploadSession {
+                        session_url: r.get(0)?,
+                        expires_at: r.get(1)?,
+                        bytes_confirmed: u(r.get(2)?),
+                        src_size: u(r.get(3)?),
+                        src_mtime_ns: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn put_upload_session(&self, target_id: &str, rel: &str, s: &UploadSession) -> SResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO upload_sessions
+             (target_id, rel_path, session_url, expires_at, bytes_confirmed, src_size, src_mtime_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                target_id,
+                rel,
+                s.session_url,
+                s.expires_at,
+                i(s.bytes_confirmed),
+                i(s.src_size),
+                s.src_mtime_ns
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_upload_session(&self, target_id: &str, rel: &str) -> SResult<()> {
+        self.conn.execute(
+            "DELETE FROM upload_sessions WHERE target_id = ?1 AND rel_path = ?2",
+            params![target_id, rel],
+        )?;
+        Ok(())
+    }
+
+    /// Drop sessions that expired before `now` (Unix seconds).
+    pub fn prune_upload_sessions(&self, now: i64) -> SResult<usize> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM upload_sessions WHERE expires_at < ?1", [now])?)
+    }
+
+    /// Number of stored upload sessions (all targets).
+    pub fn upload_session_count(&self) -> SResult<u64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM upload_sessions", [], |r| r.get(0))?;
+        Ok(u(n))
+    }
+
+    /// Account facts per provider (`gdrive`, `onedrive`).
+    pub fn accounts(&self) -> SResult<Vec<AccountRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT provider, account, display_name, signed_in_at, quota_used, quota_total, quota_at,
+                    needs_reauth, last_error FROM accounts ORDER BY provider",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(AccountRow {
+                provider: r.get(0)?,
+                account: r.get(1)?,
+                display_name: r.get(2)?,
+                signed_in_at: r.get(3)?,
+                quota_used: r.get::<_, Option<i64>>(4)?.map(u),
+                quota_total: r.get::<_, Option<i64>>(5)?.map(u),
+                quota_at: r.get(6)?,
+                needs_reauth: r.get::<_, i64>(7)? != 0,
+                last_error: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn account(&self, provider: &str) -> SResult<Option<AccountRow>> {
+        Ok(self.accounts()?.into_iter().find(|a| a.provider == provider))
+    }
+
+    /// Record a successful sign-in (clears any re-auth flag).
+    pub fn put_account(&self, a: &AccountRow) -> SResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO accounts
+             (provider, account, display_name, signed_in_at, quota_used, quota_total, quota_at, needs_reauth, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                a.provider,
+                a.account,
+                a.display_name,
+                a.signed_in_at,
+                a.quota_used.map(i),
+                a.quota_total.map(i),
+                a.quota_at,
+                i64::from(a.needs_reauth),
+                a.last_error
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Update the cached quota.
+    pub fn set_account_quota(&self, provider: &str, used: Option<u64>, total: Option<u64>) -> SResult<()> {
+        self.conn.execute(
+            "UPDATE accounts SET quota_used = ?2, quota_total = ?3, quota_at = ?4 WHERE provider = ?1",
+            params![provider, used.map(i), total.map(i), now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Flag (or clear) "sign in again" for a provider.
+    pub fn set_account_reauth(&self, provider: &str, needs: bool, error: Option<&str>) -> SResult<()> {
+        self.conn.execute(
+            "UPDATE accounts SET needs_reauth = ?2, last_error = ?3 WHERE provider = ?1",
+            params![provider, i64::from(needs), error],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_account(&self, provider: &str) -> SResult<()> {
+        self.conn
+            .execute("DELETE FROM accounts WHERE provider = ?1", [provider])?;
+        Ok(())
+    }
+
     /// Indexed files of a target, sorted by path.
     pub fn index_entries(&self, target_id: &str) -> SResult<Vec<IndexEntry>> {
         let mut st = self
@@ -535,6 +777,49 @@ impl StateDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_tables() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.set_remote_dir("t", "", "root-id").unwrap();
+        db.set_remote_dir("t", "a", "A").unwrap();
+        db.set_remote_dir("t", "a/b", "B").unwrap();
+        db.set_remote_dir("t", "a_c", "C").unwrap();
+        db.forget_remote_dirs("t", "a").unwrap();
+        assert_eq!(db.remote_dir("t", "a/b").unwrap(), None);
+        assert_eq!(db.remote_dir("t", "a_c").unwrap().as_deref(), Some("C"));
+        assert_eq!(db.remote_dir("t", "").unwrap().as_deref(), Some("root-id"));
+        db.forget_remote_dirs("t", "").unwrap();
+        assert_eq!(db.remote_dir("t", "a_c").unwrap(), None);
+
+        let s = UploadSession {
+            session_url: "https://upload.example/secret-session".into(),
+            expires_at: 100,
+            bytes_confirmed: 5,
+            src_size: 10,
+            src_mtime_ns: 7,
+        };
+        assert!(!format!("{s:?}").contains("secret-session"));
+        db.put_upload_session("t", "f", &s).unwrap();
+        assert_eq!(db.upload_session("t", "f").unwrap(), Some(s));
+        assert_eq!(db.prune_upload_sessions(50).unwrap(), 0);
+        assert_eq!(db.prune_upload_sessions(101).unwrap(), 1);
+        assert_eq!(db.upload_session_count().unwrap(), 0);
+
+        db.put_account(&AccountRow {
+            provider: "onedrive".into(),
+            account: "me@example.com".into(),
+            signed_in_at: now_rfc3339(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.set_account_quota("onedrive", Some(5), Some(10)).unwrap();
+        db.set_account_reauth("onedrive", true, Some("expired")).unwrap();
+        let a = db.account("onedrive").unwrap().unwrap();
+        assert!(a.needs_reauth && a.quota_total == Some(10));
+        db.delete_account("onedrive").unwrap();
+        assert!(db.accounts().unwrap().is_empty());
+    }
 
     #[test]
     fn source_stats_and_running_runs() {

@@ -37,6 +37,11 @@ pub fn state_db_path() -> Option<PathBuf> {
     data_dir().map(|d| d.join("state.db"))
 }
 
+/// `vault.bin` path (plan §8.3): next to the state DB.
+pub fn vault_path() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("vault.bin"))
+}
+
 /// Lock directory, shared by the CLI and the GUI: `$XDG_RUNTIME_DIR/rustash`
 /// on Linux (cleared at logout), else `<data dir>/locks`. With
 /// `RUSTASH_DATA_DIR` set, always `<data dir>/locks`.

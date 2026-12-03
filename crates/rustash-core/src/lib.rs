@@ -15,6 +15,7 @@ pub mod engine;
 pub mod exclude;
 pub mod exec;
 pub mod exit;
+pub mod hash;
 pub mod lock;
 pub mod model;
 pub mod names;

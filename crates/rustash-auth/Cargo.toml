@@ -8,6 +8,21 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.23"
+getrandom = "0.3"
+rustash-vault = { version = "0.1.0", path = "../rustash-vault" }
+secrecy = "0.10"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11"
+thiserror = "2"
+tracing = "0.1.44"
+ureq = { version = "3.5.2", features = ["json"] }
+url = "2.5.9"
+zeroize = "1"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

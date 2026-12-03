@@ -7,6 +7,7 @@ members = [
     "crates/rustash-vault",
     "crates/rustash-auth",
     "crates/rustash-cli",
+    "crates/rustash-fakecloud",
     "src-tauri",
     "spike/icloud/harness",
 ]

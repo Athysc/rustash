@@ -11,10 +11,10 @@ use serde::Serialize;
 
 /// Whether this build ships a backend for a kind.
 ///
-/// Phase 1 ships the local backend only. TODO(phase-2): OneDrive and Google
-/// Drive. TODO(phase-3): iCloud Drive (rclone sidecar).
+/// Phase 2 ships local folders, OneDrive and Google Drive.
+/// TODO(phase-3): iCloud Drive (rclone sidecar).
 pub fn build_supports(kind: TargetKind) -> bool {
-    matches!(kind, TargetKind::Local)
+    matches!(kind, TargetKind::Local | TargetKind::Gdrive | TargetKind::Onedrive)
 }
 
 /// Phase that delivers a backend kind (for messages).
@@ -145,7 +145,8 @@ mod tests {
     fn registry_combines_switches_and_build_support() {
         let c = parse_str(include_str!("../fixtures/plan_sample_config.toml")).unwrap();
         let r = Registry::new(&c);
-        assert_eq!(r.offered_kinds(), [TargetKind::Local]);
+        // The sample enables iCloud and Google Drive and disables OneDrive.
+        assert_eq!(r.offered_kinds(), [TargetKind::Local, TargetKind::Gdrive]);
         let t = &c.sources[0].targets;
         assert_eq!(r.availability(&t[0]), Availability::Runnable);
         assert_eq!(r.availability(&t[1]), Availability::NotInThisBuild { phase: 3 });

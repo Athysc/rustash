@@ -48,10 +48,20 @@ pub struct ExecResult {
     pub not_synced: HashSet<String>,
     /// A problem that stopped the job (target unavailable, disk full, ...).
     pub fatal: Option<String>,
+    /// The fatal problem was an expired / revoked sign-in (exit 3).
+    pub fatal_sign_in: bool,
     pub cancelled: bool,
 }
 
 impl ExecResult {
+    /// Record a fatal error (the first one wins).
+    fn set_fatal(&mut self, e: &BackendError) {
+        if self.fatal.is_none() {
+            self.fatal = Some(e.to_string());
+            self.fatal_sign_in = matches!(e, BackendError::SignInNeeded(_));
+        }
+    }
+
     fn issue(
         &mut self,
         ui: &dyn RunUi,
@@ -163,7 +173,7 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
                         r.failed += 1;
                         r.not_synced.insert(to.clone());
                         if is_fatal(&e) {
-                            r.fatal = Some(e.to_string());
+                            r.set_fatal(&e);
                         }
                         r.issue(ui, ctx, "error", "rename_failed", Some(to), e.to_string());
                     }
@@ -197,7 +207,7 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
                         blocked.push(path.clone());
                         r.failed += 1;
                         if is_fatal(&e) {
-                            r.fatal = Some(e.to_string());
+                            r.set_fatal(&e);
                         }
                         r.issue(ui, ctx, "error", "trash_failed", Some(path), e.to_string());
                     }
@@ -214,7 +224,7 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
                     blocked.push(path.clone());
                     r.not_synced.insert(path.clone());
                     if is_fatal(&e) {
-                        r.fatal = Some(e.to_string());
+                        r.set_fatal(&e);
                     }
                     r.issue(ui, ctx, "error", "mkdir_failed", Some(path), e.to_string());
                 }
@@ -328,7 +338,7 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
                 let fatal = is_fatal(&e);
                 r.issue(ui, ctx, "error", "trash_failed", Some(path), e.to_string());
                 if fatal {
-                    r.fatal = Some(e.to_string());
+                    r.set_fatal(&e);
                     break;
                 }
             }
@@ -379,8 +389,8 @@ fn transfer_one(
         }
         g.failed += 1;
         g.not_synced.insert(path.clone());
-        if is_fatal(e) && g.fatal.is_none() {
-            g.fatal = Some(e.to_string());
+        if is_fatal(e) {
+            g.set_fatal(e);
         }
         let msg = e.to_string();
         g.issue(ui, ctx, "error", kind, Some(&path), msg);
@@ -489,10 +499,16 @@ fn transfer_one(
 
 /// BLAKE3 of a local file (hex), for `checksum` comparisons.
 pub fn hash_file(path: &Path, cancel: &Cancel) -> Result<String, BackendError> {
+    hash_file_kind(path, crate::backend::HashKind::Blake3, cancel)
+}
+
+/// Hash of a local file in the form a destination reports it
+/// ([`crate::hash::Hasher::finish`]): BLAKE3 hex, MD5 hex, QuickXorHash base64.
+pub fn hash_file_kind(path: &Path, kind: crate::backend::HashKind, cancel: &Cancel) -> Result<String, BackendError> {
     use std::io::Read;
     let open = |e| BackendError::io("read", path.display().to_string(), e);
     let mut f = std::fs::File::open(path).map_err(open)?;
-    let mut h = blake3::Hasher::new();
+    let mut h = crate::hash::Hasher::new(kind);
     let mut buf = vec![0u8; 1 << 20];
     loop {
         if cancel.is_cancelled() {
@@ -504,5 +520,5 @@ pub fn hash_file(path: &Path, cancel: &Cancel) -> Result<String, BackendError> {
         }
         h.update(&buf[..n]);
     }
-    Ok(h.finalize().to_hex().to_string())
+    Ok(h.finish())
 }
