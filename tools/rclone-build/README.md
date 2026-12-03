@@ -8,6 +8,7 @@ Drive (plan §9.4). This folder pins the upstream release and builds it.
 | `rclone-pin.env` | `RCLONE_TAG` + `RCLONE_COMMIT`. The scripts refuse to build if the tag no longer points at that commit |
 | `slim/main.go` | Replacement `main` that imports only `backend/local`, `backend/iclouddrive` and the `rcd`, `config`, `version` commands |
 | `build-slim-rclone.sh` / `.ps1` | Clone the pinned tag into `target/rclone-build/`, copy `slim/main.go` in as `./rustash/slim`, `go build` it |
+| `stage-sidecar.sh` / `.ps1` | Copy the build to `src-tauri/binaries/rustash-rclone-<rust-target-triple>[.exe]` (Tauri `externalBin`) and write rclone's licence + `rclone-THIRD-PARTY-NOTICES.txt` (go-licenses) to `src-tauri/binaries/licenses/` |
 
 ## How the trimming works
 
@@ -39,4 +40,37 @@ Output: `target/rclone-slim/rustash-rclone-<goos>-<goarch>[.exe]`.
 2. Update both lines in `rclone-pin.env`. Check `go.mod`'s `go` line against `mise.toml`.
 3. Build, run `cargo run -p rustash-icloud-spike -- selftest`, and the live `run` before releasing.
 
-TODO(phase-3): Tauri `externalBin` naming (`rustash-rclone-<target-triple>`), THIRD-PARTY-NOTICES from `go-licenses`.
+## Where Rustash finds it
+
+`rustash-rclone` crate, `locate.rs`, in order: `RUSTASH_RCLONE` (authoritative
+when set), `rustash-rclone[.exe]` next to the running executable (installed
+app: Tauri puts the `externalBin` there without the triple suffix; CLI
+installs put it next to `rustash`), `../lib/rustash/`, then
+`target/rclone-slim/rustash-rclone-<os>-<arch>` above the executable (dev
+builds). `rustash doctor` prints which one is used.
+
+## App bundle
+
+```sh
+tools/rclone-build/build-slim-rclone.sh
+go install github.com/google/go-licenses/v2@latest
+tools/rclone-build/stage-sidecar.sh
+npx tauri build --config src-tauri/tauri.bundle.conf.json            # or --bundles deb / nsis
+```
+
+The sidecar is wired in by the separate `src-tauri/tauri.bundle.conf.json`
+(not `tauri.conf.json`), so `cargo build` and `tauri dev` keep working
+without a staged binary. The bundle carries `licenses/rclone-COPYING.txt`,
+`licenses/rclone-THIRD-PARTY-NOTICES.txt` (every Go module linked into the
+slim build plus the Go runtime) and Rustash's own licences.
+`.github/workflows/rclone-sidecar.yml` builds, stages, bundles (deb on Linux,
+NSIS on Windows) and checks the sidecar is inside; `ci.yml` builds the sidecar
+and runs the sidecar tests with `RUSTASH_REQUIRE_RCLONE=1`.
+
+## Tests
+
+`crates/rustash-rclone/tests/sidecar.rs`, `crates/rustash-backends/tests/icloud.rs`
+and `crates/rustash-cli/tests/icloud.rs` use the built binary (local backend
+standing in for iCloud; the Apple side of sign-in is played by
+`rustash-fakecloud icloud`). They skip when it is missing unless
+`RUSTASH_REQUIRE_RCLONE=1`.

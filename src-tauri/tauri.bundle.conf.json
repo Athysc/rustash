@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "externalBin": ["binaries/rustash-rclone"],
+    "resources": {
+      "binaries/licenses/rclone-COPYING.txt": "licenses/rclone-COPYING.txt",
+      "binaries/licenses/rclone-THIRD-PARTY-NOTICES.txt": "licenses/rclone-THIRD-PARTY-NOTICES.txt",
+      "../LICENSE-MIT": "licenses/LICENSE-MIT",
+      "../LICENSE-APACHE": "licenses/LICENSE-APACHE"
+    }
+  }
+}

@@ -64,3 +64,6 @@ desktop.ini
 # --- Python (design/logo/build.py) ---
 __pycache__/
 *.pyc
+
+# --- rclone sidecar staged for the Tauri bundle (tools/rclone-build/stage-sidecar.sh) ---
+src-tauri/binaries/

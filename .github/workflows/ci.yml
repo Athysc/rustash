@@ -43,6 +43,31 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The slim rclone sidecar (iCloud) is built after the Rust cache is
+      # restored (the cache replaces target/). Sidecar tests then run against
+      # it and fail instead of skipping when it is missing.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27"
+          cache: false
+
+      - name: Cache rclone source and Go modules (keyed by pinned tag)
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/rclone-build
+            ~/go/pkg/mod
+          key: rclone-${{ runner.os }}-${{ hashFiles('tools/rclone-build/rclone-pin.env', 'tools/rclone-build/slim/main.go') }}
+
+      - name: Build slim rclone sidecar (Linux)
+        if: runner.os == 'Linux'
+        run: tools/rclone-build/build-slim-rclone.sh
+
+      - name: Build slim rclone sidecar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/rclone-build/build-slim-rclone.ps1
+
       - uses: actions/setup-node@v6
         with:
           node-version: 26
@@ -58,6 +83,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
+        env:
+          RUSTASH_REQUIRE_RCLONE: "1"
       - run: cargo build --workspace --locked
       # TODO(phase-1): cargo deny check (licences + RustSec).
 
