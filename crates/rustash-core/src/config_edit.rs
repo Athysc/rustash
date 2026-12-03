@@ -218,6 +218,56 @@ impl ConfigDocument {
         Ok(id)
     }
 
+    /// Insert or update a whole source (the GUI's source editor). The source
+    /// is matched by id; a new id (or an empty one) appends it. Scalar keys
+    /// keep their comments; `exclude` and `targets` are rewritten. A
+    /// reserved `safety` table is left alone. Returns the source id.
+    pub fn put_source(&mut self, src: &config::Source) -> Result<String, EditError> {
+        let mut src = src.clone();
+        if src.id.trim().is_empty() {
+            src.id = new_id("src");
+        }
+        for t in &mut src.targets {
+            if t.id.trim().is_empty() {
+                t.id = new_id("tgt");
+            }
+        }
+        let path = src
+            .path
+            .to_str()
+            .ok_or_else(|| EditError::Other("path is not valid UTF-8".into()))?
+            .to_owned();
+        let exclude = serialize_table(&src.exclude)?;
+        let mut targets = ArrayOfTables::new();
+        for t in &src.targets {
+            targets.push(serialize_table(t)?);
+        }
+        let sources = self.sources_mut();
+        let idx = sources
+            .iter()
+            .position(|t| t.get("id").and_then(Item::as_str) == Some(src.id.as_str()));
+        let table = match idx {
+            Some(i) => sources.get_mut(i).expect("index from position"),
+            None => {
+                let mut t = Table::new();
+                t["id"] = value(src.id.as_str());
+                sources.push(t);
+                let n = sources.len() - 1;
+                sources.get_mut(n).expect("just pushed")
+            }
+        };
+        set_keep_decor(&mut table["name"], src.name.as_str().into());
+        set_keep_decor(&mut table["path"], path.as_str().into());
+        set_keep_decor(&mut table["include_in_run_all"], src.include_in_run_all.into());
+        if exclude.is_empty() {
+            table.remove("exclude");
+        } else {
+            table.insert("exclude", Item::Table(exclude));
+        }
+        table.insert("targets", Item::ArrayOfTables(targets));
+        Ok(src.id)
+    }
+
     /// Remove a source (and its targets) from the config. Nothing at the
     /// targets is touched.
     pub fn remove_source(&mut self, source: &str) -> Result<(), EditError> {
@@ -310,6 +360,15 @@ impl ConfigDocument {
     }
 }
 
+/// Serialise a value with the config's serde schema into a `toml_edit` table.
+fn serialize_table<T: serde::Serialize>(v: &T) -> Result<Table, EditError> {
+    let text = toml::to_string(v).map_err(|e| EditError::Other(e.to_string()))?;
+    let doc = text
+        .parse::<DocumentMut>()
+        .map_err(|e| EditError::Other(e.to_string()))?;
+    Ok(doc.as_table().clone())
+}
+
 /// Replace a value but keep its surrounding whitespace and trailing comment.
 fn set_keep_decor(item: &mut Item, mut v: toml_edit::Value) {
     if let Some(old) = item.as_value() {
@@ -352,6 +411,53 @@ mod tests {
 
     #[cfg(unix)]
     const PLAN_SAMPLE: &str = include_str!("../fixtures/plan_sample_config.toml");
+
+    #[test]
+    fn put_source_inserts_updates_and_keeps_comments() {
+        let mut d = ConfigDocument::starter();
+        let mut src = config::Source {
+            id: String::new(),
+            name: "Docs".into(),
+            path: std::env::temp_dir().join("rustash-put-src"),
+            include_in_run_all: true,
+            exclude: config::Exclude {
+                folders: vec!["node_modules".into()],
+                extensions: vec!["iso".into()],
+                max_file_size: Some(bytesize::ByteSize::gib(2)),
+                exclude_hidden: Some(true),
+                ..Default::default()
+            },
+            targets: vec![config::Target {
+                id: String::new(),
+                kind: TargetKind::Local,
+                path: std::env::temp_dir().join("rustash-put-dst").display().to_string(),
+            }],
+            safety: None,
+        };
+        let id = d.put_source(&src).unwrap();
+        let c = d.to_config().unwrap();
+        assert_eq!(c.sources.len(), 1);
+        let got = &c.sources[0];
+        assert_eq!(got.id, id);
+        assert_eq!(got.exclude, src.exclude);
+        assert!(got.targets[0].id.starts_with("tgt_"));
+
+        // Hand comment on name survives an update.
+        let text = d.text().replace("name = \"Docs\"", "name = \"Docs\" # mine");
+        let mut d = ConfigDocument::parse(&text).unwrap();
+        src.id = id.clone();
+        src.name = "Documents".into();
+        src.include_in_run_all = false;
+        src.exclude = config::Exclude::default();
+        src.targets = got.targets.clone();
+        d.put_source(&src).unwrap();
+        assert!(d.text().contains("name = \"Documents\" # mine"), "{}", d.text());
+        let c = d.to_config().unwrap();
+        assert_eq!(c.sources.len(), 1);
+        assert!(!c.sources[0].include_in_run_all);
+        assert_eq!(c.sources[0].exclude, config::Exclude::default());
+        assert_eq!(c.sources[0].targets, got.targets);
+    }
 
     #[test]
     fn starter_is_valid() {

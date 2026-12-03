@@ -32,8 +32,9 @@ pub const HISTORY_RETENTION: u32 = 200;
 pub const MAX_EVENTS_PER_RUN: u32 = 2000;
 
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(
-        r#"
+    Migrations::new(vec![
+        M::up(
+            r#"
 CREATE TABLE runs (
   id                INTEGER PRIMARY KEY,
   trigger           TEXT NOT NULL CHECK (trigger IN ('gui','cli')),
@@ -82,7 +83,30 @@ CREATE TABLE file_index (
   PRIMARY KEY (target_id, rel_path)
 ) WITHOUT ROWID;
 "#,
-    )])
+        ),
+        // Phase 1b: last scan size per source, for the GUI dashboard.
+        M::up(
+            r#"
+CREATE TABLE source_stats (
+  source_id  TEXT PRIMARY KEY,
+  files      INTEGER NOT NULL,
+  bytes      INTEGER NOT NULL,
+  excluded   INTEGER NOT NULL DEFAULT 0,
+  scanned_at TEXT NOT NULL
+);
+"#,
+        ),
+    ])
+}
+
+/// Size of a source at its last scan (any run, dry runs included).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceStats {
+    pub source_id: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub excluded: u64,
+    pub scanned_at: String,
 }
 
 /// Current time as RFC 3339 UTC (seconds).
@@ -308,6 +332,50 @@ impl StateDb {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Remember the size of a source after a scan.
+    pub fn record_source_stats(&self, source_id: &str, files: u64, bytes: u64, excluded: u64) -> SResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO source_stats (source_id, files, bytes, excluded, scanned_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![source_id, i(files), i(bytes), i(excluded), now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Last known size of every scanned source.
+    pub fn source_stats(&self) -> SResult<Vec<SourceStats>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT source_id, files, bytes, excluded, scanned_at FROM source_stats ORDER BY source_id")?;
+        let rows = st.query_map([], |r| {
+            Ok(SourceStats {
+                source_id: r.get(0)?,
+                files: u(r.get(1)?),
+                bytes: u(r.get(2)?),
+                excluded: u(r.get(3)?),
+                scanned_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Runs still marked `running` (possibly by another process), newest first.
+    pub fn running_runs(&self) -> SResult<Vec<RunRow>> {
+        let ids: Vec<i64> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT id FROM runs WHERE status = 'running' ORDER BY id DESC")?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(r) = self.run(id)? {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
     /// Number of files Rustash recorded at a target.
     pub fn index_count(&self, target_id: &str) -> SResult<u64> {
         let n: i64 = self.conn.query_row(
@@ -467,6 +535,20 @@ impl StateDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_stats_and_running_runs() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.record_source_stats("src_a", 10, 1000, 2).unwrap();
+        db.record_source_stats("src_a", 12, 1200, 3).unwrap();
+        let s = db.source_stats().unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].files, s[0].bytes, s[0].excluded), (12, 1200, 3));
+        let id = db.begin_run("cli", "run_all", false).unwrap();
+        assert_eq!(db.running_runs().unwrap()[0].id, id);
+        db.finish_run(id, "ok", 0).unwrap();
+        assert!(db.running_runs().unwrap().is_empty());
+    }
 
     fn job(src: &str, tgt: &str, status: &str) -> JobRow {
         JobRow {

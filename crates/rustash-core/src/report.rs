@@ -342,6 +342,11 @@ pub trait RunUi: Sync {
     /// Ask the single per-run deletion question. Return `None` when nobody
     /// can be asked (non-interactive), which counts as "no".
     fn confirm_deletions(&self, jobs: &[TrippedJob]) -> Option<bool>;
+
+    /// The full plan of a job, right after its `JobPlanned` event. The GUI
+    /// uses it to show sample paths in the dry-run preview and the deletion
+    /// dialog; the default ignores it.
+    fn job_plan(&self, _job: usize, _plan: &crate::plan::Plan) {}
 }
 
 /// A UI that ignores events and never confirms (tests, GUI watchers).

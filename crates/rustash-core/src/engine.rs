@@ -393,6 +393,9 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             psources.push(ps);
             continue;
         };
+        if let Err(e) = state.record_source_stats(&src.id, scan.files, scan.bytes, scan.excluded_count) {
+            tracing::warn!("cannot record source size: {e}");
+        }
         ui.event(&Event::SourceScanned {
             source: src.name.clone(),
             path: src.path.display().to_string(),
@@ -622,15 +625,18 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 status: *status,
                 reason: reason.clone(),
             }),
-            None => ui.event(&Event::JobPlanned {
-                job: j.job,
-                source: src.name.clone(),
-                target: j.target.id.clone(),
-                kind: j.target.kind,
-                location: j.location.clone(),
-                stats: j.plan.stats,
-                tripped: j.trip.clone(),
-            }),
+            None => {
+                ui.event(&Event::JobPlanned {
+                    job: j.job,
+                    source: src.name.clone(),
+                    target: j.target.id.clone(),
+                    kind: j.target.kind,
+                    location: j.location.clone(),
+                    stats: j.plan.stats,
+                    tripped: j.trip.clone(),
+                });
+                ui.job_plan(j.job, &j.plan);
+            }
         }
     }
 
