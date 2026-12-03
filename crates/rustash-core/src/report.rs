@@ -313,6 +313,15 @@ pub enum Event {
         files_done: u64,
         bytes_done: u64,
     },
+    /// Trash moves (or deletions) begin; on slow destinations (iCloud:
+    /// ≈10 s per move) front-ends show this phase separately.
+    TrashStarted {
+        job: usize,
+        /// Planned moves (a whole deleted folder is one move).
+        items: u64,
+        /// Files they contain.
+        files: u64,
+    },
     FileDone {
         job: usize,
         /// `copy`, `update`, `set_meta`, `symlink`, `mkdir`, `rename`, `trash`, `delete`.

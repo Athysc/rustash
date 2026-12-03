@@ -9,6 +9,7 @@
 pub mod accounts;
 pub mod gdrive;
 pub mod http;
+pub mod icloud;
 pub mod onedrive;
 
 use http::{Api, RetryPolicy};
@@ -98,6 +99,8 @@ pub struct CloudOptions {
     pub tuning: Tuning,
     /// Ask for the recovery passphrase interactively (CLI on a terminal).
     pub prompt: Option<PassphrasePrompt>,
+    /// iCloud Drive through the rclone sidecar.
+    pub icloud: icloud::ICloudOptions,
 }
 
 /// Interactive passphrase prompt: question → answer (`None` = give up).
@@ -106,7 +109,9 @@ pub type PassphrasePrompt = Arc<dyn Fn(&str) -> Option<SecretString> + Send + Sy
 impl CloudOptions {
     /// The app's standard locations (`RUSTASH_DATA_DIR` aware) and key store.
     pub fn standard(config: &rustash_core::Config) -> Option<Self> {
+        let data_dir = rustash_core::paths::data_dir()?;
         Some(Self {
+            icloud: icloud::ICloudOptions::standard(&data_dir),
             vault_path: rustash_core::paths::vault_path()?,
             state_db: rustash_core::paths::state_db_path()?,
             keystore: Arc::from(rustash_vault::keystore::default_store()),
@@ -128,6 +133,8 @@ pub struct Cloud {
     /// A passphrase typed in the GUI's unlock dialog.
     given: Mutex<Option<SecretString>>,
     tokens: Mutex<HashMap<Provider, Arc<TokenSource>>>,
+    /// The shared rclone sidecar for iCloud targets.
+    icloud: icloud::Runtime,
 }
 
 impl std::fmt::Debug for Cloud {
@@ -145,6 +152,7 @@ impl Cloud {
             vault: Mutex::new(None),
             given: Mutex::new(None),
             tokens: Mutex::new(HashMap::new()),
+            icloud: icloud::Runtime::default(),
         })
     }
 

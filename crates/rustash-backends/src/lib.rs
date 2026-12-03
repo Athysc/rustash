@@ -3,8 +3,8 @@
 //! - [`local`]: local and mounted folders (Phase 1).
 //! - [`cloud::onedrive`]: Microsoft Graph, app folder, upload sessions, quickXorHash.
 //! - [`cloud::gdrive`]: Drive API v3, `drive.file`, resumable uploads, md5.
-//! - `icloud`: iCloud Drive through the rclone sidecar (`rustash-rclone`),
-//!   with [`rustash_core::backend::Capabilities::icloud`]. TODO(phase-3)
+//! - [`cloud::icloud`]: iCloud Drive through the slim rclone sidecar
+//!   (`rustash-rclone`), with [`rustash_core::backend::Capabilities::icloud`].
 
 pub mod cloud;
 pub mod local;
@@ -12,7 +12,6 @@ pub mod local;
 use rustash_core::backend::Backend;
 use rustash_core::config::Target;
 use rustash_core::model::TargetKind;
-use rustash_core::providers::delivered_in_phase;
 
 pub use cloud::{Cloud, CloudOptions};
 pub use local::LocalBackend;
@@ -31,14 +30,10 @@ pub fn open_with(target: &Target, cloud: Option<&Arc<Cloud>>) -> Result<Box<dyn 
         (TargetKind::Local, _) => Ok(Box::new(LocalBackend::new(&target.path))),
         (TargetKind::Onedrive, Some(c)) => Ok(Box::new(cloud::onedrive::OneDriveBackend::new(target, c.clone()))),
         (TargetKind::Gdrive, Some(c)) => Ok(Box::new(cloud::gdrive::GDriveBackend::new(target, c.clone()))),
-        (TargetKind::Onedrive | TargetKind::Gdrive, None) => Err(format!(
+        (TargetKind::Icloud, Some(c)) => Ok(Box::new(cloud::icloud::ICloudBackend::new(target, c.clone()))),
+        (TargetKind::Onedrive | TargetKind::Gdrive | TargetKind::Icloud, None) => Err(format!(
             "{} needs the cloud context (internal error)",
             target.kind.display_name()
-        )),
-        (kind, _) => Err(format!(
-            "{} targets are not supported yet (planned for Phase {})",
-            kind.display_name(),
-            delivered_in_phase(kind)
         )),
     }
 }

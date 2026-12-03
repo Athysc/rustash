@@ -10,6 +10,7 @@
 use crate::service::{Ctx, GResult, GuiError};
 use rustash_auth::{AuthError, BrowserSignIn, Provider};
 use rustash_backends::Cloud;
+use rustash_backends::cloud::icloud::ICloudOptions;
 use rustash_backends::cloud::{CloudOptions, Tuning, accounts, kind_of, provider_of};
 use rustash_core::cancel::Cancel;
 use rustash_core::config::Config;
@@ -44,6 +45,7 @@ pub fn cloud_for(ctx: &Ctx, config: Option<&Config>) -> Arc<Cloud> {
         fake_base: None,
         tuning: Tuning::default(),
         prompt: None,
+        icloud: ICloudOptions::standard(&ctx.data_dir()),
     })
 }
 
@@ -348,6 +350,7 @@ mod tests {
             fake_base: Some(fake.base().to_owned()),
             tuning: Tuning::for_tests(),
             prompt: None,
+            icloud: ICloudOptions::standard(&ctx.data_dir()),
         })
     }
 

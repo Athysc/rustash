@@ -23,6 +23,8 @@
 //! upload chunks (half stored, then an error), expired access tokens and
 //! revoked refresh tokens.
 
+pub mod icloud;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rustash_core::backend::HashKind;

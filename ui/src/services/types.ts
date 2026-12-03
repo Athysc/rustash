@@ -293,6 +293,7 @@ export type EngineEvent =
   | { event: "confirmation_required"; jobs: TrippedJob[] }
   | { event: "confirmation_answered"; confirmed: boolean; how: string }
   | { event: "job_started"; job: number; files: number; bytes: number }
+  | { event: "trash_started"; job: number; items: number; files: number }
   | ({ event: "warning"; job?: number; source: string } & Issue)
   | ({ event: "target_done" } & JobReport)
   | { event: "run_finished"; exit_code: number; summary: RunReport["summary"] };

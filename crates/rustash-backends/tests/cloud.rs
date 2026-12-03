@@ -84,6 +84,7 @@ impl Fx {
             fake_base: Some(fake.base().to_owned()),
             tuning: Tuning::for_tests(),
             prompt: None,
+            icloud: rustash_backends::cloud::icloud::ICloudOptions::standard(&root.join("data")),
         });
         Self {
             db: StateDb::open(&state_db).unwrap(),

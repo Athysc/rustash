@@ -75,6 +75,11 @@ impl Ctx {
     }
 
     /// `vault.bin`, next to the state DB.
+    /// The data directory (state DB, vault, private rclone folder).
+    pub fn data_dir(&self) -> PathBuf {
+        self.state_db.parent().map(PathBuf::from).unwrap_or_default()
+    }
+
     pub fn vault_path(&self) -> PathBuf {
         self.state_db.with_file_name("vault.bin")
     }
@@ -243,11 +248,11 @@ pub fn set_setting(ctx: &Ctx, key: &str, value: &serde_json::Value) -> GResult<(
 
 /// Create or update a source from the editor. Returns its id.
 ///
-/// Cloud destinations of this build (Google Drive, OneDrive) are accepted;
+/// Cloud destinations of this build (iCloud Drive, Google Drive, OneDrive) are accepted;
 /// whether the account is signed in is checked at run time (exit 3 /
 /// "Sign in needed"), so a config can be prepared before signing in.
-/// iCloud destinations that already exist in the file are kept unchanged,
-/// but new ones are refused until Phase 3.
+/// Kinds a build does not ship are kept when already in the file, but
+/// new ones are refused.
 pub fn save_source(ctx: &Ctx, input: &SourceInput) -> GResult<String> {
     let cfg = ctx.config()?;
     let existing = cfg.sources.iter().find(|s| !input.id.is_empty() && s.id == input.id);
@@ -626,28 +631,26 @@ pub mod tests {
                 .contains("at least one destination")
         );
 
-        // New iCloud destinations are refused until Phase 3.
+        // Google Drive, OneDrive and (Phase 3) iCloud destinations are accepted.
         input.targets.push(TargetDto {
-            id: String::new(),
-            kind: TargetKind::Icloud,
-            path: "Backups/A".into(),
-        });
-        assert!(save_source(&c, &input).unwrap_err().0.contains("Phase 3"));
-        // Google Drive and OneDrive destinations are accepted.
-        input.targets[0] = TargetDto {
             id: String::new(),
             kind: TargetKind::Gdrive,
             path: "Rustash/A".into(),
-        };
+        });
         input.targets.push(TargetDto {
             id: String::new(),
             kind: TargetKind::Onedrive,
             path: "A".into(),
         });
+        input.targets.push(TargetDto {
+            id: String::new(),
+            kind: TargetKind::Icloud,
+            path: "Backups/A".into(),
+        });
         let id = save_source(&c, &input).unwrap();
         let cfg = c.config().unwrap();
         let kinds: Vec<_> = cfg.find_source(&id).unwrap().targets.iter().map(|t| t.kind).collect();
-        assert_eq!(kinds, [TargetKind::Gdrive, TargetKind::Onedrive]);
+        assert_eq!(kinds, [TargetKind::Gdrive, TargetKind::Onedrive, TargetKind::Icloud]);
 
         // Target inside the source: the core validation message comes through.
         let mut inside = local_source("B", &src, &src.join("backup"));

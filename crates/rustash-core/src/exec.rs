@@ -4,6 +4,15 @@
 //! changes, to trash) → folders → file transfers in parallel (bounded by
 //! `concurrency`) → trash moves last, only if nothing fatal happened, each
 //! re-checked against the source first.
+//!
+//! Destinations with slow metadata operations ([`Capabilities::slow_metadata`],
+//! iCloud: mkdir/move ≈10 s each) get two optimisations: the folder tree is
+//! created once, **level by level in parallel** (siblings at the same depth
+//! are independent; parents always exist first, so no duplicate folders),
+//! and trash moves run **in parallel** after their trash folders were
+//! created. Elsewhere both stay sequential.
+//!
+//! [`Capabilities::slow_metadata`]: crate::backend::Capabilities::slow_metadata
 
 use crate::backend::{Backend, BackendError, Meta};
 use crate::cancel::Cancel;
@@ -144,6 +153,11 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
         DeletionMode::Trash => "trash",
     };
 
+    let slow = b.capabilities().slow_metadata;
+    let workers_for = |n: usize| ctx.concurrency.clamp(1, 64).min(n.max(1));
+    // Slow destinations: folders are created afterwards, level by level.
+    let mut deferred_dirs: Vec<&str> = Vec::new();
+
     // 1–3: sequential metadata operations.
     for op in &plan.ops {
         if ctx.cancel.is_cancelled() {
@@ -219,6 +233,10 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
                     r.not_synced.insert(path.clone());
                     continue;
                 }
+                if slow {
+                    deferred_dirs.push(path);
+                    continue;
+                }
                 if let Err(e) = b.mkdir_all(path) {
                     r.failed += 1;
                     blocked.push(path.clone());
@@ -231,6 +249,10 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
             }
             _ => {}
         }
+    }
+
+    if !deferred_dirs.is_empty() && r.fatal.is_none() {
+        mkdir_levels(&deferred_dirs, ctx, workers_for, &mut r, &mut blocked);
     }
 
     // 4: parallel transfers.
@@ -304,47 +326,154 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
         r.skipped += trash_ops.len() as u64;
         return r;
     }
-    for op in trash_ops {
-        if ctx.cancel.is_cancelled() {
-            r.cancelled = true;
-            break;
-        }
-        let Op::Trash { path, files, .. } = op else { continue };
-        // Re-check: the source may have gained this path during a long run.
-        if std::fs::symlink_metadata(names::to_native(ctx.source_root, path)).is_ok() {
-            r.skipped += 1;
-            r.issue(
-                ui,
-                ctx,
-                "warn",
-                "appeared_in_source",
-                Some(path),
-                "not trashed: it appeared in the source during the run".into(),
-            );
-            continue;
-        }
-        match delete(path) {
-            Ok(()) => {
-                r.trashed_files += files;
-                ui.event(&Event::FileDone {
-                    job: ctx.job,
-                    action: delete_action,
-                    path: path.clone(),
-                    bytes: 0,
-                });
-            }
-            Err(e) => {
-                r.failed += 1;
-                let fatal = is_fatal(&e);
-                r.issue(ui, ctx, "error", "trash_failed", Some(path), e.to_string());
-                if fatal {
+    let files: u64 = trash_ops
+        .iter()
+        .map(|o| if let Op::Trash { files, .. } = o { *files } else { 0 })
+        .sum();
+    ui.event(&Event::TrashStarted {
+        job: ctx.job,
+        items: trash_ops.len() as u64,
+        files,
+    });
+    // Create the trash folders first (sequentially: concurrent creation of
+    // the same folder can duplicate it on some clouds), then move.
+    if ctx.deletion_mode == DeletionMode::Trash {
+        let mut parents: Vec<String> = trash_ops
+            .iter()
+            .map(|o| names::parent(&trash::trash_path(ctx.trash_batch, o.path())).to_owned())
+            .collect();
+        parents.sort_by_key(|p| (names::depth(p), p.clone()));
+        parents.dedup();
+        for p in &parents {
+            if let Err(e) = b.mkdir_all(p) {
+                r.issue(ui, ctx, "error", "trash_failed", Some(p), e.to_string());
+                if is_fatal(&e) {
                     r.set_fatal(&e);
-                    break;
                 }
+                return r;
             }
         }
     }
+    let move_one = |path: &str| -> Result<(), BackendError> {
+        match ctx.deletion_mode {
+            DeletionMode::Permanent => b.remove_all(path),
+            DeletionMode::Trash => b.rename(path, &trash::trash_path(ctx.trash_batch, path)),
+        }
+    };
+    let workers = if slow { workers_for(trash_ops.len()) } else { 1 };
+    let next = AtomicUsize::new(0);
+    let shared = Mutex::new(std::mem::take(&mut r));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(Op::Trash { path, files, .. }) = trash_ops.get(i).copied() else {
+                        break;
+                    };
+                    let lock = || shared.lock().unwrap_or_else(|p| p.into_inner());
+                    if ctx.cancel.is_cancelled() {
+                        lock().cancelled = true;
+                        break;
+                    }
+                    if lock().fatal.is_some() {
+                        break;
+                    }
+                    // Re-check: the source may have gained this path during a long run.
+                    if std::fs::symlink_metadata(names::to_native(ctx.source_root, path)).is_ok() {
+                        let mut g = lock();
+                        g.skipped += 1;
+                        g.issue(
+                            ui,
+                            ctx,
+                            "warn",
+                            "appeared_in_source",
+                            Some(path),
+                            "not trashed: it appeared in the source during the run".into(),
+                        );
+                        continue;
+                    }
+                    match move_one(path) {
+                        Ok(()) => {
+                            lock().trashed_files += files;
+                            ui.event(&Event::FileDone {
+                                job: ctx.job,
+                                action: delete_action,
+                                path: path.clone(),
+                                bytes: 0,
+                            });
+                        }
+                        Err(e) => {
+                            let mut g = lock();
+                            g.failed += 1;
+                            g.issue(ui, ctx, "error", "trash_failed", Some(path), e.to_string());
+                            if is_fatal(&e) {
+                                g.set_fatal(&e);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut r = shared.into_inner().unwrap_or_else(|p| p.into_inner());
+    r.cancelled |= ctx.cancel.is_cancelled();
     r
+}
+
+/// Create folders level by level; each level in parallel.
+fn mkdir_levels(
+    dirs: &[&str],
+    ctx: &ExecCtx<'_>,
+    workers_for: impl Fn(usize) -> usize,
+    r: &mut ExecResult,
+    blocked: &mut Vec<String>,
+) {
+    let max_depth = dirs.iter().map(|d| names::depth(d)).max().unwrap_or(0);
+    for depth in 0..=max_depth {
+        let level: Vec<&str> = dirs
+            .iter()
+            .copied()
+            .filter(|d| names::depth(d) == depth && !blocked.iter().any(|x| names::is_within(d, x)))
+            .collect();
+        if level.is_empty() {
+            continue;
+        }
+        if ctx.cancel.is_cancelled() || r.fatal.is_some() {
+            return;
+        }
+        let next = AtomicUsize::new(0);
+        let failed: Mutex<Vec<(String, BackendError)>> = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..workers_for(level.len()) {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(d) = level.get(i) else { break };
+                        if ctx.cancel.is_cancelled() {
+                            break;
+                        }
+                        if let Err(e) = ctx.backend.mkdir_all(d) {
+                            failed
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(((*d).to_owned(), e));
+                        }
+                    }
+                });
+            }
+        });
+        for (d, e) in failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            r.failed += 1;
+            r.not_synced.insert(d.clone());
+            if is_fatal(&e) {
+                r.set_fatal(&e);
+            }
+            r.issue(ctx.ui, ctx, "error", "mkdir_failed", Some(&d), e.to_string());
+            blocked.push(d);
+        }
+    }
 }
 
 fn transfer_one(

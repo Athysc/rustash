@@ -407,6 +407,17 @@ impl RunUi for HumanUi {
                     pb.set_position(*bytes_done);
                 }
             }
+            Event::TrashStarted { job, items, files } => {
+                // Slow destinations (iCloud: ≈10 s per move) get their own line,
+                // so a large delete does not look hung.
+                let slow = st.jobs.get(job).is_some_and(|i| i.kind == TargetKind::Icloud);
+                if (slow || self.d.verbose > 0) && !self.d.quiet && *items > 0 {
+                    let what = if *items == 1 { "item" } else { "items" };
+                    self.println(&s.dim(&format!(
+                        "    moving {items} {what} ({files} files) to the trash folder…"
+                    )));
+                }
+            }
             Event::FileDone { action, path, .. } => {
                 if self.d.verbose > 0 {
                     let sym = match *action {

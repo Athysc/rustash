@@ -3838,6 +3838,7 @@ dependencies = [
  "rustash-auth",
  "rustash-core",
  "rustash-fakecloud",
+ "rustash-rclone",
  "rustash-vault",
  "same-file",
  "serde_json",
@@ -3845,6 +3846,7 @@ dependencies = [
  "tracing",
  "ureq",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -3903,12 +3905,16 @@ name = "rustash-fakecloud"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "getrandom 0.3.4",
  "humantime",
  "rustash-core",
+ "rustash-rclone",
+ "serde",
  "serde_json",
  "sha2",
  "tiny_http",
  "url",
+ "zeroize",
 ]
 
 [[package]]

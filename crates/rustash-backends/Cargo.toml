@@ -13,11 +13,13 @@ filetime = "0.2.30"
 humantime = "2.4.0"
 rustash-auth = { version = "0.1.0", path = "../rustash-auth" }
 rustash-core = { version = "0.1.0", path = "../rustash-core" }
+rustash-rclone = { version = "0.1.0", path = "../rustash-rclone" }
 rustash-vault = { version = "0.1.0", path = "../rustash-vault" }
 serde_json = "1.0.154"
 tracing = "0.1.44"
 ureq = "3.5.2"
 url = "2.5.9"
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0.6"
