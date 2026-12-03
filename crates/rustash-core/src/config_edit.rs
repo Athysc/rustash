@@ -237,7 +237,11 @@ impl ConfigDocument {
             .to_str()
             .ok_or_else(|| EditError::Other("path is not valid UTF-8".into()))?
             .to_owned();
-        let exclude = serialize_table(&src.exclude)?;
+        let mut exclude = serialize_table(&src.exclude)?;
+        if let Some(b) = src.exclude.max_file_size {
+            // ByteSize's own serialisation rounds ("1.9 MiB"); write it exactly.
+            exclude["max_file_size"] = value(exact_size(b.as_u64()));
+        }
         let mut targets = ArrayOfTables::new();
         for t in &src.targets {
             targets.push(serialize_table(t)?);
@@ -360,6 +364,21 @@ impl ConfigDocument {
     }
 }
 
+/// A size as the largest binary unit that represents it exactly, e.g. `2 GiB`.
+fn exact_size(b: u64) -> String {
+    for (unit, n) in [
+        ("TiB", 1u64 << 40),
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1 << 10),
+    ] {
+        if b >= n && b.is_multiple_of(n) {
+            return format!("{} {unit}", b / n);
+        }
+    }
+    format!("{b} B")
+}
+
 /// Serialise a value with the config's serde schema into a `toml_edit` table.
 fn serialize_table<T: serde::Serialize>(v: &T) -> Result<Table, EditError> {
     let text = toml::to_string(v).map_err(|e| EditError::Other(e.to_string()))?;
@@ -440,6 +459,21 @@ mod tests {
         let got = &c.sources[0];
         assert_eq!(got.id, id);
         assert_eq!(got.exclude, src.exclude);
+        assert!(d.text().contains("max_file_size = \"2 GiB\""));
+        for b in [2_000_000u64, 1, 1536, 5 << 20] {
+            let mut s2 = src.clone();
+            s2.exclude.max_file_size = Some(bytesize::ByteSize::b(b));
+            let mut d2 = ConfigDocument::starter();
+            d2.put_source(&s2).unwrap();
+            assert_eq!(
+                d2.to_config().unwrap().sources[0]
+                    .exclude
+                    .max_file_size
+                    .unwrap()
+                    .as_u64(),
+                b
+            );
+        }
         assert!(got.targets[0].id.starts_with("tgt_"));
 
         // Hand comment on name survives an update.

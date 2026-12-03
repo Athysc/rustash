@@ -1,32 +1,66 @@
 //! Rustash desktop app: thin Tauri commands over `rustash-core` (plan §4.1).
 //!
-//! Phase 0 exposes one read-only command so the frontend shell can show real
-//! app info. Feature commands (sources, runs with an `ipc::Channel` progress
-//! stream, settings, sign-in) arrive in Phase 1b. TODO(phase-1b)
+//! - [`service`]: the command layer without Tauri (config, state, preview,
+//!   import/export), unit-tested with temporary directories.
+//! - [`runner`]: runs on a worker thread, events streamed over an
+//!   `ipc::Channel`, the single deletion confirmation, cancellation.
+//! - [`commands`]: the `#[tauri::command]` wrappers the frontend invokes.
+//!
+//! Engine work never runs on the main thread: commands that touch the disk
+//! are `async` (Tauri runs them on its thread pool) and runs get their own
+//! thread. No command returns secrets; the config file holds none.
 
-use serde::Serialize;
+pub mod commands;
+pub mod dto;
+pub mod runner;
+pub mod service;
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AppInfo {
-    version: &'static str,
-    platform: &'static str,
-    config_path: Option<String>,
-}
-
-#[tauri::command]
-fn app_info() -> AppInfo {
-    AppInfo {
-        version: rustash_core::VERSION,
-        platform: std::env::consts::OS,
-        config_path: rustash_core::paths::resolve_config_path(None).map(|p| p.display().to_string()),
-    }
-}
+use tauri::Manager;
 
 /// Build and run the Tauri application.
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![app_info])
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .manage(commands::AppState::new())
+        .setup(|app| {
+            #[cfg(debug_assertions)]
+            commands::dev_script(app.handle());
+            let _ = app;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::app_info,
+            commands::snapshot,
+            commands::poll,
+            commands::init_config,
+            commands::set_provider_enabled,
+            commands::set_include,
+            commands::set_setting,
+            commands::save_source,
+            commands::delete_source,
+            commands::preview_draft,
+            commands::list_dirs,
+            commands::path_info,
+            commands::pick_folder,
+            commands::pick_config_file,
+            commands::config_text,
+            commands::export_config,
+            commands::inspect_import,
+            commands::install_import,
+            commands::open_path,
+            commands::reveal_path,
+            commands::history,
+            commands::run_events,
+            commands::start_run,
+            commands::answer_confirmation,
+            commands::cancel_run,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Rustash");
 }
