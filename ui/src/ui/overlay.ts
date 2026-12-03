@@ -8,6 +8,8 @@ export function toast(msg: string, kind: "ok" | "err" | "warn" | "info" = "ok"):
   const ic = ({ ok: "check", err: "x", warn: "alert", info: "info" } as const)[kind];
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
+  // Errors interrupt screen readers; the rest is announced politely (#toasts is role=status).
+  if (kind === "err") el.setAttribute("role", "alert");
   el.innerHTML = `${icon(ic, 16)}<span>${esc(msg)}</span>`;
   const box = $("#toasts")!;
   while (box.children.length >= 3) box.firstElementChild!.remove();

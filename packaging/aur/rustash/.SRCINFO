@@ -1,0 +1,34 @@
+pkgbase = rustash
+	pkgdesc = One-way mirror backups to local drives, iCloud Drive, Google Drive and OneDrive (desktop app and CLI)
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/Athysc/rustash
+	arch = x86_64
+	arch = aarch64
+	license = MIT OR Apache-2.0
+	makedepends = cargo
+	makedepends = nodejs
+	makedepends = npm
+	makedepends = go
+	makedepends = git
+	depends = webkit2gtk-4.1
+	depends = gtk3
+	depends = libayatana-appindicator
+	depends = glib2
+	depends = cairo
+	depends = gdk-pixbuf2
+	depends = libsoup3
+	depends = dbus
+	depends = hicolor-icon-theme
+	depends = gcc-libs
+	depends = glibc
+	optdepends = gnome-keyring: Secret Service keyring that unlocks the credential vault (or KeePassXC, KWallet)
+	optdepends = libnotify: notification daemon support on minimal desktops
+	options = !lto
+	options = !debug
+	source = rustash-0.1.0.tar.gz::https://github.com/Athysc/rustash/archive/refs/tags/v0.1.0.tar.gz
+	source = rclone::git+https://github.com/rclone/rclone.git#commit=e982ff36668f5130d94b4f70409babb3d964df42
+	sha256sums = SKIP
+	sha256sums = SKIP
+
+pkgname = rustash

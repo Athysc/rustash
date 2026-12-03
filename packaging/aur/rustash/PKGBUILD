@@ -1,0 +1,79 @@
+# Maintainer: Athy <athy.scdev@gmail.com>
+#
+# Rustash from source: desktop app (Tauri 2), the `rustash` CLI and the slim
+# rclone sidecar for iCloud Drive (plan §11). Prepared in the repository; not
+# published to the AUR yet (docs/release-checklist.md).
+#
+# Google Drive sign-in needs the Google OAuth client secrets, which are not
+# in the source tarball. Set RUSTASH_GOOGLE_CLIENT_SECRET (and optionally
+# RUSTASH_GOOGLE_DEVICE_CLIENT_SECRET) in the environment when building to
+# embed them, or at run time; otherwise Google Drive shows "not configured in
+# this build" (OneDrive and iCloud are unaffected). `rustash-bin` ships them.
+# The self-updater is never built into AUR packages: pacman updates Rustash.
+
+pkgname=rustash
+pkgver=0.1.0
+pkgrel=1
+_rclone_tag=v1.76.0
+_rclone_commit=e982ff36668f5130d94b4f70409babb3d964df42
+pkgdesc="One-way mirror backups to local drives, iCloud Drive, Google Drive and OneDrive (desktop app and CLI)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Athysc/rustash"
+license=('MIT OR Apache-2.0')
+depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'glib2' 'cairo' 'gdk-pixbuf2'
+         'libsoup3' 'dbus' 'hicolor-icon-theme' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'nodejs' 'npm' 'go' 'git')
+optdepends=('gnome-keyring: Secret Service keyring that unlocks the credential vault (or KeePassXC, KWallet)'
+            'libnotify: notification daemon support on minimal desktops')
+options=('!lto' '!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
+        "rclone::git+https://github.com/rclone/rclone.git#commit=$_rclone_commit")
+sha256sums=('SKIP'
+            'SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  # The sidecar build script expects its pinned clone here (it checks the commit).
+  mkdir -p target/rclone-build
+  rm -rf "target/rclone-build/rclone-$_rclone_tag"
+  cp -a "$srcdir/rclone" "target/rclone-build/rclone-$_rclone_tag"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+  npm ci --no-audit --no-fund
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  export GOFLAGS="-buildmode=pie -trimpath -mod=readonly -modcacherw"
+  tools/rclone-build/build-slim-rclone.sh
+  # The desktop app (bundling is done below by hand) and the CLI.
+  npx tauri build --no-bundle -- --locked
+  cargo build --release --locked -p rustash-cli
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --release --locked -p rustash-core
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  local goarch
+  case "$CARCH" in x86_64) goarch=amd64 ;; aarch64) goarch=arm64 ;; esac
+  install -Dm755 target/release/rustash "$pkgdir/usr/bin/rustash"
+  install -Dm755 target/release/rustash-gui "$pkgdir/usr/bin/rustash-gui"
+  install -Dm755 "target/rclone-slim/rustash-rclone-linux-$goarch" "$pkgdir/usr/lib/rustash/rustash-rclone"
+  install -Dm644 packaging/linux/rustash.desktop "$pkgdir/usr/share/applications/rustash.desktop"
+  (cd src-tauri/icons/hicolor && find . -type f) | while read -r f; do
+    install -Dm644 "src-tauri/icons/hicolor/$f" "$pkgdir/usr/share/icons/hicolor/$f"
+  done
+  target/release/rustash completions bash | install -Dm644 /dev/stdin "$pkgdir/usr/share/bash-completion/completions/rustash"
+  target/release/rustash completions fish | install -Dm644 /dev/stdin "$pkgdir/usr/share/fish/vendor_completions.d/rustash.fish"
+  target/release/rustash completions zsh | install -Dm644 /dev/stdin "$pkgdir/usr/share/zsh/site-functions/_rustash"
+  install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 "target/rclone-build/rclone-$_rclone_tag/COPYING" "$pkgdir/usr/share/licenses/$pkgname/rclone-COPYING.txt"
+  install -Dm644 README.md docs/user-guide.md docs/cli.md docs/troubleshooting.md -t "$pkgdir/usr/share/doc/$pkgname/"
+}

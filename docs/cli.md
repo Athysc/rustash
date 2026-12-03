@@ -2,9 +2,8 @@
 
 `rustash` is the command-line half of Rustash. It uses the same `config.toml`, the same state
 database and the same engine as the desktop app, so a backup started here shows up in the app's
-history and vice versa. This page covers Phase 1: **local and mounted folders** as targets. Cloud
-targets (OneDrive, Google Drive, iCloud Drive) are accepted in the config but skipped until their
-phase ships.
+history and vice versa. Targets can be local and mounted folders, OneDrive, Google Drive and
+iCloud Drive. New to Rustash? Start with the [user guide](user-guide.md).
 
 ## First backup in five commands
 
@@ -66,8 +65,26 @@ stopped.
 | `-v` | Every file operation; `-vv` adds debug logging on stderr (`RUSTASH_LOG` also works) |
 | `--output json` | One JSON document at the end (`.targets[]`, `.summary`, `.exit_code`) |
 | `--output ndjson` | One JSON event per line while running (`run_started`, `job_planned`, `file_done`, `target_done`, `run_finished`, …) |
+| `--notify` | A desktop notification when the run ends ("Backup finished", "finished with problems", "sign-in needed", "could not start") and when iCloud needs re-verifying soon. Meant for scheduled runs; it never changes the exit code |
 
 Results go to stdout, diagnostics to stderr.
+
+### Log files
+
+`rustash run` and `rustash account …` also write a log file: one per day,
+`rustash-cli.YYYY-MM-DD.log`, kept 14 days, in the log folder (`rustash doctor` prints it):
+`~/.local/share/rustash/logs` on Linux, `%LOCALAPPDATA%\rustash\Rustash\data\logs` on Windows (or
+`<RUSTASH_DATA_DIR>/logs`). The desktop app writes `rustash-gui.YYYY-MM-DD.log` to the same folder.
+
+| Option / variable | Effect |
+|---|---|
+| `--log-file FILE` (or `RUSTASH_LOG_FILE`) | Append to this file instead (any command); it is moved to `FILE.1` once it passes 10 MiB |
+| `RUSTASH_LOG_DIR` | Another log folder |
+| `RUSTASH_LOG=debug` | More detail in the file and on stderr (`EnvFilter` syntax, e.g. `rustash_core=debug`) |
+
+Logs record what ran and how it ended (counts, durations, errors), never file contents. Tokens,
+client secrets, passwords and authorization codes are replaced with `[redacted]` before a line is
+written.
 
 ## Exit codes
 
@@ -185,6 +202,8 @@ rustash run --output json | jq '.targets[] | select(.status != "ok")'
 
 Rustash has no scheduler of its own. Use what your system already has. Scheduled runs have no
 terminal, so deletions over the limit are skipped (exit 5) unless the command includes `--yes`.
+Add `--notify` to hear about problems without reading logs. More examples, including fish and a
+PowerShell script with a summary, are in the [user guide](user-guide.md#scripting-and-scheduling).
 
 **systemd user timer (Linux)** — `~/.config/systemd/user/rustash.service`:
 
@@ -194,7 +213,7 @@ Description=Rustash backup
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/rustash run --quiet
+ExecStart=/usr/bin/rustash run --quiet --notify
 ```
 
 `~/.config/systemd/user/rustash.timer`:
@@ -218,7 +237,7 @@ Then `systemctl --user enable --now rustash.timer`; see results with `journalctl
 **Task Scheduler (Windows)**, from PowerShell:
 
 ```powershell
-$action  = New-ScheduledTaskAction -Execute 'rustash.exe' -Argument 'run --quiet'
+$action  = New-ScheduledTaskAction -Execute 'rustash.exe' -Argument 'run --quiet --notify'
 $trigger = New-ScheduledTaskTrigger -Daily -At 1:30am
 Register-ScheduledTask -TaskName 'Rustash backup' -Action $action -Trigger $trigger
 ```

@@ -23,3 +23,40 @@ body { display: block; background: var(--bg); }
 }
 .input-group .input-addon + .input { border-top-left-radius: 0; border-bottom-left-radius: 0; border-top-right-radius: var(--radius-sm, 6px); border-bottom-right-radius: var(--radius-sm, 6px); }
 .signin-url { word-break: break-all; font-size: 12px; max-height: 64px; overflow: auto; }
+
+/* Phase 4 polish: the editor's save bar sits at the bottom of the window even
+   when a tab is short (it used to float right under the content). */
+.editor-wrap { display: flex; flex-direction: column; min-height: 100%; }
+.editor-wrap > .page { flex: 1 0 auto; width: 100%; }
+
+/* Phase 4 polish: deletion-limit dialog rows. A long destination path no
+   longer wraps the whole summary line: path on one line (ellipsis, full path
+   in the tooltip), the reason on its own line below. */
+details.disclosure.trip > summary { align-items: flex-start; }
+details.disclosure.trip > summary .chev { margin-top: 3px; flex: none; }
+.trip-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.trip-where { display: flex; gap: 6px; align-items: baseline; min-width: 0; white-space: nowrap; }
+.trip-where > b { flex: none; }
+.trip-loc { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.trip-why { font-weight: 450; font-size: 12.5px; color: var(--text-2); }
+
+/* Phase 4 accessibility: a clearly visible keyboard focus ring everywhere,
+   and no ring for mouse clicks. */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.nav-item:focus-visible, .tab:focus-visible, .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.skip-link {
+  position: absolute; left: 8px; top: -40px; z-index: 200; padding: 8px 12px; border-radius: 8px;
+  background: var(--panel); color: var(--text); border: 1px solid var(--border); text-decoration: none;
+}
+.skip-link:focus { top: 8px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
+
+/* Phase 4 contrast pass (WCAG 2.2 AA, 4.5:1 for normal text). Measured
+   against --bg / --panel and the matching *-soft pill backgrounds:
+   light --text-3 4.25 → 4.90, --ok 4.34 → 5.07, --warn pill 4.43 → 5.25;
+   dark solid danger button text 2.78 → 6.85. */
+:root, [data-theme="light"] { --text-3: #666d7a; --ok: #157a44; --warn: #935808; }
+[data-theme="dark"] .btn.danger.solid { color: #1d0b0a; }

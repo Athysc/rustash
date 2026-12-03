@@ -75,18 +75,18 @@ export function viewEditor(): string {
   ];
   const body = { general: edGeneral, dests: edDests, excl: edExcl }[ui.etab](d);
   const orig = getSource(d.id);
-  return `<div class="page">
+  return `<div class="editor-wrap"><div class="page">
     <div class="crumbs"><button data-action="cancel-edit">Dashboard</button>${icon("chevR", 12)}<span>${ui.draftNew ? "New source" : esc(orig ? orig.name : d.name)}</span></div>
     <div class="page-head">
       <div><h1>${ui.draftNew ? "New source" : "Edit source"}</h1><p>A source folder and where it should be mirrored to.</p></div>
       ${ui.draftNew ? "" : `<div class="actions"><button class="btn" data-action="dry" data-id="${esc(d.id)}">${icon("flask")} Dry run saved settings</button></div>`}
     </div>
-    <div class="tabs" role="tablist">
-      ${tabs.map(([k, l, b]) => `<button class="tab" role="tab" id="tab-${k}" aria-selected="${ui.etab === k}" data-action="etab" data-tab="${k}">${l}${b}</button>`).join("")}
+    <div class="tabs" role="tablist" aria-label="Source settings">
+      ${tabs.map(([k, l, b]) => `<button class="tab" role="tab" id="tab-${k}" aria-selected="${ui.etab === k}" aria-controls="tabpanel-${k}" tabindex="${ui.etab === k ? 0 : -1}" data-action="etab" data-tab="${k}">${l}${b}</button>`).join("")}
     </div>
-    <div role="tabpanel">${body}</div>
+    <div role="tabpanel" id="tabpanel-${ui.etab}" aria-labelledby="tab-${ui.etab}">${body}</div>
   </div>
-  <div class="editor-foot" id="editor-foot">${editorFoot(v)}</div>`;
+  <div class="editor-foot" id="editor-foot" role="region" aria-label="Save source">${editorFoot(v)}</div></div>`;
 }
 
 export function editorFoot(v: Validation): string {

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rustash
+GenericName=Backup
+Comment=One-way mirror backups to local drives, iCloud Drive, Google Drive and OneDrive
+Exec=rustash-gui
+Icon=rustash
+Terminal=false
+Categories=Utility;Archiving;
+Keywords=backup;mirror;sync;icloud;onedrive;google drive;
+StartupWMClass=rustash-gui

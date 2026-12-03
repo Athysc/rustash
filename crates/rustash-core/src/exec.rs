@@ -14,6 +14,7 @@
 //!
 //! [`Capabilities::slow_metadata`]: crate::backend::Capabilities::slow_metadata
 
+use crate::TargetKind;
 use crate::backend::{Backend, BackendError, Meta};
 use crate::cancel::Cancel;
 use crate::config::DeletionMode;
@@ -26,6 +27,46 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Files below this size count as "small" for the local-target worker boost.
+const SMALL_FILE: u64 = 1024 * 1024;
+/// Local targets: workers per configured transfer slot for small files.
+const SMALL_FILE_BOOST: usize = 4;
+/// Upper bound for local-target workers.
+const MAX_LOCAL_WORKERS: usize = 32;
+
+/// A counting semaphore (large transfers in flight).
+struct Permits {
+    free: Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+struct Permit<'a>(&'a Permits);
+
+impl Permits {
+    fn new(n: usize) -> Self {
+        Self {
+            free: Mutex::new(n.max(1)),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> Permit<'_> {
+        let mut g = self.free.lock().unwrap_or_else(|p| p.into_inner());
+        while *g == 0 {
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        *g -= 1;
+        Permit(self)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        self.0.cv.notify_one();
+    }
+}
 
 /// Inputs for one job.
 pub struct ExecCtx<'a> {
@@ -284,7 +325,19 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
         let files_done = AtomicU64::new(0);
         let bytes_done = AtomicU64::new(0);
         let shared = Mutex::new(std::mem::take(&mut r));
-        let workers = ctx.concurrency.clamp(1, 64).min(transfers.len().max(1));
+        let base = ctx.concurrency.clamp(1, 64);
+        // Local targets: each file is fsynced before its rename, and fsync
+        // latency (not bandwidth) bounds small-file throughput; parallel
+        // fsyncs scale almost linearly (Phase 4 perf pass). So small files
+        // get extra workers, while at most `concurrency` large files are
+        // copied at once (no extra seeking on spinning disks).
+        let workers = if ctx.backend.kind() == TargetKind::Local {
+            (base * SMALL_FILE_BOOST).min(MAX_LOCAL_WORKERS).max(base)
+        } else {
+            base
+        }
+        .min(transfers.len().max(1));
+        let large = Permits::new(base);
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| {
@@ -300,6 +353,12 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
                                 break;
                             }
                         }
+                        let _permit = match op {
+                            Op::Copy { size, .. } | Op::Update { size, .. } if *size >= SMALL_FILE => {
+                                Some(large.acquire())
+                            }
+                            _ => None,
+                        };
                         transfer_one(op, ctx, &blocked, &shared, &files_done, &bytes_done);
                     }
                 });
@@ -650,4 +709,32 @@ pub fn hash_file_kind(path: &Path, kind: crate::backend::HashKind, cancel: &Canc
         h.update(&buf[..n]);
     }
     Ok(h.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn permits_bound_large_transfers() {
+        let p = Permits::new(2);
+        let now = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..20 {
+                        let _g = p.acquire();
+                        let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(n, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                        now.fetch_sub(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert_eq!(*p.free.lock().unwrap(), 2);
+    }
 }

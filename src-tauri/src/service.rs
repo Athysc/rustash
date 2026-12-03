@@ -519,7 +519,9 @@ pub fn app_info(ctx: Option<&Ctx>) -> AppInfo {
         cli_on_path: on_path,
         log_dir: rustash_core::logging::log_dir().map(|d| d.display().to_string()),
         log_error: None,
-        updater: cfg!(feature = "updater"),
+        // The updater can only replace a Windows install or an AppImage;
+        // deb / AUR installs are updated by the package manager.
+        updater: cfg!(feature = "updater") && (cfg!(windows) || std::env::var_os("APPIMAGE").is_some()),
     }
 }
 

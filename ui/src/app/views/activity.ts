@@ -293,7 +293,7 @@ export function confirmBody(r: RunView): string {
     <div class="stack-sm" style="margin-bottom:12px">${jobs
       .map((j) => {
         const sample = r.jobs.get(j.job)?.samples?.trash ?? [];
-        return `<details class="disclosure"><summary>${icon("chevR", 14, "chev")} <b>${esc(j.source)}</b> → <span class="mono small">${esc(j.location)}</span>: ${esc(describeTrip(j.reason))}</summary>
+        return `<details class="disclosure trip"><summary>${icon("chevR", 14, "chev")}<span class="trip-text"><span class="trip-where"><b>${esc(j.source)}</b> → <span class="mono small trip-loc" title="${esc(j.location)}">${esc(j.location)}</span></span><span class="trip-why">${esc(describeTrip(j.reason))}</span></span></summary>
         <div class="disc-body"><div class="change-list">${sample.length ? sample.map((f) => `<div><span class="x">− trash </span>${esc(f)}</div>`).join("") : '<div class="muted">No files listed.</div>'}${sample.length && j.reason.kind === "deletion_limit" && j.reason.files > sample.length ? `<div class="muted">… ${fmt(j.reason.files)} files in total</div>` : ""}</div></div></details>`;
       })
       .join("")}</div>

@@ -1616,6 +1616,18 @@ function wire(): void {
         }
       }
     }
+    // Tabs (WAI-ARIA tabs pattern): arrow keys / Home / End move between tabs.
+    if (t.getAttribute?.("role") === "tab" && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
+      const list = t.closest('[role="tablist"]');
+      const tabs = list ? Array.from(list.querySelectorAll<HTMLElement>('[role="tab"]')) : [];
+      const i = tabs.indexOf(t);
+      if (i >= 0) {
+        const j = e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1 : (i + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+        e.preventDefault();
+        tabs[j]!.click();
+        return;
+      }
+    }
     const key = t.dataset?.key;
     if (key === "ext" && ui.draft) {
       if (e.key === "Enter" || e.key === ",") {

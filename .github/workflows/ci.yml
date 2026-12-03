@@ -108,4 +108,17 @@ jobs:
           npm run build
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
-      # TODO(phase-4): build packaging/arch/PKGBUILD with makepkg as an unprivileged user.
+      # The AUR files must parse and their .SRCINFO must be current. (A full
+      # makepkg build needs the release tag's archive / tarball: see
+      # release.yml's aur job and docs/release-checklist.md.)
+      - name: AUR PKGBUILDs (makepkg --printsrcinfo, unprivileged)
+        run: |
+          useradd -m builder
+          chown -R builder packaging/aur
+          for d in rustash rustash-bin; do
+            (cd "packaging/aur/$d" && su builder -c 'makepkg --printsrcinfo' | diff -u .SRCINFO -)
+          done
+      - name: Desktop entry
+        run: |
+          pacman -S --noconfirm --needed desktop-file-utils
+          desktop-file-validate packaging/linux/rustash.desktop

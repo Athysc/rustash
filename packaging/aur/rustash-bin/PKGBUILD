@@ -1,0 +1,32 @@
+# Maintainer: Athy <athy.scdev@gmail.com>
+#
+# Rustash from the release tarball (packaging/linux/make-tarball.sh, built by
+# .github/workflows/release.yml). Prepared in the repository; not published
+# to the AUR yet (docs/release-checklist.md). pkgver and the checksum are
+# updated by the release workflow's "aur" job.
+
+pkgname=rustash-bin
+_pkgname=rustash
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="One-way mirror backups to local drives, iCloud Drive, Google Drive and OneDrive (desktop app and CLI; prebuilt)"
+arch=('x86_64')
+url="https://github.com/Athysc/rustash"
+license=('MIT OR Apache-2.0')
+depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'glib2' 'cairo' 'gdk-pixbuf2'
+         'libsoup3' 'dbus' 'hicolor-icon-theme' 'gcc-libs' 'glibc')
+optdepends=('gnome-keyring: Secret Service keyring that unlocks the credential vault (or KeePassXC, KWallet)'
+            'libnotify: notification daemon support on minimal desktops')
+provides=("$_pkgname=$pkgver")
+conflicts=("$_pkgname")
+options=('!strip' '!debug')
+source_x86_64=("$url/releases/download/v$pkgver/$_pkgname-$pkgver-x86_64-linux.tar.gz")
+sha256sums_x86_64=('SKIP')
+
+package() {
+  cd "$_pkgname-$pkgver-$CARCH-linux"
+  install -d "$pkgdir/usr"
+  cp -a bin lib share "$pkgdir/usr/"
+  chmod 755 "$pkgdir/usr/bin/rustash" "$pkgdir/usr/bin/rustash-gui" "$pkgdir/usr/lib/rustash/rustash-rclone"
+  mv "$pkgdir/usr/share/licenses/$_pkgname" "$pkgdir/usr/share/licenses/$pkgname"
+}
