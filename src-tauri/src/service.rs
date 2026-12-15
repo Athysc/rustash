@@ -776,6 +776,16 @@ pub mod tests {
         std::fs::create_dir_all(src.join("keep/inner")).unwrap();
         std::fs::create_dir_all(src.join("node_modules/x")).unwrap();
         std::fs::create_dir_all(src.join(".hidden")).unwrap();
+        // Windows goes by the hidden attribute, not a leading dot.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("attrib")
+                .arg("+h")
+                .arg(src.join(".hidden"))
+                .status()
+                .unwrap()
+                .success()
+        );
         std::fs::write(src.join("keep/a.txt"), "a").unwrap();
         std::fs::write(src.join("b.iso"), "bb").unwrap();
         std::fs::write(src.join("node_modules/x/c.js"), "c").unwrap();
