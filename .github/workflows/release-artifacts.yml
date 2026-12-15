@@ -1,0 +1,180 @@
+name: Build reviewed release artifacts
+
+# On-demand Windows and Linux builds of any branch, uploaded as workflow
+# artifacts for you to download, test and review. Nothing is published: no
+# tag, no GitHub release, no AUR push. (Tagged releases: release.yml.)
+#
+#   rustash-windows  NSIS installer (per user, unsigned) + SHA256SUMS
+#   rustash-linux    release/ as built by `npm run package:linux:tar`:
+#                    portable tarball, .sha256, artifact-manifest.json and a
+#                    PKGBUILD pinned to that tarball (cd release && makepkg -si),
+#                    plus the AppImage and .deb
+#
+# Run it: Actions → "Build reviewed release artifacts" → Run workflow, or
+#   gh workflow run release-artifacts.yml --ref <branch>
+#
+# Repository secrets (optional here; without them Google Drive sign-in is
+# "not configured in this build", OneDrive and iCloud still work):
+#   RUSTASH_GOOGLE_CLIENT_SECRET, RUSTASH_GOOGLE_DEVICE_CLIENT_SECRET
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-artifacts-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTASH_GOOGLE_CLIENT_SECRET: ${{ secrets.RUSTASH_GOOGLE_CLIENT_SECRET }}
+  RUSTASH_GOOGLE_DEVICE_CLIENT_SECRET: ${{ secrets.RUSTASH_GOOGLE_DEVICE_CLIENT_SECRET }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Google client secrets
+        shell: bash
+        run: |
+          if [ -z "$RUSTASH_GOOGLE_CLIENT_SECRET" ]; then
+            echo "::warning::RUSTASH_GOOGLE_CLIENT_SECRET not set: Google Drive sign-in is off in this build"
+          fi
+
+      - name: Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27"
+          cache: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          cache: npm
+
+      - run: npm ci
+
+      # Same as npm run release:verify / release:clean, but through Git Bash
+      # explicitly (npm on Windows could pick up WSL's bash.exe).
+      - name: Verify (versions, typecheck, tests)
+        shell: bash
+        run: scripts/package-linux.sh verify
+
+      - name: Clean release/
+        shell: bash
+        run: scripts/package-linux.sh clean
+
+      - name: go-licenses
+        shell: bash
+        run: go install github.com/google/go-licenses/v2@latest
+
+      - name: Slim rclone sidecar + licence notices
+        shell: pwsh
+        run: |
+          ./tools/rclone-build/build-slim-rclone.ps1
+          ./tools/rclone-build/stage-sidecar.ps1
+
+      - name: CLI as a bundled binary
+        shell: bash
+        run: packaging/stage-cli.sh
+
+      - name: NSIS installer
+        shell: bash
+        env:
+          NO_STRIP: "true"
+        run: npx tauri build --config src-tauri/tauri.bundle.conf.json --bundles nsis
+
+      - name: Collect into release/
+        shell: bash
+        run: |
+          mkdir -p release
+          cp target/release/bundle/nsis/*-setup.exe release/
+          (cd release && sha256sum * > SHA256SUMS-windows.txt && cat SHA256SUMS-windows.txt)
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rustash-windows
+          path: release/
+          if-no-files-found: error
+
+  linux:
+    # Ubuntu 22.04 for an old glibc, so the binaries run on Arch and older distros.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Google client secrets
+        run: |
+          if [ -z "$RUSTASH_GOOGLE_CLIENT_SECRET" ]; then
+            echo "::warning::RUSTASH_GOOGLE_CLIENT_SECRET not set: Google Drive sign-in is off in this build"
+          fi
+
+      - name: Linux system libraries for Tauri (WebKitGTK 4.1)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf file libfuse2
+
+      - name: Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27"
+          cache: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          cache: npm
+
+      - run: npm ci
+
+      - name: Verify (versions, typecheck, tests)
+        run: npm run release:verify
+
+      - run: npm run release:clean
+
+      - name: go-licenses
+        run: go install github.com/google/go-licenses/v2@latest
+
+      - name: Release build (sidecar, GUI, CLI)
+        run: npm run build:linux
+
+      - name: Tarball, checksum, manifest, PKGBUILD
+        run: npm run package:linux:tar
+
+      - name: AppImage + .deb
+        env:
+          NO_STRIP: "true"
+        run: |
+          packaging/stage-cli.sh
+          npx tauri build --config src-tauri/tauri.bundle.conf.json --bundles appimage,deb
+          cp target/release/bundle/appimage/*.AppImage target/release/bundle/deb/*.deb release/
+          (cd release && for f in *.AppImage *.deb; do sha256sum "$f" > "$f.sha256"; done)
+
+      - name: Summary
+        run: |
+          {
+            echo "### rustash-linux"
+            echo '```'
+            ls -l release/
+            echo '```'
+            echo "Install on Arch/Omarchy: unzip, then \`cd release && makepkg -si\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rustash-linux
+          path: release/
+          if-no-files-found: error

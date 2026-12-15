@@ -1,5 +1,7 @@
 use super::keystore::MemoryKeyStore;
-use super::unlock::{Unlocker, run_passphrase_command};
+use super::unlock::Unlocker;
+#[cfg(unix)]
+use super::unlock::run_passphrase_command;
 use super::*;
 use proptest::prelude::*;
 

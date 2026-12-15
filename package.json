@@ -10,7 +10,13 @@
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test": "vitest run"
+    "test": "vitest run",
+    "check:versions": "bash scripts/package-linux.sh check-versions",
+    "release:verify": "bash scripts/package-linux.sh verify",
+    "release:clean": "bash scripts/package-linux.sh clean",
+    "build:linux": "bash scripts/package-linux.sh build",
+    "package:linux:tar": "bash scripts/package-linux.sh tar",
+    "release:linux": "bash scripts/release-linux.sh"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.0",

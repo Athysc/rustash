@@ -54,11 +54,24 @@ cp "$src/COPYING" "$out/licenses/rclone-COPYING.txt"
 echo "staged: $out/rustash-rclone-$triple$ext"
 
 if [[ "$notices" == 1 ]]; then
-  gl="$(command -v go-licenses || true)"
-  [[ -n "$gl" ]] || { gb="$(go env GOBIN)"; gl="${gb:-$(go env GOPATH)/bin}/go-licenses"; }
-  if [[ ! -x "$gl" ]]; then
-    echo "error: go-licenses not found; install it with: go install github.com/google/go-licenses/v2@latest" >&2
-    exit 1
+  # Find a go-licenses that actually runs. A version manager's shim can exist
+  # but refuse to run (mise keeps one GOBIN per Go version, so a Go update
+  # leaves go-licenses behind); in that case install it for the active Go.
+  find_go_licenses() {
+    local gb c
+    gb="$(go env GOBIN)"
+    for c in "${gb:+$gb/go-licenses}" "$(go env GOPATH)/bin/go-licenses" "$(command -v go-licenses || true)"; do
+      [[ -n "$c" && -x "$c" ]] && "$c" --help >/dev/null 2>&1 && { echo "$c"; return 0; }
+    done
+    return 1
+  }
+  if ! gl="$(find_go_licenses)"; then
+    echo "go-licenses not found for $(go env GOVERSION); installing it (go install github.com/google/go-licenses/v2@latest) ..." >&2
+    go install github.com/google/go-licenses/v2@latest
+    gl="$(find_go_licenses)" || {
+      echo "error: go-licenses still not runnable; install it with: go install github.com/google/go-licenses/v2@latest" >&2
+      exit 1
+    }
   fi
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT

@@ -108,6 +108,10 @@ jobs:
           node-version: 26
           cache: npm
 
+      - name: CLI as a bundled binary (the bundle config lists it as an externalBin)
+        shell: bash
+        run: packaging/stage-cli.sh
+
       - name: App bundle with the sidecar (deb on Linux, NSIS on Windows)
         shell: bash
         run: |

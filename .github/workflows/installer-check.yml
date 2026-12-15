@@ -103,6 +103,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "rustash --version failed" }
           & (Join-Path $dir 'rustash.exe') doctor
           Write-Host "doctor exit $LASTEXITCODE (no config yet: non-zero is expected)"
+          $global:LASTEXITCODE = 0   # otherwise the runner fails the step on doctor's exit code
           $u = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "uninstaller exit $($u.ExitCode)" }
           Start-Sleep -Seconds 5   # the NSIS uninstaller finishes in a copy of itself
