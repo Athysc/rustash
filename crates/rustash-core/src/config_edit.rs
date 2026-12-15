@@ -519,10 +519,16 @@ mod tests {
 
     #[test]
     fn reorder_sources_keeps_comments_and_unnamed_sources() {
+        // Absolute on every OS (a Unix "/src/a" is not absolute on Windows);
+        // TOML literal strings keep Windows backslashes as they are.
+        let base = std::env::temp_dir().join("rustash-reorder");
         let src = |id: &str, name: &str| {
+            let (s, t) = (base.join("src").join(id), base.join("dst").join(id));
             format!(
-                "[[sources]]\nid = \"{id}\"\nname = \"{name}\"\npath = \"/src/{id}\"\n\
-                 [[sources.targets]]\nid = \"t{id}\"\nkind = \"local\"\npath = \"/dst/{id}\"\n\n"
+                "[[sources]]\nid = \"{id}\"\nname = \"{name}\"\npath = '{}'\n\
+                 [[sources.targets]]\nid = \"t{id}\"\nkind = \"local\"\npath = '{}'\n\n",
+                s.display(),
+                t.display()
             )
         };
         let text = format!(
