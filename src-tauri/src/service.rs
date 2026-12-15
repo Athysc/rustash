@@ -210,6 +210,14 @@ pub fn set_include(ctx: &Ctx, source_id: &str, on: bool) -> GResult<()> {
     ctx.save(&doc)
 }
 
+/// The dashboard's manual source order (also the order of `rustash list`
+/// and of "Run all").
+pub fn reorder_sources(ctx: &Ctx, ids: &[String]) -> GResult<()> {
+    let mut doc = ctx.doc()?;
+    doc.reorder_sources(ids)?;
+    ctx.save(&doc)
+}
+
 /// Settings the GUI may change, with their TOML keys.
 const SETTING_KEYS: &[(&str, &str)] = &[
     ("theme", "settings.theme"),
@@ -601,6 +609,16 @@ pub mod tests {
 
         set_include(&c, &id, false).unwrap();
         assert!(!snapshot(&c).sources[0].include_in_run_all);
+
+        // Manual order: a second source moved to the top, seen by the CLI too.
+        let id2 = save_source(&c, &local_source("B", &d.path().join("src2"), &d.path().join("dst2"))).unwrap();
+        reorder_sources(&c, &[id2.clone(), id.clone()]).unwrap();
+        let order: Vec<_> = snapshot(&c).sources.into_iter().map(|s| s.id).collect();
+        assert_eq!(order, [id2.clone(), id.clone()]);
+        assert_eq!(config::load(&c.config_path).unwrap().sources[0].id, id2);
+        reorder_sources(&c, &[id.clone(), id2.clone()]).unwrap();
+        assert!(reorder_sources(&c, &["src-missing".into()]).is_err());
+        delete_source(&c, &id2).unwrap();
 
         // Update keeps the id and target ids.
         let mut upd = input.clone();

@@ -52,8 +52,11 @@ src_head() { git --git-dir="$src/.git" rev-parse --verify --quiet HEAD 2>/dev/nu
 if ! src_head >/dev/null; then
   rm -rf "$src"
   mkdir -p "$(dirname "$src")"
-  git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$RCLONE_TAG" \
-    https://github.com/rclone/rclone.git "$src"
+  # Fetch the pinned commit itself: a shallow clone of the annotated tag works
+  # too, but git then warns "refs/tags/... is not a commit!".
+  git init --quiet "$src"
+  git -C "$src" fetch --quiet --depth 1 https://github.com/rclone/rclone.git "$RCLONE_COMMIT"
+  git -C "$src" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
 fi
 actual="$(src_head)"
 if [[ "$actual" != "$RCLONE_COMMIT" ]]; then

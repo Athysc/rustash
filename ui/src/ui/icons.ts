@@ -44,10 +44,11 @@ const PATHS = {
   calendar: '<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
   sync: '<path d="M4 8h13l-3-3M20 16H7l3 3"/>',
   filter: '<path d="M4 5h16l-6 8v6l-4-2v-4z"/>',
+  grip: '<circle cx="9" cy="6" r="1.3"/><circle cx="15" cy="6" r="1.3"/><circle cx="9" cy="12" r="1.3"/><circle cx="15" cy="12" r="1.3"/><circle cx="9" cy="18" r="1.3"/><circle cx="15" cy="18" r="1.3"/>',
   dup: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M4 16V5a1 1 0 0 1 1-1h11"/>',
 } as const;
 
-const FILLED = new Set<string>(["play", "dots", "stop"]);
+const FILLED = new Set<string>(["play", "dots", "stop", "grip"]);
 
 export type IconName = keyof typeof PATHS;
 

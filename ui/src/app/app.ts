@@ -17,6 +17,7 @@ import {
   live,
   runActive,
   runnableTargets,
+  sources,
   ui,
   type Draft,
   type JobView,
@@ -57,8 +58,13 @@ function restoreFocus(id: string | null | undefined): void {
   }
 }
 
+/** A dashboard source being dragged by its grip (manual order). Renders wait
+ *  until it is dropped (the drop always renders), so a poll can't break it. */
+let drag: { id: string; card: HTMLElement; list: HTMLElement; pointer: number } | null = null;
+
 export function render(): void {
   if (!S.snap) return;
+  if (drag) return;
   const active = document.activeElement && !MODAL ? document.activeElement.id : null;
   $("#sidebar")!.innerHTML = renderSidebar();
   const main = $("#main")!;
@@ -618,6 +624,23 @@ function addLocal(path: string): void {
   d.localOn = true;
   void refreshLocalInfo(p);
   render();
+}
+
+/** Point an existing local destination at another folder. A different folder
+ *  is a new destination (new id), so the first-run checks apply to it again. */
+function changeLocal(i: number, path: string): void {
+  const d = ui.draft;
+  const p = path.trim();
+  const cur = d?.locals[i];
+  if (!d || !cur || !p || p === cur.path) return;
+  if (d.locals.some((t, j) => j !== i && t.path === p)) {
+    toast("That folder is already a destination of this source", "warn");
+    return;
+  }
+  d.locals[i] = { id: "", kind: "local", path: p };
+  void refreshLocalInfo(p);
+  render();
+  restoreFocus(`chg-local-${i}`);
 }
 
 async function saveSource(): Promise<void> {
@@ -1233,9 +1256,21 @@ const A: Record<string, Act> = {
     const d = ui.draft;
     if (!d) return;
     const kind = el.dataset.for;
-    const title = kind === "source" ? "Choose the folder to back up" : kind === "local" ? "Choose a destination folder" : "Choose a folder to exclude";
-    const start = kind === "rule" || kind === "source" ? d.path : (d.locals.at(-1)?.path ?? "");
-    const p = await api.pickFolder(title, kind === "local" ? dirOf(start) : start).catch((e) => {
+    const at = kind === "local-change" ? +el.dataset.i! : -1;
+    const current = at >= 0 ? d.locals[at] : undefined;
+    if (kind === "local-change" && !current) return;
+    const title =
+      kind === "source"
+        ? "Choose the folder to back up"
+        : kind === "local"
+          ? "Choose a destination folder"
+          : kind === "local-change"
+            ? "Choose a new destination folder"
+            : "Choose a folder to exclude";
+    const start = kind === "rule" || kind === "source" ? d.path : current ? current.path : (d.locals.at(-1)?.path ?? "");
+    // An existing destination opens in itself; a new one next to the last one.
+    const from = kind === "local" || (current && !d.localInfo[current.path]?.exists) ? dirOf(start) : start;
+    const p = await api.pickFolder(title, from).catch((e) => {
       toast(errText(e), "err");
       return null;
     });
@@ -1248,6 +1283,7 @@ const A: Record<string, Act> = {
       render();
       void refreshPathInfo();
     } else if (kind === "local") addLocal(p);
+    else if (current) changeLocal(at, p);
     else {
       const root = d.path.replace(/[\\/]+$/, "");
       const np = p.replace(/\\/g, "/");
@@ -1564,8 +1600,96 @@ const I: Record<string, (el: HTMLInputElement) => void> = {
   },
 };
 
+/* ---------- dashboard: manual source order ---------- */
+const cardsOf = (list: HTMLElement): HTMLElement[] => [...list.querySelectorAll<HTMLElement>(":scope > .source")];
+
+/** Save a new source order: shown at once, then written to config.toml. */
+async function saveOrder(ids: string[], focusId?: string): Promise<void> {
+  const snap = S.snap;
+  if (!snap) return;
+  const same = ids.join("\n") === snap.sources.map((s) => s.id).join("\n");
+  if (!same) {
+    const byId = new Map(snap.sources.map((s) => [s.id, s]));
+    snap.sources = ids.map((id) => byId.get(id)).filter((s): s is SourceView => !!s);
+  }
+  render();
+  restoreFocus(focusId);
+  if (same) return;
+  await mutate(api.reorderSources(ids));
+  restoreFocus(focusId);
+}
+
+/** Keyboard reorder on a focused grip: ↑ ↓ move one place, Home / End to the ends. */
+function moveByKey(grip: HTMLElement, key: string): boolean {
+  const ids = sources().map((s) => s.id);
+  const id = grip.dataset.grip!;
+  const from = ids.indexOf(id);
+  const to = key === "ArrowUp" ? from - 1 : key === "ArrowDown" ? from + 1 : key === "Home" ? 0 : key === "End" ? ids.length - 1 : -2;
+  if (to === -2) return false;
+  if (from < 0 || to < 0 || to >= ids.length || to === from) return true;
+  ids.splice(from, 1);
+  ids.splice(to, 0, id);
+  void saveOrder(ids, grip.id);
+  return true;
+}
+
+function wireSourceDrag(): void {
+  document.addEventListener("pointerdown", (e) => {
+    const grip = (e.target as HTMLElement).closest<HTMLElement>("[data-grip]");
+    const card = grip?.closest<HTMLElement>(".source");
+    const list = card?.parentElement;
+    if (!grip || !card || !list || e.button !== 0 || drag) return;
+    e.preventDefault();
+    try {
+      grip.setPointerCapture(e.pointerId); // keep the moves coming when the pointer leaves the grip
+    } catch {
+      /* not an active pointer (e.g. synthetic): document listeners still see the moves */
+    }
+    grip.focus({ preventScroll: true });
+    drag = { id: card.dataset.id!, card, list, pointer: e.pointerId };
+    card.classList.add("dragging");
+    list.classList.add("sorting");
+  });
+  document.addEventListener("pointermove", (e) => {
+    if (!drag || e.pointerId !== drag.pointer) return;
+    const { card, list } = drag;
+    // Drop before the first other card whose middle is below the pointer.
+    const next = cardsOf(list).find((c) => {
+      if (c === card) return false;
+      const r = c.getBoundingClientRect();
+      return e.clientY < r.top + r.height / 2;
+    });
+    if (next) {
+      if (card.nextElementSibling !== next) list.insertBefore(card, next);
+    } else if (list.lastElementChild !== card) list.appendChild(card);
+    // Scroll the page near its top and bottom edges.
+    const main = $("#main")!;
+    const r = main.getBoundingClientRect();
+    if (e.clientY < r.top + 40) main.scrollTop -= 12;
+    else if (e.clientY > r.bottom - 40) main.scrollTop += 12;
+  });
+  const end = (e: PointerEvent): void => {
+    if (!drag || e.pointerId !== drag.pointer) return;
+    const d = drag;
+    drag = null;
+    d.card.classList.remove("dragging");
+    d.list.classList.remove("sorting");
+    if (e.type === "pointercancel") {
+      render();
+      return;
+    }
+    void saveOrder(
+      cardsOf(d.list).map((c) => c.dataset.id!),
+      `grip-${d.id}`,
+    );
+  };
+  document.addEventListener("pointerup", end);
+  document.addEventListener("pointercancel", end);
+}
+
 /* ---------- event wiring ---------- */
 function wire(): void {
+  wireSourceDrag();
   document.addEventListener("click", (e) => {
     const t = e.target as HTMLElement;
     const el = t.closest<HTMLElement>("[data-action]");
@@ -1591,6 +1715,10 @@ function wire(): void {
   });
   document.addEventListener("keydown", (e) => {
     const t = e.target as HTMLInputElement;
+    if (t.dataset?.grip && !drag && !e.altKey && !e.ctrlKey && !e.metaKey && moveByKey(t, e.key)) {
+      e.preventDefault();
+      return;
+    }
     if (e.key === "Escape") {
       if (MODAL) {
         dismissModal();

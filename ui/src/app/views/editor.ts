@@ -157,6 +157,7 @@ function edDests(d: Draft): string {
                             ? '<span class="small" style="color:var(--warn)" data-tip="The first run asks before mirroring into a folder Rustash did not create">not empty</span>'
                             : '<span class="muted small">empty folder</span>';
                   return `<div class="list-row">${icon("hdd", 15)}<span class="mono grow ellipsis" title="${esc(t.path)}">${esc(t.path)}</span>${note}
+            <button class="btn sm ghost" id="chg-local-${i}" data-action="pick-folder" data-for="local-change" data-i="${i}" data-tip="Pick a different folder for this destination" aria-label="Change ${esc(t.path)}">Change…</button>
             <button class="btn sm ghost icon" data-action="rm-local" data-i="${i}" aria-label="Remove ${esc(t.path)}">${icon("x", 14)}</button></div>`;
                 })
                 .join("")

@@ -53,8 +53,11 @@ function Get-SrcHead {
 if (-not (Get-SrcHead)) {
     if (Test-Path $src) { Remove-Item -Recurse -Force $src }
     New-Item -ItemType Directory -Force -Path (Split-Path $src) | Out-Null
-    Invoke-Native git @('-c', 'advice.detachedHead=false', 'clone', '--quiet', '--depth', '1',
-        '--branch', $tag, 'https://github.com/rclone/rclone.git', $src)
+    # Fetch the pinned commit itself: a shallow clone of the annotated tag works
+    # too, but git then warns "refs/tags/... is not a commit!".
+    Invoke-Native git @('init', '--quiet', $src)
+    Invoke-Native git @('-C', $src, 'fetch', '--quiet', '--depth', '1', 'https://github.com/rclone/rclone.git', $commit)
+    Invoke-Native git @('-C', $src, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', 'FETCH_HEAD')
 }
 $actual = Get-SrcHead
 if ($actual -ne $commit) { throw "$tag resolved to $actual, expected $commit (pin mismatch)" }

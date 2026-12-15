@@ -118,6 +118,10 @@ On the *Dashboard*, each source is a card with its destinations, last result and
 all** (on by default). *Run all* and *Dry run all* at the top only process sources whose switch
 is on; the label shows how many ("Run all (3)").
 
+**Arrange the sources** in any order: drag a card by its handle (⠿, at its left edge). Or focus
+the handle with *Tab* and press ↑ / ↓ to move the card one place, *Home* / *End* to move it to the
+top or bottom. The order is saved in `config.toml`, so `rustash list` and *Run all* use it too.
+
 Edit a source with its menu (*…* → *Edit*):
 
 - **General**: name and folder.
@@ -125,6 +129,9 @@ Edit a source with its menu (*…* → *Edit*):
   disk), plus at most one folder on each cloud service you enabled and signed in to. Each
   destination folder belongs to one source: Rustash writes a small `.rustash-job` file there and
   refuses to mirror into a folder that holds someone else's files without asking first.
+  To move a local destination to another folder, click **Change…** next to it. The new folder
+  counts as a new destination: the old folder and its files are left as they are, and the
+  first-run check applies to the new one.
 - **Exclusions**: see below.
 
 An external drive that is not plugged in is simply reported as *not available*; the other

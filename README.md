@@ -123,7 +123,7 @@ unless `RUSTASH_REQUIRE_RCLONE=1`. App bundle with the sidecar and its licence n
 `tools/rclone-build/stage-sidecar.sh` then `npx tauri build --config src-tauri/tauri.bundle.conf.json`;
 see [`tools/rclone-build/README.md`](tools/rclone-build/README.md). iCloud GUI screenshots against the
 fake: `GUI_SHOTS=icloud tools/gui-shots/run.sh <work-dir> <out-dir>`; desktop features (Settings →
-Desktop, tray, close-to-tray, recorded notifications): `GUI_SHOTS=desktop`. Release bundles with the
+Desktop, tray, close-to-tray, recorded notifications): `GUI_SHOTS=desktop`. Dashboard source order (drag and keyboard) and changing a destination folder: `GUI_SHOTS=order`. Release bundles with the
 CLI: `packaging/stage-cli.sh` before the bundle build; tarball: `packaging/linux/make-tarball.sh`.
 Performance: `python3 tools/perf/perf.py --work target/perf`.
 

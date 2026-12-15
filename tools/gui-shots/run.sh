@@ -7,6 +7,11 @@
 #   GUI_SHOTS=cloud tools/gui-shots/run.sh <work-dir> <out-dir>
 #   GUI_SHOTS=icloud tools/gui-shots/run.sh <work-dir> <out-dir>
 #   GUI_SHOTS=desktop tools/gui-shots/run.sh <work-dir> <out-dir>
+#   GUI_SHOTS=order tools/gui-shots/run.sh <work-dir> <out-dir>
+#
+# The order mode drags dashboard sources into a new order (pointer and
+# keyboard), changes a local destination folder in the editor, and checks
+# that the CLI sees the order the app saved in config.toml.
 #
 # The desktop mode (Phase 4) shows Settings → Desktop, the editor save bar,
 # the deletion dialog with a long destination path, keyboard focus and the
@@ -99,6 +104,15 @@ elif [ "$mode" = icloud ]; then
   export RUSTASH_TEST_ICLOUD_RC RUSTASH_TEST_KEYRING_FILE="$work/test-keyring.json"
   echo "fake iCloud rc ready"
 fi
+if [ "$mode" = order ]; then
+  script="$here/drive-order.js"
+  export RUSTASH_TEST_PICK_FOLDER="$work/picked-folder.txt"
+  "$cli" config init >/dev/null
+  for n in Documents Projects Bulk; do
+    "$cli" config add-source "$n" "$work/data/$n" >/dev/null
+    "$cli" config add-target "$n" "$work/backup/$n" >/dev/null
+  done
+fi
 if [ "$mode" = desktop ]; then
   script="$here/drive-desktop.js"
   rm -f "$docs"/Photos/*.HEIC "$docs/Archive/Old Scans/scan_001.tiff"
@@ -171,6 +185,8 @@ pass() { # $1 = light|dark
       case $m in
         done) cleanup_gui; return 0 ;;
         error:*) echo "$m" >&2; shoot "error-$1"; cleanup_gui; return 1 ;;
+        info:*) echo "${m#info:}" ;;
+        pick:*) echo "${m#pick:}" >"$RUSTASH_TEST_PICK_FOLDER"; echo "folder dialog will answer ${m#pick:}" ;;
         delete-files) # over the deletion limit (25): 40 of 60 notes
           for i in $(seq 1 40); do rm -f "$docs/Notes/note-$i.md"; done
           [ "$1" = dark ] && for i in $(seq 1 15); do echo "note $i" >"$docs/Notes/note-$i.md"; done
@@ -239,6 +255,11 @@ cleanup_gui() {
 
 pass light
 pass dark
+if [ "$mode" = order ]; then
+  echo "--- CLI order after the GUI's changes (rustash list)"
+  "$cli" list
+  exit 0
+fi
 if [ "$mode" = desktop ]; then
   echo "--- notifications recorded (RUSTASH_TEST_NOTIFY)"; cat "$work/notifications.jsonl" 2>/dev/null || echo "(none)"
   echo "--- log files"; ls -l "$RUSTASH_DATA_DIR/logs" 2>/dev/null || true

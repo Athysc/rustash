@@ -116,13 +116,15 @@ export function viewDashboard(): string {
       <div class="card stat"><div class="k">${icon("activity", 14)} Health</div><div class="v" style="color:${attention.length ? "var(--warn)" : "var(--ok)"}">${attention.length ? attention.length + " need attention" : "All good"}</div><div class="d">${attention.length ? esc(attention.map((s) => s.name).join(", ")) : "Every source is healthy"}</div></div>
     </div>
 
-    <div class="section-title"><h2>Sources</h2><span class="muted">Switch on the sources that “Run all” should include</span></div>
-    <div class="source-list">${src.map(sourceRow).join("")}</div>
+    <div class="section-title"><h2>Sources</h2><span class="muted">Switch on the sources that “Run all” should include${
+      src.length > 1 ? " · drag ⠿ to reorder" : ""
+    }</span></div>
+    <div class="source-list" id="source-list">${src.map((s) => sourceRow(s, src.length > 1)).join("")}</div>
     <p class="muted small" style="margin-top:14px">Tip: <b>Dry run</b> shows exactly what would be copied, updated and deleted without touching anything.</p>
   </div>`;
 }
 
-function sourceRow(s: SourceView): string {
+function sourceRow(s: SourceView, sortable: boolean): string {
   const h = health(s);
   const dIcons = visibleKeys()
     .map((k) => {
@@ -163,8 +165,11 @@ function sourceRow(s: SourceView): string {
   const busy = runActive() || !!holder;
   const runTip = holder ? ' data-tip="Running from the terminal"' : runActive() ? ' data-tip="A run is in progress"' : "";
   const shown = s.targets.filter((t) => provOn(t.kind)).length;
-  return `<div class="card source ${s.includeInRunAll ? "" : "excluded"}">
-    <div class="ficon">${icon("folder", 20)}</div>
+  const grip = sortable
+    ? `<button class="grip" id="grip-${esc(s.id)}" data-grip="${esc(s.id)}" data-tip="Drag to reorder (or focus and use ↑ ↓)" aria-label="Reorder ${esc(s.name)}: use the up and down arrow keys" aria-keyshortcuts="ArrowUp ArrowDown Home End">${icon("grip", 16)}</button>`
+    : "";
+  return `<div class="card source ${sortable ? "sortable" : ""} ${s.includeInRunAll ? "" : "excluded"}" data-id="${esc(s.id)}">
+    ${grip}<div class="ficon">${icon("folder", 20)}</div>
     <div style="min-width:0">
       <div class="name">${esc(s.name)} ${pill(h.cls, h.label)}</div>
       <div class="path ellipsis" title="${esc(s.path)}">${esc(s.path)}${s.stats ? ` · ${bytes(s.stats.bytes)}` : ""}</div>

@@ -3,7 +3,7 @@
   "productName": "Rustash",
   "version": "0.1.0",
   "mainBinaryName": "rustash-gui",
-  "identifier": "dev.rustash.app",
+  "identifier": "dev.rustash.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",

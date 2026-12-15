@@ -138,6 +138,12 @@ pub async fn set_provider_enabled(state: State<'_, AppState>, kind: TargetKind, 
 }
 
 #[tauri::command]
+pub async fn reorder_sources(state: State<'_, AppState>, ids: Vec<String>) -> GResult<()> {
+    let ctx = state.ctx()?;
+    blocking(move || service::reorder_sources(&ctx, &ids)).await
+}
+
+#[tauri::command]
 pub async fn set_include(state: State<'_, AppState>, source_id: String, on: bool) -> GResult<()> {
     let ctx = state.ctx()?;
     blocking(move || service::set_include(&ctx, &source_id, on)).await
@@ -193,6 +199,18 @@ pub async fn path_info(path: String) -> GResult<PathInfo> {
 /// Native folder dialog.
 #[tauri::command]
 pub async fn pick_folder(app: AppHandle, title: String, start: Option<String>) -> GResult<Option<String>> {
+    // Debug builds only: answer from a file instead of opening the dialog
+    // (GUI harness, tools/gui-shots). First line = the picked folder.
+    #[cfg(debug_assertions)]
+    if let Some(file) = std::env::var_os("RUSTASH_TEST_PICK_FOLDER") {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        return Ok(text
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned));
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let mut d = app.dialog().file().set_title(title);
     if let Some(s) = start.filter(|s| Path::new(s).is_dir()) {

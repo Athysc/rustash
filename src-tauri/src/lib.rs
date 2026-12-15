@@ -62,6 +62,7 @@ pub fn run() {
             commands::init_config,
             commands::set_provider_enabled,
             commands::set_include,
+            commands::reorder_sources,
             commands::set_setting,
             commands::save_source,
             commands::delete_source,

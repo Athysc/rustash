@@ -223,8 +223,18 @@ pub fn parse_mod_time(s: &str) -> i64 {
     } else {
         (s.to_owned(), 0)
     };
-    match humantime::parse_rfc3339_weak(&format!("{base}Z")) {
-        Ok(st) => rustash_core::scan::system_time_ns(st) - offset_s * 1_000_000_000,
+    // Fractional seconds are added by hand: going through SystemTime would cut
+    // them to 100 ns on Windows, so the same timestamp would differ by OS.
+    let (whole, frac_ns) = match base.split_once('.') {
+        Some((w, f)) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => {
+            let digits: String = f.chars().chain(std::iter::repeat('0')).take(9).collect();
+            (w.to_owned(), digits.parse::<i64>().unwrap_or(0))
+        }
+        Some(_) => return 0,
+        None => (base, 0),
+    };
+    match humantime::parse_rfc3339_weak(&format!("{whole}Z")) {
+        Ok(st) => rustash_core::scan::system_time_ns(st) + frac_ns - offset_s * 1_000_000_000,
         Err(_) => 0,
     }
 }

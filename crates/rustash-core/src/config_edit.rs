@@ -185,6 +185,41 @@ impl ConfigDocument {
         Ok(())
     }
 
+    /// Put the sources in the order of `ids` (the dashboard's manual order,
+    /// also the order of `rustash list` and of "Run all"). Each source keeps
+    /// its comments. Sources not named keep their relative order at the end;
+    /// unknown ids are an error, so a stale list cannot drop a source.
+    pub fn reorder_sources(&mut self, ids: &[String]) -> Result<(), EditError> {
+        let sources = self.sources_mut();
+        let id_of = |t: &Table| t.get("id").and_then(Item::as_str).unwrap_or_default().to_owned();
+        let known: Vec<String> = sources.iter().map(id_of).collect();
+        if let Some(bad) = ids.iter().find(|i| !known.contains(i)) {
+            return Err(EditError::Other(format!("no source with id `{bad}`")));
+        }
+        // toml_edit writes tables in the order of their position in the parsed
+        // file, not in array order. Note the positions the sources' tables are
+        // written at now, then hand the same positions out in the new order.
+        let mut slots = source_table_positions(&self.doc);
+        slots.sort_unstable();
+        let sources = self.sources_mut();
+        let mut tables: Vec<Table> = sources.iter().cloned().collect();
+        let mut ordered = ArrayOfTables::new();
+        for id in ids {
+            if let Some(i) = tables.iter().position(|t| id_of(t) == *id) {
+                ordered.push(tables.remove(i));
+            }
+        }
+        for t in tables {
+            ordered.push(t);
+        }
+        let mut slots = slots.into_iter();
+        for t in ordered.iter_mut() {
+            renumber_tables(t, &mut slots);
+        }
+        *sources = ordered;
+        Ok(())
+    }
+
     /// Append a source; returns its new id.
     pub fn add_source(&mut self, name: &str, path: &Path) -> Result<String, EditError> {
         let path = path
@@ -404,6 +439,50 @@ fn set_keep_decor(item: &mut Item, mut v: toml_edit::Value) {
 }
 
 /// Write a file atomically: temp file in the same directory, fsync, rename.
+/// Positions of every table under the top-level `sources`, as toml_edit's
+/// writer resolves them (a table without one inherits the previous table's),
+/// in the writer's visiting order. Mirrors toml_edit's `visit_nested_tables`.
+fn source_table_positions(doc: &DocumentMut) -> Vec<isize> {
+    fn walk(t: &Table, top: bool, in_sources: bool, last: &mut isize, out: &mut Vec<isize>) {
+        if !t.is_dotted() {
+            if let Some(p) = t.position() {
+                *last = p;
+            }
+            if in_sources {
+                out.push(*last);
+            }
+        }
+        for (k, v) in t.iter() {
+            let inside = in_sources || (top && k == "sources");
+            match v {
+                Item::Table(c) => walk(c, false, inside, last, out),
+                Item::ArrayOfTables(a) => a.iter().for_each(|c| walk(c, false, inside, last, out)),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(doc.as_table(), true, false, &mut 0, &mut out);
+    out
+}
+
+/// Give `t` and its nested tables the next positions from `slots`, in the
+/// writer's visiting order.
+fn renumber_tables(t: &mut Table, slots: &mut impl Iterator<Item = isize>) {
+    if !t.is_dotted()
+        && let Some(p) = slots.next()
+    {
+        t.set_position(Some(p));
+    }
+    for (_, v) in t.iter_mut() {
+        match v {
+            Item::Table(c) => renumber_tables(c, slots),
+            Item::ArrayOfTables(a) => a.iter_mut().for_each(|c| renumber_tables(c, slots)),
+            _ => {}
+        }
+    }
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path
@@ -437,6 +516,44 @@ mod tests {
 
     #[cfg(unix)]
     const PLAN_SAMPLE: &str = include_str!("../fixtures/plan_sample_config.toml");
+
+    #[test]
+    fn reorder_sources_keeps_comments_and_unnamed_sources() {
+        let src = |id: &str, name: &str| {
+            format!(
+                "[[sources]]\nid = \"{id}\"\nname = \"{name}\"\npath = \"/src/{id}\"\n\
+                 [[sources.targets]]\nid = \"t{id}\"\nkind = \"local\"\npath = \"/dst/{id}\"\n\n"
+            )
+        };
+        let text = format!(
+            "version = 1\n\n# about A\n{}{}# about C\n{}# after the sources\n[defaults.exclude]\nfolders = [\"x\"]\n",
+            src("a", "A"),
+            src("b", "B"),
+            src("c", "C")
+        );
+        let mut d = ConfigDocument::parse(&text).unwrap();
+        d.reorder_sources(&["c".into(), "a".into()]).unwrap();
+        let names: Vec<_> = d.to_config().unwrap().sources.into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["C", "A", "B"]);
+        // Each source keeps its own targets.
+        for s in d.to_config().unwrap().sources {
+            assert_eq!(s.targets[0].id, format!("t{}", s.id));
+        }
+        assert_eq!(d.to_config().unwrap().defaults.exclude.folders, ["x"]);
+        let t = d.text();
+        assert!(t.find("# about C").unwrap() < t.find("id = \"c\"").unwrap());
+        assert!(t.find("# about A").unwrap() < t.find("id = \"a\"").unwrap());
+        assert!(t.find("id = \"c\"").unwrap() < t.find("id = \"a\"").unwrap());
+        assert!(t.find("id = \"tb\"").unwrap() < t.find("# after the sources").unwrap());
+        // Reordering again, and parsing the result again, still works.
+        let mut again = ConfigDocument::parse(&t).unwrap();
+        again.reorder_sources(&["b".into(), "c".into(), "a".into()]).unwrap();
+        let names: Vec<_> = again.to_config().unwrap().sources.into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["B", "C", "A"]);
+        // A stale list from the GUI must not drop or invent sources.
+        assert!(d.reorder_sources(&["nope".into()]).is_err());
+        assert_eq!(d.to_config().unwrap().sources.len(), 3);
+    }
 
     #[test]
     fn put_source_inserts_updates_and_keeps_comments() {

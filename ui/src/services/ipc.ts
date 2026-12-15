@@ -58,6 +58,7 @@ export const api = {
   initConfig: (providers: Providers): Promise<void> => invoke("init_config", { providers }),
   setProviderEnabled: (kind: CloudKind, enabled: boolean): Promise<void> => invoke("set_provider_enabled", { kind, enabled }),
   setInclude: (sourceId: string, on: boolean): Promise<void> => invoke("set_include", { sourceId, on }),
+  reorderSources: (ids: string[]): Promise<void> => invoke("reorder_sources", { ids }),
   setSetting: <K extends keyof Settings>(key: K, value: Settings[K]): Promise<void> => invoke("set_setting", { key, value }),
   saveSource: (input: SourceInput): Promise<string> => invoke("save_source", { input }),
   deleteSource: (id: string): Promise<void> => invoke("delete_source", { id }),
