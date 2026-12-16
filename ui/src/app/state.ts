@@ -1,6 +1,7 @@
 // App state. Views are plain functions that render HTML from this state;
 // actions (app.ts) change it through IPC and call render(). Same structure as
 // the approved mockup, with the fake data replaced by the config + state DB.
+import { baseName } from "../lib/format";
 import type { AutoOpts } from "./snippets";
 import type { ExclDraft, Rule } from "./exclusions";
 import type {
@@ -54,6 +55,8 @@ export interface Draft {
   /** Local destination folders (existing ids kept). */
   locals: TargetDto[];
   localOn: boolean;
+  /** "New folder in…": a picked parent folder waiting for the new folder's name. */
+  newLocal: { parent: string; name: string } | null;
   /** Cloud destinations (one per provider). */
   clouds: Record<NativeCloud, { on: boolean; id: string; path: string }>;
   ex: ExclDraft;
@@ -161,7 +164,45 @@ export function cloudPathError(p: string): string | null {
   if (!t) return "Choose a folder name";
   if (/^([\\/]|[A-Za-z]:)/.test(t)) return "Use a folder path inside the provider, without a leading slash";
   if (t.split(/[\\/]/).some((seg) => seg === "..")) return "The folder path cannot contain ..";
+  if (/[\\/]$/.test(t)) return "Type a name for the new folder";
+  if (/[\\/]\s*[\\/]/.test(t)) return "The parent folder has an empty part (//)";
   return null;
+}
+
+/** A cloud path split for the editor's "Parent folder" and "New folder"
+ *  fields; the config keeps the joined path. */
+export function splitCloudPath(p: string): { parent: string; name: string } {
+  const t = p.trim().replace(/\\/g, "/");
+  const i = t.lastIndexOf("/");
+  return i < 0 ? { parent: "", name: t } : { parent: t.slice(0, i), name: t.slice(i + 1) };
+}
+export function joinCloudPath(parent: string, name: string): string {
+  const p = parent.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  return p ? `${p}/${name.trim()}` : name.trim();
+}
+
+/** The name of one new folder: valid on Windows, macOS and Linux. */
+export function folderNameError(name: string): string | null {
+  const n = name.trim();
+  if (!n) return "Type a name for the new folder";
+  if (n === "." || n === "..") return "That is not a folder name";
+  if (/[\\/]/.test(n)) return "A folder name cannot contain / or \\";
+  // eslint-disable-next-line no-control-regex
+  if (/[<>:"|?*\u0000-\u001f]/.test(n)) return 'A folder name cannot contain < > : " | ? *';
+  if (/[. ]$/.test(n)) return "A folder name cannot end with a dot or a space";
+  return null;
+}
+/** Default name for a new destination folder: the source folder's own name
+ *  (the source's name for a bare drive such as `D:\` or `/`), made safe for any OS. */
+export function defaultFolderName(d: { name: string; path: string }): string {
+  const clean = (v: string) => v.trim().replace(/[\\/:*?"<>|]+/g, "-").replace(/^-+|[-. ]+$/g, "");
+  const base = d.path.trim() ? baseName(d.path.trim()) : "";
+  return (/^[A-Za-z]:$/.test(base) ? "" : clean(base)) || clean(d.name) || "Backup";
+}
+/** `parent` + one folder, using the separator the parent already uses. */
+export function joinLocalPath(parent: string, name: string): string {
+  const sep = parent.includes("\\") && !parent.includes("/") ? "\\" : "/";
+  return /[\\/]$/.test(parent) ? parent + name.trim() : parent + sep + name.trim();
 }
 /** Destinations shown (enabled providers). */
 export const activeTargets = (s: { targets: TargetDto[] }): TargetDto[] => s.targets.filter((t) => provOn(t.kind));

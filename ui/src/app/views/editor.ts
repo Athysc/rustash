@@ -3,7 +3,24 @@
 import { bytes, esc, fmt } from "../../lib/format";
 import { icon } from "../../ui/icons";
 import { PRESETS, autoExcluded, exclCount, ruleText } from "../exclusions";
-import { CLOUD, CLOUD_PREFIX, DEST, NATIVE, S, account, cloudPathError, getSource, provOn, signedIn, sources, ui, type Draft } from "../state";
+import {
+  CLOUD,
+  CLOUD_PREFIX,
+  DEST,
+  NATIVE,
+  S,
+  account,
+  cloudPathError,
+  folderNameError,
+  getSource,
+  joinLocalPath,
+  provOn,
+  signedIn,
+  sources,
+  splitCloudPath,
+  ui,
+  type Draft,
+} from "../state";
 import { destIcon, pill } from "./common";
 
 export interface Validation {
@@ -45,6 +62,7 @@ export function validate(d: Draft): Validation {
     const e = cloudPathError(d.clouds[k].path);
     if (e) errors.push(`${DEST[k].label}: ${e}`);
   }
+  if (d.localOn && d.newLocal?.name.trim()) errors.push("Add or cancel the new local folder you started");
   const seen = new Set<string>();
   for (const t of locals) {
     const k = caseFold() ? norm(t.path).toLowerCase() : norm(t.path);
@@ -134,6 +152,35 @@ function edGeneral(d: Draft): string {
   </div>`;
 }
 
+/** Under the cloud folder fields: the full path, or what is wrong with it. */
+export function cloudHint(k: (typeof CLOUD)[number], path: string): string {
+  const err = cloudPathError(path);
+  if (err) return `<span style="color:var(--err)">${esc(err)}</span>`;
+  const full = `${CLOUD_PREFIX[k]} ${path.trim().replace(/\\/g, "/").split("/").join(" / ")}`;
+  return `Backs up to <span class="mono">${esc(full)}</span>. Missing folders are created on the first run.`;
+}
+
+/** "New folder in…": the picked parent and the new folder's name. */
+export function newLocalHint(n: { parent: string; name: string }): string {
+  const err = n.name.trim() ? folderNameError(n.name) : null;
+  if (err) return `<span style="color:var(--err)">${esc(err)}</span>`;
+  if (!n.name.trim()) return "Type the new folder's name, then press Enter or Add.";
+  return `Adds <span class="mono">${esc(joinLocalPath(n.parent, n.name))}</span>. It is created on the first run if it does not exist yet.`;
+}
+
+function newLocalRow(n: { parent: string; name: string }): string {
+  return `<div class="new-local" role="group" aria-labelledby="new-local-lbl">
+    <div class="label small" id="new-local-lbl">New folder in</div>
+    <div class="row">
+      ${icon("folder", 15)}<span class="mono ellipsis new-local-parent" title="${esc(n.parent)}">${esc(n.parent)}</span>
+      <input class="input sm mono grow" id="new-local-name" data-input="new-local" data-key="new-local" value="${esc(n.name)}" placeholder="New folder name" aria-label="New folder name" aria-describedby="new-local-hint" spellcheck="false">
+      <button class="btn sm primary" id="new-local-add" data-action="new-local-add" ${n.name.trim() && !folderNameError(n.name) ? "" : "disabled"}>Add</button>
+      <button class="btn sm ghost" data-action="new-local-cancel">Cancel</button>
+    </div>
+    <div class="hint" id="new-local-hint" aria-live="polite">${newLocalHint(n)}</div>
+  </div>`;
+}
+
 function edDests(d: Draft): string {
   const localCard = () => {
     const on = d.localOn;
@@ -163,8 +210,10 @@ function edDests(d: Draft): string {
                 .join("")
             : '<div class="list-empty">No folders yet. Add at least one.</div>'
         }</div>
+        ${d.newLocal ? newLocalRow(d.newLocal) : ""}
         <div class="row">
           <button class="btn sm" data-action="pick-folder" data-for="local">${icon("plus", 14)} Add folder…</button>
+          <button class="btn sm" id="new-local-pick" data-action="pick-folder" data-for="local-parent" data-tip="Pick the folder to put it in, then name the new folder; it is created on the first run">${icon("folder", 14)} New folder in…</button>
           <input class="input sm mono grow" id="local-input" data-key="local" placeholder="or type a full path and press Enter" aria-label="Destination folder path">
         </div>
       </div>`
@@ -192,21 +241,27 @@ function edDests(d: Draft): string {
           : a.configured
             ? pill("", "Not signed in")
             : pill("warn", "Not in this build");
-    const pathErr = c.on ? cloudPathError(c.path) : null;
+    const parts = splitCloudPath(c.path);
     const body = c.on
-      ? `<div class="field">
-        <label for="cloud-${k}">Folder</label>
-        <div class="input-group"><span class="input-addon mono small">${esc(CLOUD_PREFIX[k])}</span>
-          <input class="input mono" id="cloud-${k}" data-input="draft" data-path="clouds.${k}.path" value="${esc(c.path)}" placeholder="${k === "onedrive" ? "Documents" : "Rustash/Documents"}" aria-label="${DEST[k].label} folder"></div>
+      ? `<div class="cloud-dest"><div class="cloud-folder">
+        <div class="field">
+          <label for="cloud-${k}-parent">Parent folder <span class="muted small" style="font-weight:400">(optional)</span></label>
+          <div class="input-group"><span class="input-addon mono small">${esc(CLOUD_PREFIX[k])}</span>
+            <input class="input mono" id="cloud-${k}-parent" data-input="cloud-part" data-k="${k}" value="${esc(parts.parent)}" placeholder="${k === "onedrive" ? "top level" : "Rustash"}" aria-describedby="cloud-${k}-hint"></div>
+        </div>
+        <div class="field">
+          <label for="cloud-${k}">New folder</label>
+          <input class="input mono" id="cloud-${k}" data-input="cloud-part" data-k="${k}" value="${esc(parts.name)}" placeholder="Documents" aria-describedby="cloud-${k}-hint">
+        </div>
+      </div>
+      <div class="hint" id="cloud-${k}-hint">${cloudHint(k, c.path)}</div>
         <div class="hint">${
-          pathErr
-            ? `<span style="color:var(--err)">${esc(pathErr)}</span>`
-            : k === "onedrive"
-              ? "Inside the Rustash app folder; created on the first run. Rustash cannot see the rest of your OneDrive."
-              : k === "icloud"
-                ? "Created in iCloud Drive on the first run. iCloud keeps no checksums, so changes are found by size and modification time. Large first uploads are slow."
-                : "Created in My Drive on the first run. Rustash only sees the files it created."
-        }</div>
+          k === "onedrive"
+            ? "Inside the Rustash app folder. Rustash cannot see the rest of your OneDrive."
+            : k === "icloud"
+              ? "iCloud keeps no checksums, so changes are found by size and modification time. Large first uploads are slow."
+              : "Rustash only sees the files it created in My Drive."
+        }</div></div>
         ${ok ? "" : `<div class="banner warn small" style="margin-top:8px">${icon("alert", 14)}<div class="grow">Not signed in to ${DEST[k].label}. <button class="link-btn" data-action="go" data-view="accounts">Sign in on Accounts</button></div></div>`}
       </div>`
       : "";

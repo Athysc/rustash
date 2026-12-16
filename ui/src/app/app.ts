@@ -12,8 +12,12 @@ import {
   NATIVE,
   S,
   account,
+  defaultFolderName,
+  folderNameError,
   getSource,
   included,
+  joinCloudPath,
+  joinLocalPath,
   live,
   runActive,
   runnableTargets,
@@ -29,7 +33,7 @@ import { applyTheme, followSystemTheme } from "./theme";
 import { confirmBody, confirmFoot, dryRunBody, dryRunFoot, viewActivity } from "./views/activity";
 import { viewAccounts, viewAutomation, viewSettings, licensesBody } from "./views/configure";
 import { renderSidebar, viewConfigError, viewDashboard } from "./views/dashboard";
-import { editorFoot, previewPanel, validate, viewEditor } from "./views/editor";
+import { cloudHint, editorFoot, newLocalHint, previewPanel, validate, viewEditor } from "./views/editor";
 import { viewHistory } from "./views/history";
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string, r: ParentNode = document) => r.querySelector(s) as T | null;
@@ -466,6 +470,7 @@ function draftFrom(s: SourceView | null, path = ""): Draft {
     ex: s ? fromDto(s.exclude) : newSourceDraft(),
     pathInfo: null,
     localInfo: {},
+    newLocal: null,
     saving: false,
   };
 }
@@ -475,9 +480,9 @@ function cloudDraft(s: SourceView | null, k: NativeCloud): Draft["clouds"][Nativ
   return { on: !!t, id: t?.id ?? "", path: t?.path ?? "" };
 }
 
-/** Default folder for a new cloud destination: named after the source. */
-export function defaultCloudPath(k: NativeCloud, name: string): string {
-  const n = name.trim().replace(/[\\/:*?"<>|]+/g, "-") || "Backup";
+/** Default folder for a new cloud destination: named after the source folder. */
+export function defaultCloudPath(k: NativeCloud, d: Pick<Draft, "name" | "path">): string {
+  const n = defaultFolderName(d);
   return k === "onedrive" ? n : `Rustash/${n}`;
 }
 
@@ -641,6 +646,17 @@ function changeLocal(i: number, path: string): void {
   void refreshLocalInfo(p);
   render();
   restoreFocus(`chg-local-${i}`);
+}
+
+/** "New folder in…" → Add: the picked parent plus the typed name becomes a
+ *  local destination; the first run creates the folder. */
+function addNewLocal(): void {
+  const d = ui.draft;
+  const n = d?.newLocal;
+  if (!d || !n || folderNameError(n.name)) return;
+  d.newLocal = null;
+  addLocal(joinLocalPath(n.parent, n.name));
+  restoreFocus("new-local-pick");
 }
 
 async function saveSource(): Promise<void> {
@@ -1166,7 +1182,7 @@ const A: Record<string, Act> = {
     const k = el.dataset.k as NativeCloud;
     const c = d.clouds[k];
     c.on = !c.on;
-    if (c.on && !c.path.trim()) c.path = defaultCloudPath(k, d.name);
+    if (c.on && !c.path.trim()) c.path = defaultCloudPath(k, d);
     render();
     restoreFocus(c.on ? `cloud-${k}` : `dc-${k}`);
   },
@@ -1252,6 +1268,13 @@ const A: Record<string, Act> = {
     go("dashboard");
   },
   "save-source": () => void saveSource(),
+  "new-local-add": () => addNewLocal(),
+  "new-local-cancel": () => {
+    if (!ui.draft) return;
+    ui.draft.newLocal = null;
+    render();
+    restoreFocus("new-local-pick");
+  },
   "pick-folder": async (el) => {
     const d = ui.draft;
     if (!d) return;
@@ -1266,10 +1289,20 @@ const A: Record<string, Act> = {
           ? "Choose a destination folder"
           : kind === "local-change"
             ? "Choose a new destination folder"
-            : "Choose a folder to exclude";
-    const start = kind === "rule" || kind === "source" ? d.path : current ? current.path : (d.locals.at(-1)?.path ?? "");
+            : kind === "local-parent"
+              ? "Choose where to create the new folder"
+              : "Choose a folder to exclude";
+    const start =
+      kind === "rule" || kind === "source"
+        ? d.path
+        : current
+          ? current.path
+          : kind === "local-parent" && d.newLocal
+            ? d.newLocal.parent
+            : (d.locals.at(-1)?.path ?? "");
     // An existing destination opens in itself; a new one next to the last one.
-    const from = kind === "local" || (current && !d.localInfo[current.path]?.exists) ? dirOf(start) : start;
+    const from =
+      kind === "local" || (kind === "local-parent" && !d.newLocal) || (current && !d.localInfo[current.path]?.exists) ? dirOf(start) : start;
     const p = await api.pickFolder(title, from).catch((e) => {
       toast(errText(e), "err");
       return null;
@@ -1283,7 +1316,14 @@ const A: Record<string, Act> = {
       render();
       void refreshPathInfo();
     } else if (kind === "local") addLocal(p);
-    else if (current) changeLocal(at, p);
+    else if (kind === "local-parent") {
+      d.newLocal = { parent: p, name: d.newLocal?.name.trim() ? d.newLocal.name : defaultFolderName(d) };
+      d.localOn = true;
+      render();
+      restoreFocus("new-local-name");
+      // Prefilled with the source folder's name: selected, so typing replaces it.
+      $<HTMLInputElement>("#new-local-name")?.select();
+    } else if (current) changeLocal(at, p);
     else {
       const root = d.path.replace(/[\\/]+$/, "");
       const np = p.replace(/\\/g, "/");
@@ -1590,6 +1630,27 @@ const I: Record<string, (el: HTMLInputElement) => void> = {
       pathTimer = window.setTimeout(() => void refreshPathInfo(), 300);
     }
   },
+  "new-local": (el) => {
+    const n = ui.draft?.newLocal;
+    if (!n) return;
+    n.name = el.value;
+    const h = $("#new-local-hint");
+    if (h) h.innerHTML = newLocalHint(n);
+    const b = $<HTMLButtonElement>("#new-local-add");
+    if (b) b.disabled = !n.name.trim() || !!folderNameError(n.name);
+    refreshEditorChrome();
+  },
+  "cloud-part": (el) => {
+    const k = el.dataset.k as NativeCloud;
+    const c = ui.draft?.clouds[k];
+    if (!c) return;
+    const parent = $<HTMLInputElement>(`#cloud-${k}-parent`)?.value ?? "";
+    const name = $<HTMLInputElement>(`#cloud-${k}`)?.value ?? "";
+    c.path = joinCloudPath(parent, name);
+    const h = $(`#cloud-${k}-hint`);
+    if (h) h.innerHTML = cloudHint(k, c.path);
+    refreshEditorChrome();
+  },
   "hist-q": (el) => {
     ui.hist.q = el.value;
     render();
@@ -1781,6 +1842,11 @@ function wire(): void {
     if (key === "rule" && e.key === "Enter") {
       e.preventDefault();
       addRule();
+      return;
+    }
+    if (key === "new-local" && (e.key === "Enter" || e.key === "Escape")) {
+      e.preventDefault();
+      A[e.key === "Enter" ? "new-local-add" : "new-local-cancel"]!(t, e);
       return;
     }
     if (key === "local" && e.key === "Enter") {

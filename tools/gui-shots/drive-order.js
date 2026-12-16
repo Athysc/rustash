@@ -1,6 +1,6 @@
 // GUI_SHOTS=order: the dashboard's manual source order (drag the grip with
 // the pointer, and ↑ / ↓ / Home / End on a focused grip) and changing a local
-// destination folder in the editor. run.sh sets up three sources with the
+// destination folder and adding one with "New folder in…" in the editor. run.sh sets up three sources with the
 // CLI and checks afterwards that the CLI sees the order the GUI saved.
 // The native folder dialog is bypassed: the "pick:<path>" mark makes run.sh
 // write the answer to RUSTASH_TEST_PICK_FOLDER (debug builds only).
@@ -96,12 +96,41 @@
     await waitFor(() => rows().includes(nextPick), "new path shown");
     if (rows().includes(oldTarget.path)) throw new Error("old path still listed");
     await mark(`order-${ENV.pass}-5-dest-changed`);
+
+    // "New folder in…": pick the parent, type a name, Enter adds parent/name.
+    await mark(`pick:${ENV.backup}`, 600);
+    $("#new-local-pick").click();
+    const nameBox = await waitFor(() => document.querySelector("#new-local-name"), "new folder name box");
+    if (document.activeElement !== nameBox) throw new Error("focus is not in the new folder name box");
+    // Prefilled with the source folder's name, selected so typing replaces it.
+    if (nameBox.value !== docs.path.split(/[\\/]/).pop()) throw new Error("name not prefilled: " + nameBox.value);
+    if (nameBox.selectionStart !== 0 || nameBox.selectionEnd !== nameBox.value.length) throw new Error("prefilled name not selected");
+    const typeName = (v) => {
+      nameBox.value = v;
+      nameBox.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    typeName("bad:name");
+    if (!$("#new-local-add").disabled || !/cannot contain/.test($("#new-local-hint").textContent)) throw new Error("bad name accepted");
+    if (!$('[data-action="save-source"]').disabled) throw new Error("save allowed with a pending new folder");
+    const fresh = `Fresh-${ENV.pass}`;
+    typeName(fresh);
+    if ($("#new-local-add").disabled) throw new Error("good name refused");
+    await mark(`order-${ENV.pass}-6-new-folder-named`);
+    nameBox.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    const freshPath = `${ENV.backup}/${fresh}`;
+    await waitFor(() => rows().includes(freshPath), "new folder listed");
+    if (document.querySelector("#new-local-name")) throw new Error("new folder row still open");
+    await waitFor(() => [...document.querySelectorAll(".list-row")].some((r) => r.textContent.includes(fresh) && r.textContent.includes("will be created")), "will be created note");
+    await mark(`order-${ENV.pass}-7-new-folder-added`);
+
     $('[data-action="save-source"]').click();
     await waitFor(() => !document.querySelector("#tab-dests"), "back on the dashboard");
     const after = (await inv("snapshot")).sources.find((s) => s.id === docs.id).targets.filter((t) => t.kind === "local");
-    if (after.length !== 1 || after[0].path !== nextPick) throw new Error("destination not changed: " + JSON.stringify(after));
+    // The dark pass starts from the light pass's config, so compare with the start.
+    const want = [nextPick, ...docs.targets.filter((t) => t.kind === "local").slice(1).map((t) => t.path), freshPath];
+    if (after.map((t) => t.path).join() !== want.join()) throw new Error("destinations not saved: " + JSON.stringify(after));
     if (after[0].id === oldTarget.id) throw new Error("changed destination kept the old id");
-    await inv("dev_mark", { name: `info:Documents destination now ${after[0].path}` });
+    await inv("dev_mark", { name: `info:Documents destinations now ${after.map((t) => t.path).join(", ")}` });
     await mark("done", 200);
   } catch (e) {
     await inv("dev_mark", { name: "error:" + (e && e.message ? e.message : e) });

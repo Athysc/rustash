@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AccountView, Snapshot, TargetDto } from "../../services/types";
 import { newSourceDraft } from "../exclusions";
-import { S, cloudPathError, runnableTargets, signedIn, type Draft } from "../state";
+import { S, cloudPathError, defaultFolderName, folderNameError, joinCloudPath, joinLocalPath, runnableTargets, signedIn, splitCloudPath, type Draft } from "../state";
 import { validate } from "../views/editor";
 
 function acct(kind: AccountView["kind"], state: AccountView["state"]): AccountView {
@@ -37,6 +37,7 @@ function draft(over: Partial<Draft> = {}): Draft {
     ex: newSourceDraft(),
     pathInfo: null,
     localInfo: {},
+    newLocal: null,
     saving: false,
     ...over,
   };
@@ -57,6 +58,44 @@ describe("cloud destinations", () => {
     expect(cloudPathError("/abs")).toMatch(/leading slash/);
     expect(cloudPathError("C:/x")).toMatch(/leading slash/);
     expect(cloudPathError("a/../b")).toMatch(/\.\./);
+    expect(cloudPathError("Rustash/")).toMatch(/name for the new folder/);
+    expect(cloudPathError("a//b")).toMatch(/empty part/);
+  });
+
+  it("splits and joins a cloud path as parent + new folder", () => {
+    expect(splitCloudPath("Rustash/Work/Docs")).toEqual({ parent: "Rustash/Work", name: "Docs" });
+    expect(splitCloudPath("Docs")).toEqual({ parent: "", name: "Docs" });
+    expect(joinCloudPath("Rustash/Work/", " Docs ")).toBe("Rustash/Work/Docs");
+    expect(joinCloudPath("  ", "Docs")).toBe("Docs");
+    expect(joinCloudPath("Rustash", "")).toBe("Rustash/");
+    expect(cloudPathError(joinCloudPath("Rustash", ""))).toMatch(/name for the new folder/);
+    for (const p of ["Rustash/Work/Docs", "Docs"]) {
+      const { parent, name } = splitCloudPath(p);
+      expect(joinCloudPath(parent, name)).toBe(p);
+    }
+  });
+
+  it("names a new destination folder after the source folder", () => {
+    expect(defaultFolderName({ name: "Work stuff", path: "/home/me/Documents/" })).toBe("Documents");
+    expect(defaultFolderName({ name: "Photos", path: "C:\\Users\\me\\Pictures" })).toBe("Pictures");
+    expect(defaultFolderName({ name: "Whole drive", path: "D:\\" })).toBe("Whole drive");
+    expect(defaultFolderName({ name: "Root", path: "/" })).toBe("Root");
+    expect(defaultFolderName({ name: "", path: "" })).toBe("Backup");
+    expect(defaultFolderName({ name: "a:b?", path: "" })).toBe("a-b");
+    expect(folderNameError(defaultFolderName({ name: "x", path: "/home/me/notes." }))).toBeNull();
+  });
+
+  it("checks a new local folder name and joins it to its parent", () => {
+    expect(folderNameError("Backup 2026")).toBeNull();
+    expect(folderNameError(" ")).toMatch(/Type a name/);
+    expect(folderNameError("..")).toMatch(/not a folder name/);
+    expect(folderNameError("a/b")).toMatch(/cannot contain \//);
+    expect(folderNameError("a:b")).toMatch(/cannot contain </);
+    expect(folderNameError("name.")).toMatch(/dot or a space/);
+    expect(joinLocalPath("/run/media/me/USB", "Docs")).toBe("/run/media/me/USB/Docs");
+    expect(joinLocalPath("/", "Docs")).toBe("/Docs");
+    expect(joinLocalPath("D:\\Backups", "Docs")).toBe("D:\\Backups\\Docs");
+    expect(joinLocalPath("D:\\", "Docs")).toBe("D:\\Docs");
   });
 
   it("runs every enabled cloud provider, iCloud included", () => {

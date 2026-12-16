@@ -132,6 +132,14 @@ Edit a source with its menu (*…* → *Edit*):
   To move a local destination to another folder, click **Change…** next to it. The new folder
   counts as a new destination: the old folder and its files are left as they are, and the
   first-run check applies to the new one.
+  To back up into a folder that does not exist yet, click **New folder in…**, pick the folder to
+  put it in (for example the root of your external drive), and press **Add** (or Enter). The
+  name starts out as the source folder's name; type over it to choose another. The first run
+  creates the folder.
+  Each cloud destination has a **Parent folder** (optional; leave it empty for the top level)
+  and a **New folder** name, which starts out as the source folder's name. The line underneath shows the full path, for example
+  `My Drive / Backups / 2026 / Documents`; any of those folders that are missing are created on
+  the first run.
 - **Exclusions**: see below.
 
 An external drive that is not plugged in is simply reported as *not available*; the other

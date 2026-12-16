@@ -98,13 +98,27 @@
       click("#tab-dests");
       click("#dc-gdrive");
       await sleep(200);
+      // Switched on, the new folder is named after the source folder.
+      const srcBase = R.S.snap.sources[0].path.split(/[\\/]/).pop();
+      if ($("#cloud-gdrive-parent").value !== "Rustash" || $("#cloud-gdrive").value !== srcBase)
+        throw new Error(`default ${$("#cloud-gdrive-parent").value} / ${$("#cloud-gdrive").value}, want Rustash / ${srcBase}`);
+      // Parent folder + new folder: a nested path the first run creates.
+      type("#cloud-gdrive-parent", "Backups/2026");
+      type("#cloud-gdrive", "");
+      if (!/name for the new folder/.test($("#cloud-gdrive-hint").textContent)) throw new Error("empty new folder accepted");
+      type("#cloud-gdrive", "Docs");
+      if (!$("#cloud-gdrive-hint").textContent.includes("My Drive / Backups / 2026 / Docs")) throw new Error("hint: " + $("#cloud-gdrive-hint").textContent);
       click("#dc-onedrive");
       await sleep(300);
       await mark("c07-editor-cloud-dests");
       click('[data-action="save-source"]');
       await waitFor(() => R.ui.view === "dashboard" && R.S.snap.sources[0].targets.length === 3, "saved with cloud targets");
+      const gd = R.S.snap.sources[0].targets.find((t) => t.kind === "gdrive");
+      if (gd.path !== "Backups/2026/Docs") throw new Error("Google Drive path saved as " + gd.path);
       R.A.run({ dataset: { id: R.S.snap.sources[0].id } });
       await waitFor(() => R.live.run && R.live.run.finished, "cloud run", 300000);
+      const jobs = [...R.live.run.jobs.values()].map((j) => `${j.kind}:${j.done ? j.done.status : "?"}:${j.location}`);
+      await inv("dev_mark", { name: "info:jobs " + jobs.join(" | ") });
       R.go("dashboard");
       await sleep(800);
       await mark("c08-dashboard-after-cloud-run");
