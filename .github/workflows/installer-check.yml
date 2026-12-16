@@ -112,6 +112,48 @@ jobs:
           if (Test-Path (Join-Path $dir 'rustash.exe')) { throw "rustash.exe left behind after uninstall" }
           Write-Host "install + PATH + uninstall OK"
 
+      # NSIS cannot read a registry string longer than NSIS_MAX_STRLEN: it gets
+      # an empty one instead. The hook must then leave PATH alone, never
+      # replace it with just the install folder.
+      - name: User PATH survives install and uninstall (short, long, very long)
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1).FullName
+          $dir = Join-Path $env:LOCALAPPDATA 'Rustash'
+          $key = 'HKCU:\Environment'
+          $saved = (Get-Item $key).GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+          $readPath = { (Get-Item $key).GetValue('Path', $null, 'DoNotExpandEnvironmentNames') }
+          function Fake([int]$n) { (1..$n | ForEach-Object { "C:\fake\tools-$_-abcdefghijklmnop" }) -join ';' }
+          $cases = [ordered]@{
+            short = '%USERPROFILE%\bin;C:\fake\one;C:\fake\two'
+            long = Fake 32      # about 1100 characters: over the stock 1024
+            verylong = Fake 260 # about 9000 characters: over the 8192 build too
+          }
+          try {
+            foreach ($name in $cases.Keys) {
+              $before = $cases[$name]
+              Set-ItemProperty -Path $key -Name Path -Value $before -Type ExpandString
+              $p = Start-Process -FilePath $exe -ArgumentList '/S' -Wait -PassThru
+              if ($p.ExitCode -ne 0) { throw "${name}: installer exit $($p.ExitCode)" }
+              $after = & $readPath
+              $want = @($before -split ';')
+              $got = @($after -split ';' | Where-Object { $_ -ne $dir })
+              if (($got -join ';') -ne ($want -join ';')) { throw "${name}: PATH entries changed by the installer ($($before.Length) -> $($after.Length) characters)" }
+              $added = ($after -split ';') -contains $dir
+              Write-Host "$name ($($before.Length) characters): entries kept; install folder added: $added"
+              if ($name -eq 'short' -and -not $added) { throw "short: install folder not added" }
+              $u = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+              if ($u.ExitCode -ne 0) { throw "${name}: uninstaller exit $($u.ExitCode)" }
+              Start-Sleep -Seconds 5
+              $final = & $readPath
+              if ($final -ne $before) { throw "${name}: PATH differs after uninstall ($($before.Length) -> $($final.Length) characters)" }
+            }
+            Write-Host "user PATH preserved in every case"
+          } finally {
+            if ($null -eq $saved) { Remove-ItemProperty -Path $key -Name Path -ErrorAction SilentlyContinue }
+            else { Set-ItemProperty -Path $key -Name Path -Value $saved -Type ExpandString }
+          }
+
       - uses: actions/upload-artifact@v6
         with:
           name: rustash-windows-nsis-unreleased
