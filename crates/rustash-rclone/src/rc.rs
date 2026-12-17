@@ -218,7 +218,8 @@ pub fn run_job(
     };
     let group = format!("job/{id}");
     let mut last = 0u64;
-    let mut wait = Duration::from_millis(50);
+    // Short first waits: most jobs (stat, mkdir on fast remotes) finish at once.
+    let mut wait = Duration::from_millis(10);
     loop {
         if cancelled() {
             let _ = rc.call("job/stop", json!({ "jobid": id }));

@@ -535,7 +535,7 @@ fn run(explicit: Option<PathBuf>, a: RunArgs) -> ExitCode {
     let human;
     let ui: &dyn rustash_core::report::RunUi = match a.output {
         Output::Human => {
-            human = run_cmd::HumanUi::new(display);
+            human = run_cmd::HumanUi::new(display, cancel.clone());
             &human
         }
         Output::Json => &run_cmd::JsonUi,

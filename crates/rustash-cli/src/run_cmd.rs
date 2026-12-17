@@ -4,6 +4,7 @@
 use crate::Output;
 use crate::style::{self, Style, n, pad, tilde};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use rustash_core::cancel::Cancel;
 use rustash_core::model::TargetKind;
 use rustash_core::report::{Event, JobPhase, JobReport, JobStatus, RunUi, TripReason, TrippedJob};
 use std::collections::{HashMap, HashSet};
@@ -70,10 +71,12 @@ pub struct HumanUi {
     d: Display,
     mp: MultiProgress,
     st: Mutex<State>,
+    /// Ctrl-C's flag: the deletion prompt stops waiting when it is set.
+    cancel: Cancel,
 }
 
 impl HumanUi {
-    pub fn new(d: Display) -> Self {
+    pub fn new(d: Display, cancel: Cancel) -> Self {
         let mp = MultiProgress::with_draw_target(if d.progress {
             ProgressDrawTarget::stdout()
         } else {
@@ -83,6 +86,7 @@ impl HumanUi {
             d,
             mp,
             st: Mutex::new(State::default()),
+            cancel,
         }
     }
 
@@ -542,9 +546,14 @@ impl RunUi for HumanUi {
             };
             print!("{} {} {} ", s.cyan("?"), s.bold(&q), s.dim("[y/N]"));
             let _ = std::io::stdout().flush();
-            let mut line = String::new();
-            let ok = std::io::stdin().lock().read_line(&mut line).is_ok();
-            let yes = ok && matches!(line.trim().to_lowercase().as_str(), "y" | "yes");
+            // Read the answer on its own thread, so Ctrl-C (which only sets
+            // the flag) ends the wait at once instead of after Enter.
+            let Some(line) = read_line_or_cancel(&self.cancel) else {
+                println!();
+                println!("{}", s.dim("  cancelled: nothing is deleted"));
+                return Some(false);
+            };
+            let yes = matches!(line.trim().to_lowercase().as_str(), "y" | "yes");
             if yes {
                 println!("{}", s.dim("  ok, all remaining deletions in this run will proceed"));
             } else {
@@ -552,6 +561,30 @@ impl RunUi for HumanUi {
             }
             Some(yes)
         })
+    }
+}
+
+/// One line from stdin (empty if it is closed), or `None` when `cancel` is
+/// set first. The reader thread may stay blocked until the process exits.
+fn read_line_or_cancel(cancel: &Cancel) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // A read error or a closed stdin answers "no" (an empty line).
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line).is_err() {
+            line.clear();
+        }
+        let _ = tx.send(line);
+    });
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => return Some(line),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Some(String::new()),
+        }
     }
 }
 

@@ -436,6 +436,82 @@ fn tty_prompt_confirms_or_declines_once() {
     assert!(!exists(&e.p("Backup/Documents/t0.txt")));
 }
 
+/// Ctrl-C while the deletion question waits: the run stops at once (no
+/// Enter needed), nothing is deleted, and it exits 130 as cancelled.
+#[cfg(target_os = "linux")]
+#[test]
+fn ctrl_c_at_the_deletion_prompt_cancels() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    if std::process::Command::new("script").arg("--version").output().is_err() {
+        eprintln!("skipping: `script` not available");
+        return;
+    }
+    let e = Env::new();
+    e.setup();
+    for i in 0..15 {
+        fs::write(e.p(&format!("Documents/t{i}.txt")), "x").unwrap();
+    }
+    e.cmd().arg("run").assert().success();
+    for i in 0..15 {
+        fs::remove_file(e.p(&format!("Documents/t{i}.txt"))).unwrap();
+    }
+    let bin = assert_cmd::cargo::cargo_bin("rustash");
+    let mut child = std::process::Command::new("script")
+        .args(["-q", "-e", "-c"])
+        .arg(format!("{} run", bin.display()))
+        .arg("/dev/null")
+        .env("RUSTASH_CONFIG", e.p("config.toml"))
+        .env("RUSTASH_DATA_DIR", e.p("data"))
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let mut stdout = child.stdout.take().unwrap();
+    let o = out.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            o.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    let t0 = Instant::now();
+    while !out.lock().unwrap().contains("[y/N]") {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "no prompt: {}",
+            out.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut stdin = child.stdin.take().unwrap();
+    // ^C typed at the terminal: the pty sends SIGINT to rustash.
+    stdin.write_all(b"\x03").unwrap();
+    stdin.flush().unwrap();
+    let t1 = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if t1.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("still waiting at the prompt after Ctrl-C: {}", out.lock().unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(stdin);
+    reader.join().unwrap();
+    let out = out.lock().unwrap().clone();
+    assert_eq!(status.code(), Some(130), "{out}");
+    assert!(out.contains("nothing is deleted"), "{out}");
+    assert!(exists(&e.p("Backup/Documents/t0.txt")), "nothing was trashed");
+}
+
 #[test]
 fn notify_and_log_files() {
     let e = Env::new();

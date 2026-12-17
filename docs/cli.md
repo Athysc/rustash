@@ -92,9 +92,11 @@ file `.rustash-job` at the root of the target folder says which kind of folder i
   has the same content whoever writes it, so file sources writing it together lose nothing.
 - `rustash doctor` reports a shared folder, and reports the conflicts above as errors.
 
-Press **Ctrl-C** once to stop after the files in flight (temporary files are removed, the run is
-recorded as cancelled, exit 130); press it twice to quit at once. The next run picks up where it
-stopped.
+Press **Ctrl-C** once to stop: nothing new is started, transfers in progress are abandoned
+(temporary files are removed; on iCloud the rclone request in flight is stopped), nothing is
+trashed or deleted after that point, the run is recorded as cancelled and exits 130. Ctrl-C also
+answers a waiting deletion question with "no". Press it twice to quit at once. The next run picks
+up where it stopped.
 
 ## Output
 

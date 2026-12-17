@@ -426,6 +426,12 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 jobs.push(blocked_job(job, si, t, (status, avail.message(t.kind))));
                 continue;
             }
+            // Cancelled while an earlier destination was being prepared.
+            if cancel.is_cancelled() {
+                cancelled = true;
+                jobs.push(blocked_job(job, si, t, (JobStatus::Cancelled, "interrupted".into())));
+                continue;
+            }
             let backend = match open(t) {
                 Ok(b) => b,
                 Err(e) => {
@@ -433,6 +439,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                     continue;
                 }
             };
+            backend.set_cancel(cancel);
             let location = backend.location();
             let phase_loc = location.clone();
             let mut p = Prepared {
@@ -602,6 +609,16 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             p.backend = Some(backend);
             jobs.push(p);
         }
+        // A step that failed because Cancel aborted its request is reported
+        // as cancelled, not as an unavailable or failed destination.
+        if cancel.is_cancelled() {
+            for j in &mut jobs[first_job..] {
+                if matches!(j.blocked, Some((JobStatus::Unavailable | JobStatus::Failed, _))) {
+                    cancelled = true;
+                    j.blocked = Some((JobStatus::Cancelled, "interrupted".into()));
+                }
+            }
+        }
 
         // Missing / empty source guard (not overridable by the confirmation).
         let runnable = |j: &Prepared<'_>| j.blocked.is_none() && j.backend.is_some();
@@ -692,6 +709,13 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 Some(a) => (a, "prompt"),
                 None => (false, "non_interactive"),
             }
+        };
+        // Cancel while the question was open: nothing is deleted, and the
+        // record says why.
+        let (answer, how) = if cancel.is_cancelled() {
+            (false, "cancelled")
+        } else {
+            (answer, how)
         };
         confirmed = Some(answer);
         ui.event(&Event::ConfirmationAnswered { confirmed: answer, how });
@@ -796,6 +820,17 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             let adopt = matches!(j.trip, Some(TripReason::ForeignMarker { .. })) && allow_deletes;
             claim_folder(backend, locks, &holder, src, j.target, config, adopt)
         };
+        // Cancelled during the setup (its requests may have been aborted):
+        // stop before cleaning up or pruning anything.
+        if cancel.is_cancelled() {
+            cancelled = true;
+            rep.status = JobStatus::Cancelled;
+            rep.message = Some("interrupted".into());
+            finish_job(&mut rep, t0);
+            ui.event(&Event::TargetDone(Box::new(rep.clone())));
+            reports.push(rep);
+            continue;
+        }
         if let Err(e) = setup {
             rep.status = JobStatus::Failed;
             rep.message = Some(e);
@@ -814,7 +849,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 });
             }
         }
-        if safety.deletion_mode == DeletionMode::Trash {
+        if safety.deletion_mode == DeletionMode::Trash && !cancel.is_cancelled() {
             match trash::prune(backend, now, safety.trash_retention_days) {
                 Ok(p) => {
                     for (rel, e) in p.errors {

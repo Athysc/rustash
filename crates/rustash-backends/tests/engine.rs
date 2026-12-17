@@ -1297,3 +1297,104 @@ fn marker_setup_waits_for_another_run_on_the_same_folder() {
     assert_eq!(r.exit_code, 0, "{r:#?}");
     assert!(f.dst.join("report.pdf").exists());
 }
+
+/// Presses Cancel when the first event matching `at` arrives.
+struct CancelAt(Cancel, fn(&Event) -> bool);
+
+impl RunUi for CancelAt {
+    fn event(&self, e: &Event) {
+        if (self.1)(e) {
+            self.0.cancel();
+        }
+    }
+    fn confirm_deletions(&self, _: &[TrippedJob]) -> Option<bool> {
+        None
+    }
+}
+
+/// A mirrored target with one file deleted from the source since (a
+/// pending trash move), and the run cancelled at `at`.
+fn cancelled_at(at: fn(&Event) -> bool) -> (Fixture, RunReport) {
+    let mut f = Fixture::new();
+    let cfg = f.config("");
+    f.write("keep.txt", "k");
+    f.write("gone.txt", "g");
+    assert_eq!(f.run(&cfg, false).exit_code, 0);
+    fs::remove_file(f.src.join("gone.txt")).unwrap();
+    f.write("new/n.txt", "n");
+    let cancel = Cancel::new();
+    let ui = CancelAt(cancel.clone(), at);
+    let r = f.run_with(&cfg, req(true), &ui, &cancel, SystemTime::now());
+    assert!(r.cancelled, "{r:#?}");
+    assert_eq!(r.exit_code, 130);
+    assert_eq!(r.targets[0].status, JobStatus::Cancelled, "{:#?}", r.targets);
+    assert_eq!(f.db.history(1, None).unwrap()[0].status, "cancelled");
+    // Nothing was trashed or deleted, and no temp file is left behind.
+    assert!(f.dst.join("gone.txt").exists());
+    assert!(trash_files(&f.dst).is_empty());
+    assert!(tree(&f.dst).iter().all(|p| !p.contains(".rustash-part-")));
+    (f, r)
+}
+
+#[test]
+fn cancel_during_scan() {
+    let (f, _) = cancelled_at(|e| matches!(e, Event::ScanStarted { .. }));
+    assert!(!f.dst.join("new").exists(), "nothing copied after a cancelled scan");
+}
+
+#[test]
+fn cancel_while_connecting_to_the_destination() {
+    let (f, r) = cancelled_at(|e| matches!(e, Event::JobPhase { .. }));
+    assert!(!f.dst.join("new").exists());
+    assert_eq!(r.targets[0].message.as_deref(), Some("interrupted"));
+}
+
+#[test]
+fn cancel_while_preparing_skips_cleanup_and_prune() {
+    let (f, _) = cancelled_at(|e| {
+        matches!(
+            e,
+            Event::JobPhase {
+                phase: rustash_core::report::JobPhase::Preparing,
+                ..
+            }
+        )
+    });
+    assert!(!f.dst.join("new").exists());
+}
+
+#[test]
+fn cancel_before_trash_moves_keeps_everything() {
+    // Cancelled once the copies are done: the trash phase never starts.
+    let (f, r) = cancelled_at(|e| matches!(e, Event::FileDone { action: "copy", .. }));
+    assert_eq!(fs::read_to_string(f.dst.join("new/n.txt")).unwrap(), "n");
+    assert_eq!(r.targets[0].trashed, 0);
+}
+
+#[test]
+fn cancel_while_preparing_does_not_prune_expired_trash() {
+    let mut f = Fixture::new();
+    let cfg = f.config("trash_retention_days = 30");
+    f.write("a", "1");
+    f.write("b", "2");
+    let t0 = SystemTime::now();
+    f.run_with(&cfg, req(false), &NullUi, &Cancel::new(), t0);
+    fs::remove_file(f.src.join("a")).unwrap();
+    f.run_with(&cfg, req(false), &NullUi, &Cancel::new(), t0);
+    assert_eq!(trash_files(&f.dst), ["a"]);
+    // 31 days later the trash would be pruned, but the run is cancelled first.
+    let cancel = Cancel::new();
+    let ui = CancelAt(cancel.clone(), |e| {
+        matches!(
+            e,
+            Event::JobPhase {
+                phase: rustash_core::report::JobPhase::Preparing,
+                ..
+            }
+        )
+    });
+    let r = f.run_with(&cfg, req(false), &ui, &cancel, t0 + Duration::from_secs(31 * 86_400));
+    assert!(r.cancelled);
+    assert_eq!(r.targets[0].status, JobStatus::Cancelled);
+    assert_eq!(trash_files(&f.dst), ["a"], "a cancelled run deletes nothing");
+}

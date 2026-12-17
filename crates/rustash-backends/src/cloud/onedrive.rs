@@ -90,6 +90,9 @@ pub struct OneDriveBackend {
     state: Mutex<Option<StateDb>>,
     /// Folders known to exist (full paths, lowercase).
     dirs: Mutex<HashSet<String>>,
+    /// The run's Cancel ([`Backend::set_cancel`]): throttling waits and
+    /// retries of every call stop on it.
+    run_cancel: OnceLock<Cancel>,
 }
 
 impl std::fmt::Debug for OneDriveBackend {
@@ -103,6 +106,11 @@ fn not_found(op: &'static str, path: &str) -> BackendError {
 }
 
 impl OneDriveBackend {
+    /// The run's Cancel, or a fresh one outside a run.
+    fn run_cancel(&self) -> Cancel {
+        self.run_cancel.get().cloned().unwrap_or_default()
+    }
+
     pub fn new(target: &Target, cloud: Arc<Cloud>) -> Self {
         debug_assert_eq!(provider_of(target.kind), Some(Provider::Microsoft));
         Self {
@@ -112,6 +120,8 @@ impl OneDriveBackend {
             api: OnceLock::new(),
             state: Mutex::new(None),
             dirs: Mutex::new(HashSet::new()),
+
+            run_cancel: OnceLock::new(),
         }
     }
 
@@ -566,6 +576,10 @@ impl Backend for OneDriveBackend {
         }
     }
 
+    fn set_cancel(&self, cancel: &Cancel) {
+        let _ = self.run_cancel.set(cancel.clone());
+    }
+
     fn probe(&self) -> Health {
         let api = match self.api.get_or_init(|| make_api(&self.cloud, Provider::Microsoft)) {
             Ok(a) => a,
@@ -575,7 +589,7 @@ impl Backend for OneDriveBackend {
             return health_from_err(&e);
         }
         // Touching the app folder creates it on first use.
-        match api.send(&Call::new("GET", self.item_url("")), &Cancel::new()) {
+        match api.send(&Call::new("GET", self.item_url("")), &self.run_cancel()) {
             Ok(r) if r.ok() => Health::Ready,
             Ok(r) => health_from_err(&http_error("probe", "app folder", &r)),
             Err(e) => health_from_err(&e),
@@ -584,17 +598,17 @@ impl Backend for OneDriveBackend {
 
     fn root_exists(&self) -> BResult<bool> {
         Ok(self
-            .get_item(&self.root, &Cancel::new())?
+            .get_item(&self.root, &self.run_cancel())?
             .is_some_and(|v| v.get("folder").is_some_and(|f| !f.is_null())))
     }
 
     fn create_root(&self) -> BResult<()> {
-        self.mkdir_full(&self.root, &Cancel::new())
+        self.mkdir_full(&self.root, &self.run_cancel())
     }
 
     fn read_marker(&self) -> BResult<Option<String>> {
         let full = self.full(MARKER_FILE);
-        let c = Cancel::new();
+        let c = self.run_cancel();
         let r = self.send(&Call::new("GET", format!("{}/content", self.item_url(&full))), &c)?;
         let r = match r.status {
             404 => return Ok(None),
@@ -616,7 +630,7 @@ impl Backend for OneDriveBackend {
         let full = self.full(MARKER_FILE);
         let r = self.send(
             &Call::new("PUT", format!("{}/content", self.item_url(&full))).bytes(contents.as_bytes(), "text/plain"),
-            &Cancel::new(),
+            &self.run_cancel(),
         )?;
         if r.ok() {
             Ok(())
@@ -641,7 +655,7 @@ impl Backend for OneDriveBackend {
 
     fn list_dir_names(&self, rel: &str) -> BResult<Vec<String>> {
         Ok(self
-            .children(&self.full(rel), &Cancel::new())?
+            .children(&self.full(rel), &self.run_cancel())?
             .unwrap_or_default()
             .iter()
             .filter_map(|v| v["name"].as_str().map(str::to_owned))
@@ -649,7 +663,7 @@ impl Backend for OneDriveBackend {
     }
 
     fn mkdir_all(&self, rel: &str) -> BResult<()> {
-        self.mkdir_full(&self.full(rel), &Cancel::new())
+        self.mkdir_full(&self.full(rel), &self.run_cancel())
     }
 
     fn put(&self, rel: &str, src: &Path, meta: &Meta, progress: &mut dyn FnMut(u64), cancel: &Cancel) -> BResult<()> {
@@ -680,11 +694,11 @@ impl Backend for OneDriveBackend {
     }
 
     fn set_meta(&self, rel: &str, meta: &Meta) -> BResult<()> {
-        self.patch_mtime(&self.full(rel), meta, &Cancel::new()).map(|_| ())
+        self.patch_mtime(&self.full(rel), meta, &self.run_cancel()).map(|_| ())
     }
 
     fn rename(&self, from: &str, to: &str) -> BResult<()> {
-        let c = Cancel::new();
+        let c = self.run_cancel();
         let (ff, ft) = (self.full(from), self.full(to));
         let item = self.get_item(&ff, &c)?.ok_or_else(|| not_found("move", &ff))?;
         let parent = self
@@ -712,7 +726,7 @@ impl Backend for OneDriveBackend {
 
     fn remove_all(&self, rel: &str) -> BResult<()> {
         let full = self.full(rel);
-        let r = self.send(&Call::new("DELETE", self.item_url(&full)), &Cancel::new())?;
+        let r = self.send(&Call::new("DELETE", self.item_url(&full)), &self.run_cancel())?;
         if !(r.ok() || r.status == 404) {
             return Err(http_error("delete", &full, &r));
         }
@@ -732,7 +746,7 @@ impl Backend for OneDriveBackend {
 
     fn stat(&self, rel: &str) -> BResult<Option<RemoteEntry>> {
         Ok(self
-            .get_item(&self.full(rel), &Cancel::new())?
+            .get_item(&self.full(rel), &self.run_cancel())?
             .map(|v| Self::item_entry(rel.to_owned(), &v)))
     }
 }

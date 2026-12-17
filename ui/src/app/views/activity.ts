@@ -66,7 +66,7 @@ export function statusLine(r: RunView, now = Date.now()): { text: string; tone: 
   const active = r.activeJob !== null ? r.jobs.get(r.activeJob) : undefined;
   const scanning = r.sources.find((s) => s.scanning);
   let text: string;
-  if (r.cancelling) text = "Stopping after the files in flight…";
+  if (r.cancelling) text = "Stopping… nothing new is started; files already copied are kept.";
   else if (active && !active.done && !active.skipped) text = jobActivity(active);
   else if (active?.done && !jobs.some((j) => !j.done && !j.skipped && j.stats)) text = "Finishing…";
   else if (scanning) text = `Scanning ${scanning.name}… ${plural(scanning.scanFiles, "file")}`;
@@ -271,7 +271,7 @@ export function viewActivity(): string {
       <div class="actions">${
         r.finished
           ? `<button class="btn" data-action="go" data-view="history">${icon("history")} View in history</button><button class="btn primary" data-action="go" data-view="dashboard">Back to dashboard</button>`
-          : `<button class="btn danger" data-action="cancel-run" ${r.cancelling ? "disabled" : ""}>${icon("stop", 14)} ${r.cancelling ? "Stopping…" : "Cancel run"}</button>`
+          : cancelButton(r)
       }</div>
     </div>
     ${r.error ? `<div class="banner err" style="margin-bottom:16px">${icon("alert", 18)}<div class="grow"><b>Nothing was changed</b>${esc(r.error)}</div></div>` : ""}
@@ -364,11 +364,17 @@ export function dryRunBody(r: RunView): string {
   return intro + trippedBanner + cards;
 }
 
+/** The run's Cancel button. A stable id keeps keyboard focus on it across
+ *  the re-renders of a busy run; once pressed it says "Stopping…". */
+export function cancelButton(r: RunView): string {
+  return `<button class="btn danger" id="run-cancel" data-action="cancel-run" ${r.cancelling ? "disabled" : ""}>${icon("stop", 14)} ${r.cancelling ? "Stopping…" : "Cancel run"}</button>`;
+}
+
 export function dryRunFoot(r: RunView): string {
   const took = r.finished ? `Dry run took ${dur(r.finished - r.started)}${r.runId ? ` · saved in History as run #${r.runId}` : ""}` : "Nothing is changed by a dry run.";
   const canRun = r.finished && !r.error && [...r.jobs.values()].some((j) => j.stats);
   return `<span class="left">${took}</span>
-    ${r.finished ? "" : `<button class="btn" data-action="cancel-run">Stop</button>`}
+    ${r.finished ? "" : `<button class="btn" id="dry-stop" data-action="cancel-run" ${r.cancelling ? "disabled" : ""}>${r.cancelling ? "Stopping…" : "Stop"}</button>`}
     <button class="btn" data-action="close-modal">Close</button>
     <button class="btn primary" data-action="dry-to-run" ${canRun ? "" : "disabled"}>${icon("play", 13)} Run for real</button>`;
 }

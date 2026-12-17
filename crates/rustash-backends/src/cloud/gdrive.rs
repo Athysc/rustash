@@ -61,6 +61,9 @@ pub struct GDriveBackend {
     /// Serialises folder creation: Drive allows duplicate names, so two
     /// workers creating the same folder would otherwise make two.
     mkdir: Mutex<()>,
+    /// The run's Cancel ([`Backend::set_cancel`]): throttling waits and
+    /// retries of every call stop on it.
+    run_cancel: OnceLock<Cancel>,
 }
 
 impl std::fmt::Debug for GDriveBackend {
@@ -110,6 +113,11 @@ fn range_next(r: &Resp) -> u64 {
 }
 
 impl GDriveBackend {
+    /// The run's Cancel, or a fresh one outside a run.
+    fn run_cancel(&self) -> Cancel {
+        self.run_cancel.get().cloned().unwrap_or_default()
+    }
+
     pub fn new(target: &Target, cloud: Arc<Cloud>) -> Self {
         debug_assert_eq!(provider_of(target.kind), Some(Provider::Google));
         Self {
@@ -120,6 +128,8 @@ impl GDriveBackend {
             state: Mutex::new(None),
             ids: Mutex::new(HashMap::new()),
             mkdir: Mutex::new(()),
+
+            run_cancel: OnceLock::new(),
         }
     }
 
@@ -664,6 +674,10 @@ impl Backend for GDriveBackend {
         }
     }
 
+    fn set_cancel(&self, cancel: &Cancel) {
+        let _ = self.run_cancel.set(cancel.clone());
+    }
+
     fn probe(&self) -> Health {
         let api = match self.api.get_or_init(|| make_api(&self.cloud, Provider::Google)) {
             Ok(a) => a,
@@ -674,7 +688,7 @@ impl Backend for GDriveBackend {
         }
         match api.send(
             &Call::new("GET", format!("{}/about?fields=user(emailAddress)", self.ep().api)),
-            &Cancel::new(),
+            &self.run_cancel(),
         ) {
             Ok(r) if r.ok() => Health::Ready,
             Ok(r) => health_from_err(&http_error("probe", "Google Drive", &r)),
@@ -683,16 +697,16 @@ impl Backend for GDriveBackend {
     }
 
     fn root_exists(&self) -> BResult<bool> {
-        Ok(self.root_id(false, &Cancel::new())?.is_some())
+        Ok(self.root_id(false, &self.run_cancel())?.is_some())
     }
 
     fn create_root(&self) -> BResult<()> {
         let _one_at_a_time = self.mkdir.lock().unwrap_or_else(|p| p.into_inner());
-        self.root_id(true, &Cancel::new()).map(|_| ())
+        self.root_id(true, &self.run_cancel()).map(|_| ())
     }
 
     fn read_marker(&self) -> BResult<Option<String>> {
-        let c = Cancel::new();
+        let c = self.run_cancel();
         match self.resolve(MARKER_FILE, &c)? {
             Some(n) if !n.folder => Ok(Some(String::from_utf8_lossy(&self.download(&n.id, &c)?).into_owned())),
             _ => Ok(None),
@@ -700,7 +714,7 @@ impl Backend for GDriveBackend {
     }
 
     fn write_marker(&self, contents: &str) -> BResult<()> {
-        let c = Cancel::new();
+        let c = self.run_cancel();
         let root = self
             .root_id(true, &c)?
             .ok_or_else(|| BackendError::Other("no destination folder".into()))?;
@@ -798,7 +812,7 @@ impl Backend for GDriveBackend {
     }
 
     fn list_dir_names(&self, rel: &str) -> BResult<Vec<String>> {
-        let c = Cancel::new();
+        let c = self.run_cancel();
         let Some(n) = self.resolve(rel, &c)? else {
             return Ok(Vec::new());
         };
@@ -824,7 +838,7 @@ impl Backend for GDriveBackend {
     }
 
     fn mkdir_all(&self, rel: &str) -> BResult<()> {
-        self.mkdir_rel(rel, &Cancel::new()).map(|_| ())
+        self.mkdir_rel(rel, &self.run_cancel()).map(|_| ())
     }
 
     fn put(&self, rel: &str, src: &Path, meta: &Meta, progress: &mut dyn FnMut(u64), cancel: &Cancel) -> BResult<()> {
@@ -870,7 +884,7 @@ impl Backend for GDriveBackend {
     }
 
     fn set_meta(&self, rel: &str, meta: &Meta) -> BResult<()> {
-        let c = Cancel::new();
+        let c = self.run_cancel();
         let n = self.resolve(rel, &c)?.ok_or_else(|| not_found("set time", rel))?;
         let r = self.send(
             &Call::new(
@@ -891,7 +905,7 @@ impl Backend for GDriveBackend {
     }
 
     fn rename(&self, from: &str, to: &str) -> BResult<()> {
-        let c = Cancel::new();
+        let c = self.run_cancel();
         let n = self.resolve(from, &c)?.ok_or_else(|| not_found("move", from))?;
         if self.resolve(to, &c)?.is_some() {
             return Err(BackendError::io(
@@ -928,7 +942,7 @@ impl Backend for GDriveBackend {
     }
 
     fn remove_all(&self, rel: &str) -> BResult<()> {
-        let c = Cancel::new();
+        let c = self.run_cancel();
         let Some(n) = self.resolve(rel, &c)? else {
             return Ok(());
         };
@@ -953,7 +967,7 @@ impl Backend for GDriveBackend {
     }
 
     fn stat(&self, rel: &str) -> BResult<Option<RemoteEntry>> {
-        let c = Cancel::new();
+        let c = self.run_cancel();
         let Some(n) = self.resolve(rel, &c)? else {
             return Ok(None);
         };

@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn cancel_while_waiting_for_confirmation() {
         let d = tempfile::tempdir().unwrap();
-        let (c, _id, src, _dst) = setup(d.path(), 20);
+        let (c, _id, src, dst) = setup(d.path(), 20);
         service::set_setting(&c, "maxDeleteCount", &serde_json::json!(1)).unwrap();
         let m = RunManager::default();
         let (s, log) = sink();
@@ -671,6 +671,15 @@ mod tests {
         let r = report(&log2);
         assert!(r.cancelled);
         assert_eq!(r.exit_code, 130);
+        assert_eq!(r.deletes_confirmed, Some(false));
+        // Nothing was deleted, and the record says the question was cancelled.
+        assert!(dst.join("sub/f0.txt").exists());
+        assert!(log2.lock().unwrap().iter().any(|e| matches!(
+            e,
+            GuiEvent::Engine {
+                event: Event::ConfirmationAnswered { how: "cancelled", .. }
+            }
+        )));
         drop(log);
         let h = service::history(&c, 5, None).unwrap();
         assert_eq!(h[0].status, "cancelled");

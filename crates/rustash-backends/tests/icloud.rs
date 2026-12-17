@@ -33,12 +33,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-/// Keeps the events of a run.
+/// Keeps the events of a run; optionally presses Cancel shortly after
+/// the folder phase starts (while folder jobs are in flight).
 #[derive(Default)]
-struct Record(Mutex<Vec<Event>>);
+struct Record(Mutex<Vec<Event>>, Option<Cancel>);
 
 impl RunUi for Record {
     fn event(&self, e: &Event) {
+        if let (
+            Some(c),
+            Event::JobPhase {
+                phase: JobPhase::Folders,
+                ..
+            },
+        ) = (&self.1, e)
+        {
+            let c = c.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                c.cancel();
+            });
+        }
         self.0.lock().unwrap().push(e.clone());
     }
     fn confirm_deletions(&self, _: &[TrippedJob]) -> Option<bool> {
@@ -167,18 +182,21 @@ path = "Rustash/Docs"
     }
 
     fn run(&mut self) -> RunReport {
+        self.run_with(&Record::default(), &Cancel::new())
+    }
+
+    fn run_with(&mut self, ui: &Record, cancel: &Cancel) -> RunReport {
         let cfg = self.config();
         let cloud = self.cloud.clone();
         let open = move |t: &Target| open_with(t, Some(&cloud));
-        let ui = Record::default();
         let r = engine::run(
             RunEnv {
                 config: &cfg,
                 state: &mut self.db,
                 locks: &self.locks,
                 open: &open,
-                ui: &ui,
-                cancel: &Cancel::new(),
+                ui,
+                cancel,
                 now: SystemTime::now(),
             },
             &RunRequest {
@@ -192,7 +210,7 @@ path = "Rustash/Docs"
         )
         .unwrap();
         self.cloud.stop_icloud();
-        self.events = ui.0.into_inner().unwrap();
+        self.events = std::mem::take(&mut *ui.0.lock().unwrap());
         r
     }
 
@@ -334,6 +352,49 @@ fn signed_in_through_fake_then_mirror() {
     fx.sign_in();
     mirror_cycle(&mut fx);
     assert!(fx.fake().stats().forwarded > 0);
+}
+
+/// Cancel while iCloud is creating folders (each "takes" 30 s here): the
+/// in-flight rclone jobs are stopped (`job/stop`), the run ends within
+/// seconds as cancelled, and nothing was uploaded.
+#[test]
+fn cancel_during_folder_creation_stops_the_rclone_jobs() {
+    let Some(bin) = sidecar() else { return };
+    let mut fx = Fx::new(true, Some(bin));
+    fx.sign_in();
+    fx.write("top.txt", b"top");
+    assert_eq!(fx.run().exit_code, 0);
+    for d in ["a", "b", "c", "d", "e"] {
+        fx.write(&format!("{d}/f.txt"), d.as_bytes());
+    }
+    fx.fake().set(|f| f.slow_mkdir_ms = 30_000);
+    let cancel = Cancel::new();
+    let ui = Record(Mutex::default(), Some(cancel.clone()));
+    let t0 = std::time::Instant::now();
+    let r = fx.run_with(&ui, &cancel);
+    let took = t0.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+    assert!(r.cancelled);
+    assert_eq!(r.exit_code, 130);
+    assert_eq!(r.targets[0].status, JobStatus::Cancelled, "{:#?}", r.targets);
+    assert_eq!(r.targets[0].failed, 0, "a stopped folder job is not a failure");
+    let st = fx.fake().stats();
+    assert!(st.slow_jobs >= 1 && st.jobs_stopped >= 1, "{st:?}");
+    // No folder or file of this run reached iCloud; the first run's file is intact.
+    for d in ["a", "b", "c", "d", "e"] {
+        assert!(!fx.job_root().join(d).exists(), "{d}");
+    }
+    assert_eq!(fs::read(fx.job_root().join("top.txt")).unwrap(), b"top");
+    assert!(
+        !fx.events
+            .iter()
+            .any(|e| matches!(e, Event::FileDone { action: "copy", .. }))
+    );
+    // The next run (folders fast again) completes.
+    fx.fake().set(|f| f.slow_mkdir_ms = 0);
+    let r = fx.run();
+    assert_eq!(r.exit_code, 0, "{:#?}", r.targets);
+    assert_eq!(fs::read(fx.job_root().join("e/f.txt")).unwrap(), b"e");
 }
 
 #[test]

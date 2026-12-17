@@ -202,6 +202,15 @@ pub trait Backend: Send + Sync {
     /// sensitivity of a local file system), so call after [`Self::probe`].
     fn capabilities(&self) -> Capabilities;
 
+    /// The run's cancellation flag, given once right after the backend is
+    /// opened. Backends whose single calls can take long (iCloud: ≈10 s per
+    /// request) use it to abort an in-flight read or folder creation instead
+    /// of waiting for it. Calls that move or delete data are never aborted
+    /// half-way. Default: ignored (calls are short or check `cancel` already).
+    fn set_cancel(&self, cancel: &Cancel) {
+        let _ = cancel;
+    }
+
     /// Reachable? Signed in? Does not modify anything.
     fn probe(&self) -> Health;
 

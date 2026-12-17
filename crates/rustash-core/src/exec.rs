@@ -279,6 +279,10 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
                     continue;
                 }
                 if let Err(e) = b.mkdir_all(path) {
+                    if matches!(e, BackendError::Cancelled) {
+                        r.cancelled = true;
+                        return r;
+                    }
                     r.failed += 1;
                     blocked.push(path.clone());
                     r.not_synced.insert(path.clone());
@@ -303,6 +307,10 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
             count: Some(deferred_dirs.len() as u64),
         });
         mkdir_levels(&deferred_dirs, ctx, workers_for, &mut r, &mut blocked);
+        if ctx.cancel.is_cancelled() {
+            r.cancelled = true;
+            return r;
+        }
     }
 
     // 4: parallel transfers.
@@ -413,7 +421,15 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
         parents.sort_by_key(|p| (names::depth(p), p.clone()));
         parents.dedup();
         for p in &parents {
+            if ctx.cancel.is_cancelled() {
+                r.cancelled = true;
+                return r;
+            }
             if let Err(e) = b.mkdir_all(p) {
+                if matches!(e, BackendError::Cancelled) {
+                    r.cancelled = true;
+                    return r;
+                }
                 r.issue(ui, ctx, "error", "trash_failed", Some(p), e.to_string());
                 if is_fatal(&e) {
                     r.set_fatal(&e);
@@ -543,6 +559,13 @@ fn mkdir_levels(
             }
         });
         for (d, e) in failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            if matches!(e, BackendError::Cancelled) {
+                // Stopped by Cancel, not a failure of the destination.
+                r.cancelled = true;
+                r.not_synced.insert(d.clone());
+                blocked.push(d);
+                continue;
+            }
             r.failed += 1;
             r.not_synced.insert(d.clone());
             if is_fatal(&e) {

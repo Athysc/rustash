@@ -50,6 +50,9 @@ pub struct ICloudFaults {
     pub adp: bool,
     /// The account has no trusted devices: rclone goes straight to SMS.
     pub no_trusted_devices: bool,
+    /// Async `operations/mkdir` takes this long (real iCloud: ≈10 s per
+    /// folder). The fake runs the job itself and honours `job/stop`.
+    pub slow_mkdir_ms: u64,
 }
 
 /// Counters for assertions.
@@ -59,6 +62,9 @@ pub struct ICloudStats {
     pub codes_pushed: u32,
     pub sms_sent: u32,
     pub forwarded: u32,
+    /// Slow folder jobs started / stopped by `job/stop` before finishing.
+    pub slow_jobs: u32,
+    pub jobs_stopped: u32,
 }
 
 #[derive(Debug, Default)]
@@ -67,6 +73,79 @@ struct World {
     stats: ICloudStats,
     /// `Some(session_ok)` when the `icloud` remote exists.
     remote: Option<bool>,
+    /// Jobs the fake runs itself ([`ICloudFaults::slow_mkdir_ms`]).
+    jobs: std::collections::HashMap<i64, SlowJob>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SlowJob {
+    finished: bool,
+    stopped: bool,
+}
+
+/// Ids of the fake's own jobs (far above rclone's).
+const SLOW_JOB_BASE: i64 = 1 << 40;
+
+fn job_id(p: &Value) -> Option<i64> {
+    let id = p["jobid"].as_i64().or_else(|| {
+        p["group"]
+            .as_str()
+            .and_then(|g| g.strip_prefix("job/"))
+            .and_then(|n| n.parse().ok())
+    })?;
+    (id >= SLOW_JOB_BASE).then_some(id)
+}
+
+/// `job/*` and `core/stats*` calls about one of the fake's own jobs.
+fn slow_job_call(method: &str, id: i64, w: &mut World) -> (u16, Value) {
+    let Some(j) = w.jobs.get_mut(&id) else {
+        return rc_error(method, "job not found");
+    };
+    match method {
+        "job/stop" => {
+            if !j.finished && !j.stopped {
+                j.stopped = true;
+                w.stats.jobs_stopped += 1;
+            }
+            (200, json!({}))
+        }
+        "job/status" => {
+            let ok = j.finished && !j.stopped;
+            (
+                200,
+                json!({ "id": id, "finished": j.finished || j.stopped, "success": ok,
+                        "error": if j.stopped { "context canceled" } else { "" }, "output": {} }),
+            )
+        }
+        "core/stats" => (200, json!({ "bytes": 0 })),
+        _ => (200, json!({})),
+    }
+}
+
+/// Start a slow `operations/mkdir` job: the folder appears after `ms`
+/// unless the job is stopped first.
+fn start_slow_mkdir(world: &Arc<Mutex<World>>, w: &mut World, p: &Value, local_root: &str, ms: u64) -> (u16, Value) {
+    let id = SLOW_JOB_BASE + i64::from(w.stats.slow_jobs);
+    w.stats.slow_jobs += 1;
+    w.jobs.insert(id, SlowJob::default());
+    let mut p = p.clone();
+    rewrite(&mut p, local_root);
+    let dir = Path::new(p["fs"].as_str().unwrap_or_default()).join(p["remote"].as_str().unwrap_or_default());
+    let world = world.clone();
+    std::thread::spawn(move || {
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < end {
+            if world.lock().unwrap_or_else(|e| e.into_inner()).jobs[&id].stopped {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        if let Some(j) = world.lock().unwrap_or_else(|e| e.into_inner()).jobs.get_mut(&id) {
+            j.finished = true;
+        }
+    });
+    (200, json!({ "jobid": id }))
 }
 
 /// The running fake.
@@ -371,7 +450,7 @@ fn rewrite(p: &mut Value, local_root: &str) {
     }
 }
 
-fn handle(mut req: Request, world: &Mutex<World>, auth: &str, upstream: Option<&Rcd>, local_root: &str) {
+fn handle(mut req: Request, world: &Arc<Mutex<World>>, auth: &str, upstream: Option<&Rcd>, local_root: &str) {
     let ok_auth = req
         .headers()
         .iter()
@@ -402,6 +481,18 @@ fn handle(mut req: Request, world: &Mutex<World>, auth: &str, upstream: Option<&
                 (200, json!({}))
             }
             m if m.starts_with("config/") => config_call(m, &p, &mut w),
+            m if (m.starts_with("job/") || m.starts_with("core/stats")) && job_id(&p).is_some() => {
+                slow_job_call(m, job_id(&p).unwrap_or_default(), &mut w)
+            }
+            "operations/mkdir"
+                if w.faults.slow_mkdir_ms > 0
+                    && p["_async"] == true
+                    && touches_icloud(&p)
+                    && icloud_problem(&w).is_none() =>
+            {
+                let ms = w.faults.slow_mkdir_ms;
+                start_slow_mkdir(world, &mut w, &p, local_root, ms)
+            }
             m => {
                 if touches_icloud(&p)
                     && let Some(problem) = icloud_problem(&w)

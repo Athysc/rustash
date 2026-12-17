@@ -18,7 +18,7 @@ use rustash_core::config::{self, Config, Target};
 use rustash_core::engine::{self, RunEnv, RunRequest, Selection, Trigger};
 use rustash_core::lock::LockDir;
 use rustash_core::model::TargetKind;
-use rustash_core::report::{JobStatus, NullUi, RunReport};
+use rustash_core::report::{Event, JobStatus, NullUi, RunReport, RunUi, TrippedJob};
 use rustash_core::state::{AccountRow, StateDb};
 use rustash_fakecloud::{APPROOT, FAKE_EMAIL, FakeCloud, GROOT, Svc};
 use rustash_vault::keystore::MemoryKeyStore;
@@ -129,6 +129,10 @@ path = "Rustash/Docs"
     }
 
     fn run(&mut self, cfg: &Config) -> RunReport {
+        self.run_with(cfg, &NullUi, &Cancel::new())
+    }
+
+    fn run_with(&mut self, cfg: &Config, ui: &dyn RunUi, cancel: &Cancel) -> RunReport {
         let cloud = self.cloud.clone();
         let open = move |t: &Target| open_with(t, Some(&cloud));
         engine::run(
@@ -137,8 +141,8 @@ path = "Rustash/Docs"
                 state: &mut self.db,
                 locks: &self.locks,
                 open: &open,
-                ui: &NullUi,
-                cancel: &Cancel::new(),
+                ui,
+                cancel,
                 now: SystemTime::now(),
             },
             &RunRequest {
@@ -652,5 +656,71 @@ fn file_sources_share_a_cloud_folder() {
             "{kind:?}"
         );
         assert_eq!(files(&fx), ["budget.xlsx", "report.pdf"], "{kind:?}");
+    }
+}
+
+/// Presses Cancel once some bytes of a file went up.
+struct CancelMidUpload(Cancel);
+
+impl RunUi for CancelMidUpload {
+    fn event(&self, e: &Event) {
+        if matches!(e, Event::Progress { bytes_done, .. } if *bytes_done > 0) {
+            self.0.cancel();
+        }
+    }
+    fn confirm_deletions(&self, _: &[TrippedJob]) -> Option<bool> {
+        None
+    }
+}
+
+#[test]
+fn cancel_during_upload_leaves_no_file_and_deletes_nothing() {
+    for kind in KINDS {
+        let mut fx = Fx::new();
+        fx.sign_in(rustash_backends::cloud::provider_of(kind).unwrap());
+        fx.write("old.txt", b"old");
+        let cfg = fx.config(kind, "");
+        assert_eq!(fx.run(&cfg).exit_code, 0, "{kind:?}");
+        fs::remove_file(fx.src.join("old.txt")).unwrap();
+        let big = pattern(2_000_000, 5);
+        fx.write("big.bin", &big);
+        let cancel = Cancel::new();
+        let r = fx.run_with(&cfg, &CancelMidUpload(cancel.clone()), &cancel);
+        assert!(r.cancelled, "{kind:?}");
+        assert_eq!(r.exit_code, 130);
+        assert_eq!(job(&r).status, JobStatus::Cancelled, "{kind:?}: {r:?}");
+        // The half-sent file is not visible as a file; the deleted one is
+        // not trashed (deletions come after copies).
+        let names: Vec<String> = fx.remote(kind).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(names, ["old.txt"], "{kind:?}");
+        // The next run finishes the job.
+        let r = fx.run(&cfg);
+        assert_eq!(job(&r).status, JobStatus::Ok, "{kind:?}: {r:?}");
+        assert_eq!(fx.remote(kind)[0], ("big.bin".to_owned(), big.clone()), "{kind:?}");
+    }
+}
+
+#[test]
+fn cancel_while_waiting_out_throttling_is_quick() {
+    for kind in KINDS {
+        let mut fx = Fx::new();
+        fx.sign_in(rustash_backends::cloud::provider_of(kind).unwrap());
+        fx.write("a.txt", b"x");
+        {
+            let mut w = fx.fake.world();
+            w.faults.throttle = 100;
+            w.faults.retry_after_s = 60;
+        }
+        let cancel = Cancel::new();
+        let c = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            c.cancel();
+        });
+        let t0 = std::time::Instant::now();
+        let r = fx.run_with(&fx.config(kind, ""), &NullUi, &cancel);
+        assert!(t0.elapsed() < Duration::from_secs(5), "{kind:?}: {:?}", t0.elapsed());
+        assert!(r.cancelled, "{kind:?}: {r:?}");
+        assert_eq!(job(&r).status, JobStatus::Cancelled, "{kind:?}: {r:?}");
     }
 }

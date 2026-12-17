@@ -294,6 +294,10 @@ pub struct ICloudBackend {
     root: String,
     /// Folders known to exist (job-relative); `""` is the job root.
     known_dirs: Mutex<HashSet<String>>,
+    /// The run's Cancel ([`Backend::set_cancel`]). While set, reads and
+    /// folder creation run as rclone async jobs that are stopped
+    /// (`job/stop`) on Cancel instead of being waited for (≈10 s each).
+    cancel: Mutex<Option<Cancel>>,
 }
 
 impl std::fmt::Debug for ICloudBackend {
@@ -308,6 +312,7 @@ impl ICloudBackend {
             cloud,
             root: target.path.trim_matches('/').to_owned(),
             known_dirs: Mutex::new(HashSet::new()),
+            cancel: Mutex::new(None),
         }
     }
 
@@ -351,6 +356,20 @@ impl ICloudBackend {
         rcd.call(method, params).map_err(|e| self.map_err(e))
     }
 
+    /// A read or a folder creation: stoppable by the run's Cancel. Calls
+    /// that move or delete data use [`Self::call`] and are never cut short.
+    fn call_stoppable(&self, method: &str, params: Value) -> BResult<Value> {
+        let cancel = self.cancel.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(cancel) = cancel else {
+            return self.call(method, params);
+        };
+        if cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
+        let rcd = self.cloud.icloud_rcd()?;
+        run_job(&*rcd, method, params, &mut |_| {}, &|| cancel.is_cancelled()).map_err(|e| self.map_err(e))
+    }
+
     fn map_err(&self, e: RcError) -> BackendError {
         if let RcError::Failed { message, .. } = &e
             && let Some(p) = rustash_rclone::classify(message)
@@ -370,7 +389,7 @@ impl ICloudBackend {
     }
 
     fn stat_full(&self, full: &str) -> BResult<Option<Value>> {
-        match self.call("operations/stat", json!({ "fs": self.fs(), "remote": full })) {
+        match self.call_stoppable("operations/stat", json!({ "fs": self.fs(), "remote": full })) {
             Ok(v) => Ok(Some(v.get("item").cloned().unwrap_or(Value::Null)).filter(|i| !i.is_null())),
             Err(e) if e.to_string().contains("not found") => Ok(None),
             Err(e) => Err(e),
@@ -411,6 +430,10 @@ impl Backend for ICloudBackend {
         }
     }
 
+    fn set_cancel(&self, cancel: &Cancel) {
+        *self.cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel.clone());
+    }
+
     fn probe(&self) -> Health {
         if let Ok(s) = self.cloud.state()
             && let Ok(Some(row)) = s.account(PROVIDER)
@@ -422,7 +445,7 @@ impl Backend for ICloudBackend {
                 sign_in_hint()
             ));
         }
-        let res = self.call(
+        let res = self.call_stoppable(
             "operations/list",
             json!({ "fs": self.fs(), "remote": "", "opt": { "dirsOnly": true } }),
         );
@@ -447,7 +470,7 @@ impl Backend for ICloudBackend {
     }
 
     fn create_root(&self) -> BResult<()> {
-        self.call("operations/mkdir", json!({ "fs": self.fs(), "remote": self.root }))?;
+        self.call_stoppable("operations/mkdir", json!({ "fs": self.fs(), "remote": self.root }))?;
         self.remember_dir("");
         Ok(())
     }
@@ -459,7 +482,7 @@ impl Backend for ICloudBackend {
         if self.stat_full(&self.full(MARKER_FILE))?.is_none() {
             return Ok(None);
         }
-        match self.call(
+        match self.call_stoppable(
             "operations/getfile",
             json!({ "fs": self.fs(), "remote": self.full(MARKER_FILE), "maxSize": 65536 }),
         ) {
@@ -542,7 +565,7 @@ impl Backend for ICloudBackend {
     }
 
     fn list_dir_names(&self, rel: &str) -> BResult<Vec<String>> {
-        match self.call("operations/list", json!({ "fs": self.fs(), "remote": self.full(rel) })) {
+        match self.call_stoppable("operations/list", json!({ "fs": self.fs(), "remote": self.full(rel) })) {
             Ok(v) => Ok(v
                 .get("list")
                 .and_then(Value::as_array)
@@ -559,7 +582,7 @@ impl Backend for ICloudBackend {
         if self.known().contains(rel) {
             return Ok(());
         }
-        self.call("operations/mkdir", json!({ "fs": self.fs(), "remote": self.full(rel) }))?;
+        self.call_stoppable("operations/mkdir", json!({ "fs": self.fs(), "remote": self.full(rel) }))?;
         self.remember_dir(rel);
         Ok(())
     }

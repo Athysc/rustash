@@ -4,6 +4,7 @@ import { baseName, esc, fmt } from "../lib/format";
 import { api, errText, inApp } from "../services/ipc";
 import type { CloudKind, GuiEvent, ICloudResult, ICloudStep, RunSelection, SourceInput, SourceView, Theme } from "../services/types";
 import { icon } from "../ui/icons";
+import { pressHold } from "./presshold";
 import { MODAL, closeModal, confirmModal, copyText, dismissModal, openModal, renderModal, toast } from "../ui/overlay";
 import { fromDto, newSourceDraft, normExt, normRel, toDeselected, toDto } from "./exclusions";
 import { clampDepth, joinRel, parentOf, setChecked, triState } from "./selection";
@@ -67,9 +68,14 @@ function restoreFocus(id: string | null | undefined): void {
  *  until it is dropped (the drop always renders), so a poll can't break it. */
 let drag: { id: string; card: HTMLElement; list: HTMLElement; pointer: number } | null = null;
 
+/** While a button is pressed, re-renders wait for the release, so the click
+ *  lands on the element that was pressed (see presshold.ts). */
+const press = pressHold(document);
+
 export function render(): void {
   if (!S.snap) return;
   if (drag) return;
+  if (press.defer(render)) return;
   const active = document.activeElement && !MODAL ? document.activeElement.id : null;
   $("#sidebar")!.innerHTML = renderSidebar();
   const main = $("#main")!;
@@ -1565,7 +1571,9 @@ const A: Record<string, Act> = {
     const r = live.dryModal && !live.dryModal.finished ? live.dryModal : live.run;
     if (!r || r.finished) return;
     if (r.dry) {
+      r.cancelling = true;
       void api.cancelRun();
+      renderModal();
       return;
     }
     confirmModal({
