@@ -51,6 +51,47 @@ gives a portable setup on a USB stick.
    `<target>/.rustash/trash/<timestamp>/…`. Trash older than `trash_retention_days` (30) is removed
    at the start of a later run.
 
+**What counts as deleted.** Anything at the target that is no longer in the source. Two cases
+differ:
+
+- Files matched by an exclusion rule (`[sources.exclude]`, `[defaults.exclude]`) are **kept** at
+  the target, not trashed. `rustash preview` lists them as "now excluded (left in place)".
+- Items unchecked in the app's *What to back up* tree, stored as `[sources.deselected]`
+  (`folders = ["Archive/Old"]`, `files = ["Work/draft.txt"]`, paths from the source root), are
+  **trashed** at the target like deleted files, and count toward the deletion limit above.
+  `rustash preview` lists them as "unchecked … the next run moves them to the trash", and a dry
+  run counts them under *to trash*. Older configs that stored unchecks as anchored exclusion
+  entries (`folders = ["/Archive/Old"]`) keep the old behaviour: those copies are kept.
+
+**File sources** (`kind = "file"`) manage only their own file at the target: Rustash copies or
+updates that one file and never trashes or deletes anything else in the target folder. A missing
+source file is a safety stop (exit 5); even with `--allow-empty-source` the copy at the target
+is left alone. A folder with the file's name at the target is not replaced (the job fails).
+
+**Sharing a target folder.** Any number of file sources, from the same or different sources'
+jobs, may back up into the same target folder. Each adds or updates only its own file; if two of
+them have a file with the same name, the one that ran last wins (no error). Folder sources do
+not share: a folder source mirrors its folder and would trash anything else there. The marker
+file `.rustash-job` at the root of the target folder says which kind of folder it is:
+
+| Marker | Written by | Who may use the folder |
+|---|---|---|
+| `job = "<source id>/<target id>"` | a folder source (and file sources before shared folders existed) | that job only; another folder source asks first (`--yes` adopts it) |
+| `shared = "files"` | a file source | any file source; a folder source is refused (the job fails, even with `--yes`) |
+
+- A file source pointed at a folder source's mirror is refused (the job fails, even with `--yes`):
+  the mirror's next run would move the file to the trash.
+- Old markers keep working. A `job = …` marker of a file source counts as a shared folder: its
+  owner runs as before, a second file source joins and rewrites the marker as `shared = "files"`,
+  and a folder source is refused. A marker of a job that is not in your config asks first, as
+  before.
+- Two runs at the same time (for example the app and a terminal) are safe. A run takes a lock
+  per target folder on this machine while it checks and writes the marker, reads the marker
+  again just before writing it and reads it back afterwards, so a folder claimed by another run
+  in the meantime is not overwritten (the job fails and nothing is copied). The shared marker
+  has the same content whoever writes it, so file sources writing it together lose nothing.
+- `rustash doctor` reports a shared folder, and reports the conflicts above as errors.
+
 Press **Ctrl-C** once to stop after the files in flight (temporary files are removed, the run is
 recorded as cancelled, exit 130); press it twice to quit at once. The next run picks up where it
 stopped.
@@ -114,6 +155,9 @@ rustash config validate | edit | export | import <file>
 rustash config set settings.safety.max_delete_count 500
 rustash config set providers.onedrive.enabled false
 rustash config set sources.Photos.include_in_run_all false
+rustash config set settings.source_tree_depth 3         # the app's "What to back up" tree (1–8)
+rustash config add-source Taxes ~/Documents/taxes-2026.pdf   # an existing file becomes a file source
+rustash config add-source Later ~/notes/later.md --file      # ... or force one that does not exist yet
 rustash config remove-source Photos | remove-target <target id>
 rustash completions bash|fish|zsh|powershell
 ```

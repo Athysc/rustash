@@ -10,6 +10,7 @@ use crate::dto::RunSelection;
 use crate::service::{Ctx, GResult, GuiError};
 use rustash_core::cancel::Cancel;
 use rustash_core::engine::{self, RunEnv, RunRequest, Selection, Trigger};
+use rustash_core::model::TargetKind;
 use rustash_core::plan::{Op, Plan};
 use rustash_core::report::{Event, RunReport, RunUi, TrippedJob};
 use serde::Serialize;
@@ -24,6 +25,15 @@ pub const SAMPLE: usize = 12;
 const MAX_WARNINGS: usize = 200;
 /// Minimum time between progress messages per job.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+/// No engine event for this long: tell the window the run looks stuck.
+/// iCloud folder creation (≈10 s per folder, several in parallel) and
+/// uploads report well within it; a long silence means a destination is not
+/// answering (or a single very long listing).
+pub const STALL_AFTER: Duration = Duration::from_secs(30);
+/// While stalled, repeat the `stalled` message this often (fresh details).
+const STALL_REPEAT: Duration = Duration::from_secs(5);
+/// Watchdog tick.
+const TICK: Duration = Duration::from_secs(1);
 
 /// What the window receives. Engine events keep the CLI's ndjson shape.
 #[derive(Debug, Clone, Serialize)]
@@ -37,7 +47,18 @@ pub enum GuiEvent {
         job: usize,
         files_done: u64,
         bytes_done: u64,
+        /// Folders created so far (slow destinations create them first).
+        folders_done: u64,
         current: Option<String>,
+    },
+    /// Nothing has happened for `idle_secs` (≥ [`STALL_AFTER`]). Not an
+    /// error: the run goes on and the user may cancel. `detail` says what
+    /// the destination reported meanwhile (throttling, rclone's log).
+    #[serde(rename_all = "camelCase")]
+    Stalled {
+        job: Option<usize>,
+        idle_secs: u64,
+        detail: Vec<String>,
     },
     /// Sample paths from a job's plan (dry-run preview, deletion dialog).
     #[serde(rename_all = "camelCase")]
@@ -59,8 +80,25 @@ pub type Sink = Arc<dyn Fn(GuiEvent) + Send + Sync>;
 struct JobProgress {
     files: u64,
     bytes: u64,
+    folders: u64,
     current: Option<String>,
     last_emit: Option<Instant>,
+    /// Changed since the last message (a throttled update is still owed).
+    dirty: bool,
+}
+
+/// What the watchdog knows about the run's latest activity.
+struct Activity {
+    last: Instant,
+    /// The job worked on most recently, and its destination kind.
+    job: Option<usize>,
+    kind: Option<TargetKind>,
+    /// Waiting for the deletion question: silence is expected.
+    confirming: bool,
+    last_stall: Option<Instant>,
+    /// rclone's log/error mark at the latest activity (iCloud details).
+    icloud_mark: Option<rustash_backends::cloud::icloud::IcloudMark>,
+    marked: Option<Instant>,
 }
 
 /// [`RunUi`] for the GUI.
@@ -71,31 +109,139 @@ pub struct GuiUi {
     jobs: Mutex<HashMap<usize, JobProgress>>,
     warnings: Mutex<usize>,
     run_id: Arc<Mutex<Option<i64>>>,
+    activity: Mutex<Activity>,
+    kinds: Mutex<HashMap<usize, TargetKind>>,
+    stall_after: Duration,
 }
 
 impl GuiUi {
+    fn new(sink: Sink, answers: Receiver<bool>, cancel: Cancel, run_id: Arc<Mutex<Option<i64>>>) -> Self {
+        Self {
+            sink,
+            answers: Mutex::new(answers),
+            cancel,
+            jobs: Mutex::new(HashMap::new()),
+            warnings: Mutex::new(0),
+            run_id,
+            activity: Mutex::new(Activity {
+                last: Instant::now(),
+                job: None,
+                kind: None,
+                confirming: false,
+                last_stall: None,
+                icloud_mark: None,
+                marked: None,
+            }),
+            kinds: Mutex::new(HashMap::new()),
+            stall_after: STALL_AFTER,
+        }
+    }
+
     fn flush(&self, job: usize, force: bool) {
         let msg = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             let p = jobs.entry(job).or_default();
             let due = p.last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY);
             if !(force || due) {
+                p.dirty = true;
                 return;
             }
             p.last_emit = Some(Instant::now());
+            p.dirty = false;
             GuiEvent::Progress {
                 job,
                 files_done: p.files,
                 bytes_done: p.bytes,
+                folders_done: p.folders,
                 current: p.current.clone(),
             }
         };
         (self.sink)(msg);
     }
+
+    /// Something happened (for `job`, if known).
+    fn touch(&self, job: Option<usize>) {
+        let kind = job.and_then(|j| self.kinds.lock().unwrap_or_else(|p| p.into_inner()).get(&j).copied());
+        let mut a = self.activity.lock().unwrap_or_else(|p| p.into_inner());
+        a.last = Instant::now();
+        a.last_stall = None;
+        if job.is_some() {
+            a.job = job;
+            a.kind = kind;
+        }
+    }
+
+    /// Watchdog tick (about once a second): send throttled progress that is
+    /// still owed, and report a stall when nothing happened for a while.
+    fn tick(&self, cloud: Option<&rustash_backends::Cloud>) {
+        let owed: Vec<usize> = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, p)| p.dirty)
+            .map(|(j, _)| *j)
+            .collect();
+        for j in owed {
+            self.flush(j, false);
+        }
+
+        let mut a = self.activity.lock().unwrap_or_else(|p| p.into_inner());
+        let icloud = a.kind == Some(TargetKind::Icloud);
+        // Remember where rclone's log stood at the latest activity, so a
+        // stall shows only what rclone said since.
+        if icloud && a.marked != Some(a.last) {
+            a.marked = Some(a.last);
+            a.icloud_mark = cloud.map(|c| c.icloud_mark());
+        }
+        let idle = a.last.elapsed();
+        if a.confirming || idle < self.stall_after || a.last_stall.is_some_and(|t| t.elapsed() < STALL_REPEAT) {
+            return;
+        }
+        a.last_stall = Some(Instant::now());
+        let (job, since, mark) = (a.job, a.last, a.icloud_mark);
+        drop(a);
+        let mut detail = Vec::new();
+        if let Some(n) = rustash_core::activity::latest_since(since) {
+            detail.push(n);
+        }
+        if icloud && let Some(c) = cloud {
+            detail.extend(c.icloud_status(mark.unwrap_or_default()));
+        }
+        (self.sink)(GuiEvent::Stalled {
+            job,
+            idle_secs: idle.as_secs(),
+            detail,
+        });
+    }
 }
 
 impl RunUi for GuiUi {
     fn event(&self, e: &Event) {
+        let job = match e {
+            Event::JobPhase { job, kind, .. }
+            | Event::JobPlanned { job, kind, .. }
+            | Event::JobSkipped { job, kind, .. } => {
+                self.kinds.lock().unwrap_or_else(|p| p.into_inner()).insert(*job, *kind);
+                Some(*job)
+            }
+            Event::JobStarted { job, .. }
+            | Event::Progress { job, .. }
+            | Event::FileDone { job, .. }
+            | Event::TrashStarted { job, .. } => Some(*job),
+            Event::TargetDone(r) => Some(r.job),
+            _ => None,
+        };
+        self.touch(job);
+        match e {
+            Event::ConfirmationRequired { .. } => {
+                self.activity.lock().unwrap_or_else(|p| p.into_inner()).confirming = true;
+            }
+            Event::ConfirmationAnswered { .. } => {
+                self.activity.lock().unwrap_or_else(|p| p.into_inner()).confirming = false;
+            }
+            _ => {}
+        }
         match e {
             Event::RunStarted { run_id, .. } => {
                 *self.run_id.lock().unwrap_or_else(|p| p.into_inner()) = *run_id;
@@ -114,13 +260,17 @@ impl RunUi for GuiUi {
                 self.flush(*job, false);
                 return;
             }
-            Event::FileDone { job, path, .. } => {
-                self.jobs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .entry(*job)
-                    .or_default()
-                    .current = Some(path.clone());
+            Event::FileDone { job, path, action, .. } => {
+                {
+                    let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+                    let p = jobs.entry(*job).or_default();
+                    p.current = Some(path.clone());
+                    if *action == "mkdir" {
+                        p.folders += 1;
+                    }
+                }
+                // Folder creation sends no `progress` of its own.
+                self.flush(*job, false);
                 return;
             }
             Event::TargetDone(r) => self.flush(r.job, true),
@@ -157,9 +307,16 @@ impl RunUi for GuiUi {
             let (list, path) = match op {
                 Op::Copy { path, .. } => (&mut copy, path),
                 Op::Update { path, .. } => (&mut update, path),
-                Op::Trash { path, is_dir, .. } => {
+                Op::Trash {
+                    path,
+                    is_dir,
+                    unchecked,
+                    ..
+                } => {
                     if trash.len() < SAMPLE {
-                        trash.push(if *is_dir { format!("{path}/") } else { path.clone() });
+                        let p = if *is_dir { format!("{path}/") } else { path.clone() };
+                        // Say why when it is still in the source.
+                        trash.push(if *unchecked { format!("{p} (unchecked)") } else { p });
                     }
                     continue;
                 }
@@ -244,40 +401,47 @@ impl RunManager {
         let handle = std::thread::Builder::new()
             .name("rustash-run".into())
             .spawn(move || {
-                let ui = GuiUi {
-                    sink: sink.clone(),
-                    answers: Mutex::new(rx),
-                    cancel: cancel.clone(),
-                    jobs: Mutex::new(HashMap::new()),
-                    warnings: Mutex::new(0),
-                    run_id,
-                };
+                let ui = GuiUi::new(sink.clone(), rx, cancel.clone(), run_id);
                 let stop_cloud = cloud.clone();
-                let res = (|| -> GResult<RunReport> {
-                    let mut state = ctx.state()?;
-                    let locks = ctx.locks();
-                    let open = move |t: &rustash_core::config::Target| rustash_backends::open_with(t, cloud.as_ref());
-                    engine::run(
-                        RunEnv {
-                            config: &config,
-                            state: &mut state,
-                            locks: &locks,
-                            open: &open,
-                            ui: &ui,
-                            cancel: &cancel,
-                            now: std::time::SystemTime::now(),
-                        },
-                        &RunRequest {
-                            selection: sel,
-                            targets: Vec::new(),
-                            dry_run,
-                            yes: false,
-                            allow_empty_source: false,
-                            trigger: Trigger::Gui,
-                        },
-                    )
-                    .map_err(|e| GuiError(e.to_string()))
-                })();
+                let (stop_watch, watch_stop) = std::sync::mpsc::channel::<()>();
+                let res = std::thread::scope(|s| {
+                    // Watchdog: owed progress, stall reports. Ends when
+                    // `stop_watch` is dropped.
+                    let (watch_ui, watch_cloud) = (&ui, cloud.clone());
+                    s.spawn(move || {
+                        while let Err(RecvTimeoutError::Timeout) = watch_stop.recv_timeout(TICK) {
+                            watch_ui.tick(watch_cloud.as_deref());
+                        }
+                    });
+                    let res = (|| -> GResult<RunReport> {
+                        let mut state = ctx.state()?;
+                        let locks = ctx.locks();
+                        let open =
+                            move |t: &rustash_core::config::Target| rustash_backends::open_with(t, cloud.as_ref());
+                        engine::run(
+                            RunEnv {
+                                config: &config,
+                                state: &mut state,
+                                locks: &locks,
+                                open: &open,
+                                ui: &ui,
+                                cancel: &cancel,
+                                now: std::time::SystemTime::now(),
+                            },
+                            &RunRequest {
+                                selection: sel,
+                                targets: Vec::new(),
+                                dry_run,
+                                yes: false,
+                                allow_empty_source: false,
+                                trigger: Trigger::Gui,
+                            },
+                        )
+                        .map_err(|e| GuiError(e.to_string()))
+                    })();
+                    drop(stop_watch);
+                    res
+                });
                 // The iCloud sidecar stops when the run ends (§9.4 step 1).
                 if let Some(c) = &stop_cloud {
                     c.stop_icloud();
@@ -534,6 +698,95 @@ mod tests {
         assert_eq!(r.targets[0].status, JobStatus::Locked);
         assert_eq!(r.exit_code, 4);
         assert!(!dst.exists());
+    }
+
+    #[test]
+    fn watchdog_sends_owed_progress_and_reports_stalls_with_details() {
+        use rustash_core::report::JobPhase;
+        let (s, log) = sink();
+        let (_tx, rx) = sync_channel(1);
+        let mut ui = GuiUi::new(s, rx, Cancel::new(), Arc::default());
+        ui.stall_after = Duration::ZERO;
+        ui.event(&Event::JobPhase {
+            job: 3,
+            source: "Docs".into(),
+            kind: TargetKind::Gdrive,
+            location: "Google Drive/Rustash/docs".into(),
+            phase: JobPhase::Folders,
+            count: Some(2),
+        });
+        // The second folder lands inside the throttle window: owed.
+        for p in ["a", "a/b"] {
+            ui.event(&Event::FileDone {
+                job: 3,
+                action: "mkdir",
+                path: p.into(),
+                bytes: 0,
+            });
+        }
+        rustash_core::activity::note("Google Drive is throttling requests (HTTP 429); waiting 4 s before retrying");
+        std::thread::sleep(PROGRESS_EVERY + Duration::from_millis(20));
+        ui.tick(None);
+        let events = log.lock().unwrap().clone();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            GuiEvent::Engine {
+                event: Event::JobPhase {
+                    phase: JobPhase::Folders,
+                    count: Some(2),
+                    ..
+                }
+            }
+        )));
+        assert!(
+            matches!(events.iter().rev().find(|e| matches!(e, GuiEvent::Progress { .. })),
+                Some(GuiEvent::Progress { job: 3, folders_done: 2, current: Some(c), .. }) if c == "a/b"),
+            "{events:?}"
+        );
+        match events.last() {
+            Some(GuiEvent::Stalled {
+                job: Some(3), detail, ..
+            }) => {
+                assert!(detail.iter().any(|d| d.contains("HTTP 429")), "{detail:?}");
+            }
+            other => panic!("expected stalled, got {other:?}"),
+        }
+        // Not repeated within STALL_REPEAT, and never while the deletion
+        // question waits for the user.
+        let n = log.lock().unwrap().len();
+        ui.tick(None);
+        assert_eq!(log.lock().unwrap().len(), n);
+        ui.event(&Event::ConfirmationRequired { jobs: Vec::new() });
+        ui.activity.lock().unwrap().last_stall = None;
+        let n = log.lock().unwrap().len();
+        ui.tick(None);
+        assert_eq!(log.lock().unwrap().len(), n);
+        // Any engine event ends the stall; a fresh one is reported again later.
+        ui.event(&Event::ConfirmationAnswered {
+            confirmed: true,
+            how: "prompt",
+        });
+        ui.tick(None);
+        assert!(matches!(log.lock().unwrap().last(), Some(GuiEvent::Stalled { .. })));
+    }
+
+    #[test]
+    fn no_stall_while_events_keep_coming() {
+        let (s, log) = sink();
+        let (_tx, rx) = sync_channel(1);
+        let ui = GuiUi::new(s, rx, Cancel::new(), Arc::default());
+        ui.event(&Event::JobStarted {
+            job: 0,
+            files: 1,
+            bytes: 1,
+        });
+        ui.tick(None);
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, GuiEvent::Stalled { .. }))
+        );
     }
 
     #[test]

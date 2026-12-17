@@ -6,9 +6,25 @@
 //   extension chip    → extensions
 //   path rule  "A/B"  → patterns "/A/B"   (anchored; file or folder)
 //   glob rule         → patterns verbatim (gitignore syntax)
-//   unchecked folder  → folders "/A/B"   (anchored)
+//   unchecked folder  → `[sources.deselected]` folders "A/B"   ("What to back up" tree)
+//   unchecked file    → `[sources.deselected]` files   "A/b.txt"
 //   hand-written folders/files entries stay as "folder"/"file" rules.
-import type { ExcludeDto } from "../services/types";
+//
+// Unchecked tree items are exclusions, not an include list: anything new
+// that appears later inside a checked folder is backed up automatically.
+// The tri-state logic lives in ./selection.ts.
+//
+// Rules (everything on the Exclusions tab) keep their matches' copies at a
+// destination. Tree unchecks do not: copies already backed up are moved to
+// the destination's trash on the next run (deletion limit applies).
+//
+// Backward compatibility: before `deselected` existed, the tree (and the old
+// "Choose subfolders" list) stored unchecks as anchored literal entries in
+// `folders` ("/A/B") / `files` ("/A/b.txt"), which keep their copies. Those
+// still load as unchecked tree items, are remembered in `ExclDraft.kept`, and
+// are written back to the same place (same behaviour) until the user changes
+// that item in the tree; then it becomes a `deselected` entry.
+import type { DeselectedDto, ExcludeDto } from "../services/types";
 
 export interface Preset {
   id: string;
@@ -45,7 +61,14 @@ export interface ExclDraft {
   presets: string[];
   exts: string[];
   rules: Rule[];
+  /** Folders unchecked in the tree (source-relative, `/`-separated). */
   unchecked: string[];
+  /** Files unchecked in the tree. */
+  uncheckedFiles: string[];
+  /** Unchecks saved before `deselected` existed (anchored `folders`/`files`
+   *  entries): these and anything under them keep their destination copies.
+   *  An item drops out of this list once the user changes it in the tree. */
+  kept: string[];
   skipHidden: boolean;
   maxSize: { on: boolean; val: number; unit: Unit };
   respectGitignore: boolean;
@@ -72,6 +95,8 @@ export function emptyDraft(): ExclDraft {
     exts: [],
     rules: [],
     unchecked: [],
+    uncheckedFiles: [],
+    kept: [],
     skipHidden: false,
     maxSize: { on: false, val: 2, unit: "GB" },
     respectGitignore: false,
@@ -89,7 +114,7 @@ function take(list: string[], items: string[] | undefined): boolean {
   return (items ?? []).every((i) => list.includes(i));
 }
 
-export function fromDto(dto: ExcludeDto): ExclDraft {
+export function fromDto(dto: ExcludeDto, deselected?: DeselectedDto): ExclDraft {
   const folders = [...dto.folders];
   const files = [...dto.files];
   const patterns = [...dto.patterns];
@@ -103,11 +128,23 @@ export function fromDto(dto: ExcludeDto): ExclDraft {
       }
     }
   }
+  const once = (list: string[], v: string) => {
+    if (v && !list.includes(v)) list.push(v);
+  };
   for (const f of folders) {
-    if (f.startsWith("/") && !GLOB.test(f)) d.unchecked.push(normRel(f));
-    else d.rules.push({ kind: "folder", v: f });
+    if (f.startsWith("/") && !GLOB.test(f) && normRel(f)) {
+      once(d.unchecked, normRel(f));
+      once(d.kept, normRel(f));
+    } else d.rules.push({ kind: "folder", v: f });
   }
-  for (const f of files) d.rules.push({ kind: "file", v: f });
+  for (const f of files) {
+    if (f.startsWith("/") && !GLOB.test(f) && normRel(f)) {
+      once(d.uncheckedFiles, normRel(f));
+      once(d.kept, normRel(f));
+    } else d.rules.push({ kind: "file", v: f });
+  }
+  for (const f of deselected?.folders ?? []) once(d.unchecked, normRel(f));
+  for (const f of deselected?.files ?? []) once(d.uncheckedFiles, normRel(f));
   for (const p of patterns) {
     if (p.startsWith("/") && !GLOB.test(p)) d.rules.push({ kind: "path", v: normRel(p) });
     else d.rules.push({ kind: "glob", v: p });
@@ -139,7 +176,9 @@ export function toDto(d: ExclDraft): ExcludeDto {
     p.files?.forEach((v) => add(files, v));
     p.patterns?.forEach((v) => add(patterns, v));
   }
-  for (const u of d.unchecked) add(folders, "/" + normRel(u));
+  // Only unchecks saved before `deselected` existed stay here (see top).
+  for (const u of d.unchecked) if (isKept(d, u)) add(folders, "/" + normRel(u));
+  for (const u of d.uncheckedFiles) if (isKept(d, u)) add(files, "/" + normRel(u));
   for (const r of d.rules) {
     if (r.kind === "folder") add(folders, r.v);
     else if (r.kind === "file") add(files, r.v);
@@ -159,14 +198,39 @@ export function toDto(d: ExclDraft): ExcludeDto {
   };
 }
 
+const within = (p: string, dir: string): boolean => p === dir || p.startsWith(dir + "/");
+
+/** An unchecked item whose destination copies are kept (saved before
+ *  `deselected` existed, and not changed in the tree since). */
+export function isKept(d: Pick<ExclDraft, "kept">, path: string): boolean {
+  return d.kept.some((k) => within(normRel(path), k));
+}
+
+/** `[sources.deselected]`: the tree unchecks whose destination copies are
+ *  trashed on the next run. */
+export function toDeselected(d: ExclDraft): DeselectedDto {
+  const out: DeselectedDto = { folders: [], files: [] };
+  for (const [from, to] of [
+    [d.unchecked, out.folders],
+    [d.uncheckedFiles, out.files],
+  ] as const) {
+    for (const u of from) {
+      const v = normRel(u);
+      if (v && !isKept(d, v) && !to.includes(v)) to.push(v);
+    }
+  }
+  return out;
+}
+
 /** The config text a rule compiles to (matches `RuleHits.text` in the preview). */
 export function ruleText(r: Rule): string {
   return r.kind === "path" ? "/" + normRel(r.v) : r.v;
 }
 
-/** Number of active exclusion settings (the editor's tab badge). */
+/** Number of active exclusion settings (the editor's tab badge). Items
+ *  unchecked in the "What to back up" tree are summarised on General. */
 export function exclCount(d: ExclDraft): number {
-  return d.presets.length + d.exts.length + d.rules.length + d.unchecked.length + (d.skipHidden ? 1 : 0) + (d.maxSize.on ? 1 : 0);
+  return d.presets.length + d.exts.length + d.rules.length + (d.skipHidden ? 1 : 0) + (d.maxSize.on ? 1 : 0);
 }
 
 /**
@@ -174,23 +238,15 @@ export function exclCount(d: ExclDraft): number {
  * folder rule naming it, or the skip-hidden option. Mirrors what the engine
  * does for whole folders; the live preview shows the engine's exact answer.
  */
-export function autoExcluded(d: ExclDraft, name: string, hidden: boolean): string {
+export function autoExcluded(d: ExclDraft, name: string, hidden: boolean, isDir = true): string {
   for (const id of d.presets) {
     const p = PRESETS.find((x) => x.id === id);
-    if (p?.folders?.includes(name)) return p.label;
+    if ((isDir ? p?.folders : p?.files)?.includes(name)) return p!.label;
   }
-  const rule = d.rules.find((r) => r.kind === "folder" && !r.v.includes("/") && r.v.replace(/\/$/, "") === name);
+  const kind = isDir ? "folder" : "file";
+  const rule = d.rules.find((r) => r.kind === kind && !r.v.includes("/") && r.v.replace(/\/$/, "") === name);
   if (rule) return rule.v;
+  if (!isDir && d.exts.some((e) => name.toLowerCase().endsWith("." + e))) return "." + name.split(".").pop()!.toLowerCase();
   if (d.skipHidden && hidden) return "hidden";
   return "";
-}
-
-/** Uncheck or re-check a folder in the tree. */
-export function toggleUnchecked(d: ExclDraft, path: string, checked: boolean): void {
-  d.unchecked = d.unchecked.filter((u) => u !== path && !u.startsWith(path + "/"));
-  if (!checked) d.unchecked.push(path);
-}
-
-export function isUnchecked(d: ExclDraft, path: string): boolean {
-  return d.unchecked.some((u) => path === u || path.startsWith(u + "/"));
 }

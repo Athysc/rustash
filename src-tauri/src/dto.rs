@@ -6,7 +6,7 @@
 //! the same documents (docs/cli.md). No type here ever carries a secret.
 
 use bytesize::ByteSize;
-use rustash_core::config::{self, CaseMode, Exclude, Source, Target};
+use rustash_core::config::{self, CaseMode, Deselected, Exclude, Source, SourceMode, Target};
 use rustash_core::model::TargetKind;
 use rustash_core::state::{JobRow, SourceStats};
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,8 @@ pub struct SettingsDto {
     pub notifications: bool,
     pub tray: bool,
     pub close_to_tray: bool,
+    /// Levels shown in the editor's "What to back up" tree (1–8, clamped).
+    pub source_tree_depth: u8,
 }
 
 impl From<&config::Settings> for SettingsDto {
@@ -78,6 +80,7 @@ impl From<&config::Settings> for SettingsDto {
             notifications: s.notifications,
             tray: s.tray,
             close_to_tray: s.close_to_tray,
+            source_tree_depth: s.tree_depth(),
         }
     }
 }
@@ -183,9 +186,16 @@ pub struct SourceInput {
     pub id: String,
     pub name: String,
     pub path: String,
+    /// `folder` (default) or `file`.
+    #[serde(default)]
+    pub kind: SourceMode,
     pub include_in_run_all: bool,
     #[serde(default)]
     pub exclude: ExcludeDto,
+    /// Items unchecked in the "What to back up" tree (`{folders, files}`,
+    /// source-relative). Their copies at a destination are trashed.
+    #[serde(default)]
+    pub deselected: Deselected,
     #[serde(default)]
     pub targets: Vec<TargetDto>,
 }
@@ -197,8 +207,19 @@ impl SourceInput {
             id: self.id.trim().to_owned(),
             name: self.name.trim().to_owned(),
             path: PathBuf::from(self.path.trim()),
+            kind: self.kind,
             include_in_run_all: self.include_in_run_all,
-            exclude: self.exclude.to_core()?,
+            // A file source has no exclusion rules (they could only drop the file).
+            exclude: if self.kind == SourceMode::File {
+                Exclude::default()
+            } else {
+                self.exclude.to_core()?
+            },
+            deselected: if self.kind == SourceMode::File {
+                Deselected::default()
+            } else {
+                clean_deselected(&self.deselected)
+            },
             targets: self
                 .targets
                 .iter()
@@ -213,6 +234,25 @@ impl SourceInput {
     }
 }
 
+/// Trim, normalise to `a/b` (no leading or trailing `/`), drop empties and
+/// duplicates.
+fn clean_deselected(d: &Deselected) -> Deselected {
+    let clean = |v: &[String]| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for p in v {
+            let p = p.trim().replace('\\', "/").trim_matches('/').to_owned();
+            if !p.is_empty() && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    };
+    Deselected {
+        folders: clean(&d.folders),
+        files: clean(&d.files),
+    }
+}
+
 /// A source as the dashboard shows it.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,8 +260,13 @@ pub struct SourceView {
     pub id: String,
     pub name: String,
     pub path: String,
+    pub kind: SourceMode,
     pub include_in_run_all: bool,
     pub exclude: ExcludeDto,
+    /// Items unchecked in the "What to back up" tree.
+    pub deselected: Deselected,
+    /// What part of a folder source is backed up (dashboard summary).
+    pub selection: SelectionDto,
     pub targets: Vec<TargetDto>,
     /// Size at the last scan (any run or dry run).
     pub stats: Option<SourceStats>,
@@ -259,13 +304,36 @@ pub struct PollDto {
     pub gui_run_active: bool,
 }
 
-/// A subfolder for the exclusion tree.
+/// How much of a folder source is selected, from its unchecked items
+/// (anchored `/rel` entries in `exclude.folders` / `exclude.files`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionDto {
+    /// Items unchecked in the tree (at any level).
+    pub unchecked: u32,
+    /// Items directly in the source folder; `None` when nothing is unchecked
+    /// (no need to look) or the folder cannot be read.
+    pub top_total: Option<u32>,
+    /// Of those, the ones still (fully or partly) backed up.
+    pub top_selected: Option<u32>,
+    /// Some unchecked items lie below the top level.
+    pub nested: bool,
+}
+
+/// One item of the "What to back up" tree: a folder or a file.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DirEntryDto {
+pub struct TreeEntryDto {
     pub name: String,
+    pub is_dir: bool,
     pub hidden: bool,
-    pub has_children: bool,
+    /// File size in bytes (0 for folders).
+    pub size: u64,
+    /// A folder above the depth limit that is not empty: it can be expanded.
+    pub expandable: bool,
+    /// A non-empty folder at the depth limit: shown as one item meaning
+    /// "this folder and everything in it".
+    pub depth_limited: bool,
 }
 
 /// Facts about a folder chosen as source or destination.
@@ -277,6 +345,10 @@ pub struct PathInfo {
     pub absolute: bool,
     /// A `.rustash-job` marker is present (folder already used by Rustash).
     pub has_marker: bool,
+    /// The marker is the shared-files marker (folder used by file sources).
+    pub marker_shared: bool,
+    /// Source id named by a job marker (`job = "<source>/<target>"`).
+    pub marker_source: Option<String>,
     /// Entries directly inside (capped at 1000).
     pub entries: u64,
 }

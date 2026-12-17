@@ -660,3 +660,640 @@ fn leftover_part_files_are_cleaned_up() {
     assert_eq!(r.exit_code, 0);
     assert_eq!(tree(&f.dst).iter().filter(|p| p.contains("rustash-part")).count(), 0);
 }
+
+/// A config with one local target and a custom `[[sources]]` body.
+fn config_with(f: &Fixture, path: &Path, source_extra: &str) -> Config {
+    let text = format!(
+        r#"
+version = 1
+[[sources]]
+id = "src_a"
+name = "Docs"
+path = '{}'
+{source_extra}
+[[sources.targets]]
+id = "tgt_a"
+kind = "local"
+path = '{}'
+"#,
+        path.display(),
+        f.dst.display()
+    );
+    let c = config::parse_str(&text).unwrap();
+    assert!(c.validate().is_empty(), "{:?}", c.validate());
+    c
+}
+
+/// Items unchecked in the GUI's "What to back up" tree are stored in
+/// `[sources.deselected]` (always anchored at the source root): they are not
+/// copied, and anything new inside a checked folder is.
+#[test]
+fn tree_selection_skips_unchecked_items_and_picks_up_new_files() {
+    let mut f = Fixture::new();
+    let cfg = config_with(
+        &f,
+        &f.src.clone(),
+        "[sources.deselected]\nfolders = [\"Archive\"]\nfiles = [\"/Work/draft.txt\"]",
+    );
+    f.write("top.txt", "t");
+    f.write("Work/a.txt", "a");
+    f.write("Work/draft.txt", "d");
+    f.write("Archive/x.txt", "x");
+    f.write(
+        "Other/Archive/y.txt",
+        "anchored: only the top-level Archive is unchecked",
+    );
+    let r = f.run(&cfg, true);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(
+        user_tree(&f.dst),
+        [
+            "Other/",
+            "Other/Archive/",
+            "Other/Archive/y.txt",
+            "Work/",
+            "Work/a.txt",
+            "top.txt"
+        ]
+    );
+
+    // New files in checked folders (and new folders in them) are backed up
+    // without touching the selection.
+    f.write("Work/new.txt", "n");
+    f.write("Work/sub/deep.txt", "d");
+    f.write("added-later.txt", "l");
+    f.write("Archive/more.txt", "still unchecked");
+    let r = f.run(&cfg, true);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    let t = user_tree(&f.dst);
+    for want in ["Work/new.txt", "Work/sub/deep.txt", "added-later.txt"] {
+        assert!(t.contains(&want.to_owned()), "{want} missing from {t:?}");
+    }
+    assert!(
+        !t.iter().any(|p| p.starts_with("Archive") || p == "Work/draft.txt"),
+        "{t:?}"
+    );
+}
+
+/// Unchecking something in the tree that was already backed up removes it
+/// from the destination on the next run: it goes to the trash and counts as
+/// a deletion (deletion limit included), like a file deleted from the source.
+#[test]
+fn unchecking_backed_up_items_trashes_them_at_the_destination() {
+    let mut f = Fixture::new();
+    f.write("keep.txt", "k");
+    f.write("Archive/a.txt", "a");
+    f.write("Archive/b.txt", "b");
+    f.write("draft.txt", "d");
+    let whole = config_with(&f, &f.src.clone(), "");
+    assert_eq!(f.run(&whole, true).exit_code, 0);
+    assert_eq!(
+        user_tree(&f.dst),
+        ["Archive/", "Archive/a.txt", "Archive/b.txt", "draft.txt", "keep.txt"]
+    );
+
+    let partial = config_with(
+        &f,
+        &f.src.clone(),
+        "[sources.deselected]\nfolders = [\"Archive\"]\nfiles = [\"draft.txt\"]",
+    );
+    // A dry run shows them as deletions and changes nothing.
+    let mut dry = req(false);
+    dry.dry_run = true;
+    let r = f.run_with(&partial, dry, &NullUi, &Cancel::new(), SystemTime::now());
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    let planned = r.targets[0].planned.unwrap();
+    assert_eq!(planned.trash_files, 3);
+    assert_eq!(planned.excluded_at_target, 0);
+    assert_eq!(user_tree(&f.dst).len(), 5);
+    // The exclusion preview lists them as "moved to the trash", not "kept".
+    let open = |t: &Target| rustash_backends::open(t);
+    let pv = rustash_core::preview::preview(&partial, &partial.sources[0], &open, &Cancel::new()).unwrap();
+    assert!(pv.targets[0].now_excluded.is_empty(), "{:?}", pv.targets[0]);
+    let mut to_trash = pv.targets[0].to_trash.clone();
+    to_trash.sort();
+    assert_eq!(to_trash, ["Archive/a.txt", "Archive/b.txt", "draft.txt"]);
+    assert!(pv.rules.is_empty(), "tree unchecks are not listed as rules");
+
+    // yes = false: a 4-file folder is under the small-folder floor, so no
+    // confirmation is needed and the deletes go ahead, to the trash.
+    let r = f.run(&partial, false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(r.targets[0].trashed, 3, "{r:#?}");
+    assert_eq!(user_tree(&f.dst), ["keep.txt"]);
+    let mut trashed = trash_files(&f.dst);
+    trashed.sort();
+    assert_eq!(trashed, ["Archive/a.txt", "Archive/b.txt", "draft.txt"]);
+    // Nothing more happens on the next run.
+    let r = f.run(&partial, false);
+    assert_eq!(r.targets[0].planned.unwrap().trash_files, 0);
+}
+
+/// Tree unchecks that exceed the deletion limit trigger the usual one-time
+/// confirmation; without it nothing is deleted.
+#[test]
+fn unchecking_over_the_deletion_limit_asks_first() {
+    let mut f = Fixture::new();
+    for i in 0..20 {
+        f.write(&format!("Archive/f{i:02}.txt"), "x");
+    }
+    f.write("keep.txt", "k");
+    let whole = config_with(&f, &f.src.clone(), "");
+    assert_eq!(f.run(&whole, true).exit_code, 0);
+
+    let partial = config_with(&f, &f.src.clone(), "[sources.deselected]\nfolders = [\"Archive\"]");
+    // 20 of 21 files: over 25 %. NullUi = nobody to ask.
+    let r = f.run(&partial, false);
+    assert_eq!(r.exit_code, 5, "{r:#?}");
+    assert_eq!(r.deletes_confirmed, Some(false));
+    assert_eq!(r.targets[0].status, JobStatus::DeletesSkipped);
+    assert_eq!(r.targets[0].deletions, Some("skipped_over_limit"));
+    assert_eq!(r.targets[0].planned.unwrap().trash_files, 20);
+    assert_eq!(user_tree(&f.dst).len(), 22, "nothing deleted");
+    assert!(trash_files(&f.dst).is_empty());
+
+    // Confirmed: they go to the trash.
+    let r = f.run(&partial, true);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(r.targets[0].trashed, 20);
+    assert_eq!(user_tree(&f.dst), ["keep.txt"]);
+    assert_eq!(trash_files(&f.dst).len(), 20);
+}
+
+/// Exclusion rules (the Exclusions tab, hand-written rules, and anchored
+/// `/rel` entries saved by the old "Choose subfolders" tree) still keep their
+/// copies at the destination: nothing reaches the trash or the limit.
+#[test]
+fn exclusion_rules_keep_destination_copies() {
+    let mut f = Fixture::new();
+    f.write("keep.txt", "k");
+    f.write("Archive/a.txt", "a");
+    f.write("Archive/b.txt", "b");
+    f.write("draft.txt", "d");
+    f.write("notes.tmp", "t");
+    let whole = config_with(&f, &f.src.clone(), "");
+    assert_eq!(f.run(&whole, true).exit_code, 0);
+    assert_eq!(user_tree(&f.dst).len(), 6);
+
+    let partial = config_with(
+        &f,
+        &f.src.clone(),
+        "[sources.exclude]\nfolders = [\"/Archive\"]\nfiles = [\"/draft.txt\"]\npatterns = [\"*.tmp\"]",
+    );
+    // yes = false: a delete would need confirmation; none is needed.
+    let r = f.run(&partial, false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    let planned = r.targets[0].planned.unwrap();
+    assert_eq!(planned.trash_files, 0);
+    assert_eq!(planned.excluded_at_target, 4);
+    assert_eq!(
+        user_tree(&f.dst),
+        [
+            "Archive/",
+            "Archive/a.txt",
+            "Archive/b.txt",
+            "draft.txt",
+            "keep.txt",
+            "notes.tmp"
+        ]
+    );
+    assert!(trash_files(&f.dst).is_empty());
+    // ... and they are no longer updated.
+    f.write("draft.txt", "changed");
+    f.run(&partial, false);
+    assert_eq!(fs::read_to_string(f.dst.join("draft.txt")).unwrap(), "d");
+}
+
+/// `kind = "file"`: the source manages only its own file at the target.
+#[test]
+fn file_source_backs_up_just_that_file() {
+    let mut f = Fixture::new();
+    f.write("report.pdf", "v1");
+    f.write("other.txt", "not part of the source");
+    f.write("sub/x.txt", "nor this");
+    let file = f.src.join("report.pdf");
+    // Rules cannot drop the picked file (even a matching pattern).
+    let cfg = config_with(&f, &file, "kind = \"file\"\n[sources.exclude]\npatterns = [\"*.pdf\"]");
+    let r = f.run(&cfg, true);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(user_tree(&f.dst), ["report.pdf"]);
+
+    f.write("report.pdf", "v2 longer");
+    let r = f.run(&cfg, true);
+    assert_eq!(r.exit_code, 0);
+    assert_eq!(r.targets[0].planned.unwrap().update, 1);
+    assert_eq!(fs::read_to_string(f.dst.join("report.pdf")).unwrap(), "v2 longer");
+
+    // A folder where the file was is not backed up (and nothing is deleted).
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let r = f.run(&cfg, true);
+    assert_ne!(r.exit_code, 0);
+    assert!(r.sources[0].guard.as_deref().unwrap().contains("not a file"), "{r:#?}");
+    assert_eq!(user_tree(&f.dst), ["report.pdf"]);
+}
+
+/// A file source never cleans its destination folder: other files and
+/// folders there (made before or after) are left alone, not trashed.
+#[test]
+fn file_source_leaves_other_destination_entries_alone() {
+    let mut f = Fixture::new();
+    f.write("report.pdf", "v1");
+    let file = f.src.join("report.pdf");
+    // The destination already holds a sibling file and folder.
+    fs::create_dir_all(f.dst.join("Photos/2024")).unwrap();
+    fs::write(f.dst.join("Photos/2024/a.jpg"), "jpg").unwrap();
+    fs::write(f.dst.join("notes.txt"), "mine").unwrap();
+    let cfg = config_with(&f, &file, "kind = \"file\"");
+
+    // yes = false: nothing may need a confirmation, nothing is deleted.
+    let r = f.run(&cfg, false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    let planned = r.targets[0].planned.unwrap();
+    assert_eq!((planned.copy, planned.trash_files), (1, 0));
+    assert_eq!(r.deletes_confirmed, None, "no confirmation was needed: {r:#?}");
+    let want = [
+        "Photos/",
+        "Photos/2024/",
+        "Photos/2024/a.jpg",
+        "notes.txt",
+        "report.pdf",
+    ];
+    assert_eq!(user_tree(&f.dst), want);
+
+    // Later additions next to it are left alone too; the file still updates.
+    fs::write(f.dst.join("later.txt"), "added by hand").unwrap();
+    f.write("report.pdf", "v2 longer");
+    let r = f.run(&cfg, false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    let planned = r.targets[0].planned.unwrap();
+    assert_eq!((planned.update, planned.trash_files), (1, 0));
+    assert_eq!(fs::read_to_string(f.dst.join("report.pdf")).unwrap(), "v2 longer");
+    assert_eq!(fs::read_to_string(f.dst.join("later.txt")).unwrap(), "added by hand");
+    assert_eq!(fs::read_to_string(f.dst.join("notes.txt")).unwrap(), "mine");
+    assert!(f.dst.join("Photos/2024/a.jpg").exists());
+    assert!(trash_files(&f.dst).is_empty());
+
+    // Missing source file: a hard stop that changes nothing.
+    fs::remove_file(&file).unwrap();
+    let r = f.run(&cfg, true);
+    assert_eq!(r.exit_code, 5, "{r:#?}");
+    let guard = r.sources[0].guard.as_deref().unwrap();
+    assert!(guard.contains("source file") && guard.contains("missing"), "{guard}");
+    assert!(f.dst.join("report.pdf").exists());
+
+    // Even with --allow-empty-source the copy is not deleted.
+    let mut allow = req(true);
+    allow.allow_empty_source = true;
+    let r = f.run_with(&cfg, allow, &NullUi, &Cancel::new(), SystemTime::now());
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(r.targets[0].planned.unwrap().trash_files, 0);
+    assert_eq!(
+        user_tree(&f.dst),
+        [
+            "Photos/",
+            "Photos/2024/",
+            "Photos/2024/a.jpg",
+            "later.txt",
+            "notes.txt",
+            "report.pdf"
+        ]
+    );
+    assert!(trash_files(&f.dst).is_empty());
+}
+
+/// A folder with the file's name at the destination is not replaced.
+#[test]
+fn file_source_does_not_replace_a_folder_of_the_same_name() {
+    let mut f = Fixture::new();
+    f.write("report.pdf", "v1");
+    fs::create_dir_all(f.dst.join("report.pdf")).unwrap();
+    fs::write(f.dst.join("report.pdf/inner.txt"), "keep").unwrap();
+    let cfg = config_with(&f, &f.src.join("report.pdf"), "kind = \"file\"");
+    let r = f.run(&cfg, true);
+    assert_ne!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(r.targets[0].status, JobStatus::Failed, "{r:#?}");
+    assert!(f.dst.join("report.pdf/inner.txt").exists());
+    assert!(trash_files(&f.dst).is_empty());
+}
+
+/// Several sources, all backing up into the fixture's one destination folder.
+/// Each entry: (id, name, path, kind). Target ids are `t_<id>`.
+fn shared_config(f: &Fixture, sources: &[(&str, &str, &Path, &str)]) -> Config {
+    let mut text = String::from("version = 1\n");
+    for (id, name, path, kind) in sources {
+        text.push_str(&format!(
+            "[[sources]]\nid = \"{id}\"\nname = \"{name}\"\npath = '{}'\nkind = \"{kind}\"\n\
+             [[sources.targets]]\nid = \"t_{id}\"\nkind = \"local\"\npath = '{}'\n",
+            path.display(),
+            f.dst.display()
+        ));
+    }
+    let c = config::parse_str(&text).unwrap();
+    assert!(c.validate().is_empty(), "{:?}", c.validate());
+    c
+}
+
+fn run_named(f: &mut Fixture, cfg: &Config, name: &str, yes: bool) -> RunReport {
+    let mut r = req(yes);
+    r.selection = Selection::Named(vec![name.into()]);
+    f.run_with(cfg, r, &NullUi, &Cancel::new(), SystemTime::now())
+}
+
+fn marker(f: &Fixture) -> String {
+    fs::read_to_string(f.dst.join(".rustash-job")).unwrap()
+}
+
+/// File sources from different jobs share one destination folder: each adds
+/// and updates only its own file, on every run, separately or together.
+#[test]
+fn file_sources_share_a_destination_folder() {
+    let mut f = Fixture::new();
+    f.write("a/report.pdf", "r1");
+    f.write("b/budget.xlsx", "b1");
+    fs::create_dir_all(&f.dst).unwrap();
+    fs::write(f.dst.join("by-hand.txt"), "mine").unwrap();
+    let cfg = shared_config(
+        &f,
+        &[
+            ("src_r", "Report", &f.src.join("a/report.pdf"), "file"),
+            ("src_b", "Budget", &f.src.join("b/budget.xlsx"), "file"),
+        ],
+    );
+    // One at a time: the second joins the folder the first set up.
+    let r = run_named(&mut f, &cfg, "Report", false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert!(marker(&f).contains("shared = \"files\""), "{}", marker(&f));
+    let r = run_named(&mut f, &cfg, "Budget", false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(r.deletes_confirmed, None, "nothing to confirm: {r:#?}");
+    assert_eq!(user_tree(&f.dst), ["budget.xlsx", "by-hand.txt", "report.pdf"]);
+
+    // Repeated runs, both in one run: each updates only its own file.
+    for i in 2..4 {
+        f.write("a/report.pdf", &format!("r{i} {}", "x".repeat(i)));
+        let r = f.run(&cfg, false);
+        assert_eq!(r.exit_code, 0, "{r:#?}");
+        let p: Vec<_> = r.targets.iter().map(|t| t.planned.unwrap()).collect();
+        assert_eq!((p[0].update, p[0].trash_files), (1, 0));
+        assert_eq!((p[1].copy, p[1].update, p[1].trash_files), (0, 0, 0));
+        assert_eq!(
+            fs::read_to_string(f.dst.join("report.pdf")).unwrap(),
+            format!("r{i} {}", "x".repeat(i))
+        );
+        assert_eq!(fs::read_to_string(f.dst.join("budget.xlsx")).unwrap(), "b1");
+        assert_eq!(fs::read_to_string(f.dst.join("by-hand.txt")).unwrap(), "mine");
+    }
+    assert!(trash_files(&f.dst).is_empty());
+
+    // A fresh folder set up by both in the same run works too.
+    fs::remove_dir_all(&f.dst).unwrap();
+    let r = f.run(&cfg, false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(user_tree(&f.dst), ["budget.xlsx", "report.pdf"]);
+}
+
+/// Two file sources with the same file name in one folder: the last run
+/// wins, without an error or a confirmation.
+#[test]
+fn same_name_file_sources_last_run_wins() {
+    let mut f = Fixture::new();
+    f.write("laptop/notes.txt", "from laptop");
+    f.write("desk/notes.txt", "from desk, longer");
+    let cfg = shared_config(
+        &f,
+        &[
+            ("src_l", "Laptop", &f.src.join("laptop/notes.txt"), "file"),
+            ("src_d", "Desk", &f.src.join("desk/notes.txt"), "file"),
+        ],
+    );
+    let r = run_named(&mut f, &cfg, "Laptop", false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    let r = run_named(&mut f, &cfg, "Desk", false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(r.deletes_confirmed, None);
+    assert_eq!(
+        fs::read_to_string(f.dst.join("notes.txt")).unwrap(),
+        "from desk, longer"
+    );
+    let r = run_named(&mut f, &cfg, "Laptop", false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(fs::read_to_string(f.dst.join("notes.txt")).unwrap(), "from laptop");
+    assert!(trash_files(&f.dst).is_empty(), "an overwrite is not a delete");
+    assert_eq!(user_tree(&f.dst), ["notes.txt"]);
+}
+
+/// A folder source refuses a folder that file sources use (its mirror would
+/// trash their files), even with --yes; nothing is touched.
+#[test]
+fn folder_source_refuses_a_folder_shared_by_file_sources() {
+    let mut f = Fixture::new();
+    f.write("a/report.pdf", "r1");
+    f.write("tree/x.txt", "x");
+    let cfg = shared_config(
+        &f,
+        &[
+            ("src_r", "Report", &f.src.join("a/report.pdf"), "file"),
+            ("src_t", "Tree", &f.src.join("tree"), "folder"),
+        ],
+    );
+    let r = run_named(&mut f, &cfg, "Report", false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    let r = run_named(&mut f, &cfg, "Tree", true);
+    assert_ne!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(r.targets[0].status, JobStatus::Failed, "{r:#?}");
+    let msg = r.targets[0].message.as_deref().unwrap();
+    assert!(
+        msg.contains("single-file backups") && msg.contains("Choose another destination folder"),
+        "{msg}"
+    );
+    assert_eq!(user_tree(&f.dst), ["report.pdf"]);
+    assert!(marker(&f).contains("shared = \"files\""));
+    // The dry run says so too.
+    let mut dry = req(true);
+    dry.dry_run = true;
+    dry.selection = Selection::Named(vec!["Tree".into()]);
+    let r = f.run_with(&cfg, dry, &NullUi, &Cancel::new(), SystemTime::now());
+    assert_eq!(r.targets[0].status, JobStatus::Failed, "{r:#?}");
+
+    // Both in one run, into a fresh folder: the folder source (first in the
+    // config here) takes it, and the file source is refused before copying.
+    fs::remove_dir_all(&f.dst).unwrap();
+    let cfg = shared_config(
+        &f,
+        &[
+            ("src_t", "Tree", &f.src.join("tree"), "folder"),
+            ("src_r", "Report", &f.src.join("a/report.pdf"), "file"),
+        ],
+    );
+    let r = f.run(&cfg, true);
+    assert_eq!(r.targets[0].status, JobStatus::Ok, "{r:#?}");
+    assert_eq!(r.targets[1].status, JobStatus::Failed, "{r:#?}");
+    assert!(
+        r.targets[1]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("folder source \"Tree\""),
+        "{r:#?}"
+    );
+    assert_eq!(user_tree(&f.dst), ["x.txt"]);
+}
+
+/// A file source refuses a folder that a folder source mirrors (the mirror's
+/// next run would trash the file), even with --yes.
+#[test]
+fn file_source_refuses_a_folder_source_mirror() {
+    let mut f = Fixture::new();
+    f.write("a/report.pdf", "r1");
+    f.write("tree/x.txt", "x");
+    let cfg = shared_config(
+        &f,
+        &[
+            ("src_t", "Tree", &f.src.join("tree"), "folder"),
+            ("src_r", "Report", &f.src.join("a/report.pdf"), "file"),
+        ],
+    );
+    let r = run_named(&mut f, &cfg, "Tree", false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    let r = run_named(&mut f, &cfg, "Report", true);
+    assert_ne!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(r.targets[0].status, JobStatus::Failed, "{r:#?}");
+    let msg = r.targets[0].message.as_deref().unwrap();
+    assert!(msg.contains("mirror of folder source \"Tree\""), "{msg}");
+    assert_eq!(user_tree(&f.dst), ["x.txt"]);
+    assert!(marker(&f).contains("job = \"src_t/t_src_t\""));
+    // The mirror keeps working.
+    let r = run_named(&mut f, &cfg, "Tree", false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+}
+
+/// Markers written before folders could be shared (`job = "..."`, also by
+/// file sources) are still read: the owner keeps working, another file
+/// source joins (and the marker becomes the shared one), a folder source is
+/// refused, and a marker of an unknown job still asks first.
+#[test]
+fn old_single_owner_markers_still_work() {
+    let mut f = Fixture::new();
+    f.write("a/report.pdf", "r1");
+    f.write("b/budget.xlsx", "b1");
+    f.write("tree/x.txt", "x");
+    let cfg = shared_config(
+        &f,
+        &[
+            ("src_r", "Report", &f.src.join("a/report.pdf"), "file"),
+            ("src_b", "Budget", &f.src.join("b/budget.xlsx"), "file"),
+            ("src_t", "Tree", &f.src.join("tree"), "folder"),
+        ],
+    );
+    let old = |job: &str| {
+        format!(
+            "# Rustash job root: this folder is a one-way mirror managed by Rustash.\n\
+             # Files deleted from the source wait in .rustash/trash for a while.\n\
+             job = \"{job}\"\nsource_name = \"Report\"\ncreated = \"2026-12-01T10:00:00Z\"\n"
+        )
+    };
+    fs::create_dir_all(&f.dst).unwrap();
+    fs::write(f.dst.join("report.pdf"), "r0 older").unwrap();
+    fs::write(f.dst.join(".rustash-job"), old("src_r/t_src_r")).unwrap();
+
+    // The owner: unchanged marker, normal update.
+    let r = run_named(&mut f, &cfg, "Report", false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(fs::read_to_string(f.dst.join("report.pdf")).unwrap(), "r1");
+    assert_eq!(
+        marker(&f),
+        old("src_r/t_src_r"),
+        "an owner does not rewrite its old marker"
+    );
+    // A folder source is refused by the old marker of a file source.
+    let r = run_named(&mut f, &cfg, "Tree", true);
+    assert_eq!(r.targets[0].status, JobStatus::Failed, "{r:#?}");
+    assert!(
+        r.targets[0]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("file source \"Report\""),
+        "{r:#?}"
+    );
+    // Another file source joins; the marker becomes the shared one.
+    let r = run_named(&mut f, &cfg, "Budget", false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert!(marker(&f).contains("shared = \"files\""), "{}", marker(&f));
+    let r = f.run(&cfg, false);
+    assert_eq!(r.targets[0].status, JobStatus::Ok, "{r:#?}");
+    assert_eq!(r.targets[1].status, JobStatus::Ok, "{r:#?}");
+    assert_eq!(r.targets[2].status, JobStatus::Failed, "{r:#?}");
+    assert_eq!(user_tree(&f.dst), ["budget.xlsx", "report.pdf"]);
+
+    // An old marker of a job not in this config: the old confirmable guard.
+    fs::write(f.dst.join(".rustash-job"), old("src_gone/t_1")).unwrap();
+    let r = run_named(&mut f, &cfg, "Budget", false);
+    assert_eq!(r.exit_code, 5, "{r:#?}");
+    assert_eq!(r.targets[0].status, JobStatus::Guarded, "{r:#?}");
+    assert!(marker(&f).contains("src_gone"), "declined: nothing changed");
+    // Confirmed: adopted as a shared folder.
+    let r = run_named(&mut f, &cfg, "Budget", true);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert!(marker(&f).contains("shared = \"files\""));
+}
+
+/// Another run (here: simulated by writing the marker between planning and
+/// setup) that claims the folder first wins; this run changes nothing.
+#[test]
+fn a_folder_claimed_during_planning_is_not_overwritten() {
+    struct ClaimOnPlanned(PathBuf);
+    impl RunUi for ClaimOnPlanned {
+        fn event(&self, e: &Event) {
+            if matches!(e, Event::JobPlanned { .. }) {
+                fs::create_dir_all(&self.0).unwrap();
+                fs::write(self.0.join(".rustash-job"), "job = \"src_t/t_src_t\"\n").unwrap();
+            }
+        }
+        fn confirm_deletions(&self, _: &[TrippedJob]) -> Option<bool> {
+            None
+        }
+    }
+    let mut f = Fixture::new();
+    f.write("a/report.pdf", "r1");
+    f.write("tree/x.txt", "x");
+    let cfg = shared_config(
+        &f,
+        &[
+            ("src_r", "Report", &f.src.join("a/report.pdf"), "file"),
+            ("src_t", "Tree", &f.src.join("tree"), "folder"),
+        ],
+    );
+    let mut r = req(false);
+    r.selection = Selection::Named(vec!["Report".into()]);
+    let ui = ClaimOnPlanned(f.dst.clone());
+    let r = f.run_with(&cfg, r, &ui, &Cancel::new(), SystemTime::now());
+    assert_eq!(r.targets[0].status, JobStatus::Failed, "{r:#?}");
+    assert!(!f.dst.join("report.pdf").exists());
+    assert_eq!(marker(&f), "job = \"src_t/t_src_t\"\n");
+}
+
+/// A run on this machine waits while another holds the folder's marker lock.
+#[test]
+fn marker_setup_waits_for_another_run_on_the_same_folder() {
+    let mut f = Fixture::new();
+    f.write("a/report.pdf", "r1");
+    let cfg = shared_config(&f, &[("src_r", "Report", &f.src.join("a/report.pdf"), "file")]);
+    let loc = LockDir::new(f.root.join("locks"));
+    let held = match loc
+        .lock_marker(&f.dst.display().to_string(), "other run", Duration::ZERO)
+        .unwrap()
+    {
+        TryLock::Acquired(g) => g,
+        TryLock::Held(_) => panic!("free"),
+    };
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    let r = f.run(&cfg, false);
+    t.join().unwrap();
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert!(f.dst.join("report.pdf").exists());
+}

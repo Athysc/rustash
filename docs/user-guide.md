@@ -124,11 +124,40 @@ top or bottom. The order is saved in `config.toml`, so `rustash list` and *Run a
 
 Edit a source with its menu (*…* → *Edit*):
 
-- **General**: name and folder.
+- **General**: name and what to back up. **Folder…** picks a folder (the whole folder, or the
+  parts of it you choose); **File…** picks a single file. Each destination folder then keeps an
+  up-to-date copy of that one file, and Rustash never moves or deletes anything else in it (other
+  files or folders already there, or added later, are left alone). If the file goes missing, the
+  run stops and the copy on the destination is left as it is. For a folder, **What to back up** shows its folders and files with checkboxes:
+  everything is checked at first (the whole folder). Untick what you do not need; a folder with
+  some items unticked shows a partly-checked box. Use the mouse, or *Tab* into the tree and use
+  ↑ ↓ to move, → / ← to open or close a folder, and *Space* to tick or untick. Checked folders are
+  backed up with everything in them, including files added later. The tree shows two levels
+  below the folder; change that with **Settings → Source tree depth** (1–8). A folder at the
+  last level is one item for everything inside it. Unticked items are no longer copied, and
+  copies of them already on a destination are **moved to the trash there on the next run**
+  (`.rustash/trash`, or deleted outright if *Settings → Mirror behaviour* is set to permanent),
+  exactly like files you delete from the source: they count toward the deletion limit, so if
+  that is more than the limit allows, Rustash asks you once first (see *Running backups*). A dry
+  run lists them under *trash*. This differs from the rules on the *Exclusions* tab, whose
+  matches are left in place on the destination. The dashboard card says what each source backs
+  up ("whole folder", "3 of 7 items", "single file").
+
+  *Upgrading:* folders and files unticked with an earlier version of Rustash keep their old
+  behaviour (copies kept on the destination). The tree shows them as unticked with a *copies
+  kept* label. Tick and untick one again to have its copies removed too.
 - **Destinations**: as many local folders as you like (an external drive, a NAS mount, another
-  disk), plus at most one folder on each cloud service you enabled and signed in to. Each
-  destination folder belongs to one source: Rustash writes a small `.rustash-job` file there and
-  refuses to mirror into a folder that holds someone else's files without asking first.
+  disk), plus at most one folder on each cloud service you enabled and signed in to. A folder
+  source's destination folder belongs to that source alone: Rustash writes a small `.rustash-job`
+  file there and refuses to mirror into a folder that holds someone else's files without asking
+  first.
+  **Single-file sources can share a destination folder**: several of them (for example your tax
+  return and your budget) can back up into the same folder. Each adds or updates only its own
+  file. If two of them have a file with the same name, the one that ran last wins. Folder sources
+  and file sources never share: a folder source's mirror would move the other files to the
+  trash, so Rustash refuses a folder source in a folder that file sources use, and a file source
+  in a folder that a folder source mirrors. The editor says so when you pick such a folder, and
+  the run fails without changing anything. Folders set up by earlier versions keep working.
   To move a local destination to another folder, click **Change…** next to it. The new folder
   counts as a new destination: the old folder and its files are left as they are, and the
   first-run check applies to the new one.
@@ -156,9 +185,21 @@ destinations still run.
 | Extensions | `tmp`, `log` | files ending in `.tmp`, `.log` |
 | Patterns | `**/*.bak`, `build/`, `!keep.log` | gitignore-style patterns (`!` re-includes a file) |
 
-You can also untick folders directly in the tree. The preview marks every excluded file and
-folder with the rule that excluded it, and shows how many files each rule hits, so you can see
-the effect before saving. Global defaults (applied to every source) are in `config.toml` under
+Files and folders matched by these rules are not copied, and copies already on a destination
+are **left there** (never trashed or counted as deletions); delete them on the destination
+yourself if you no longer need them. Items unticked in *General → What to back up* are
+different: they are stored separately in `config.toml`, as paths from the source root,
+
+```toml
+[sources.deselected]
+folders = ["Archive/Old"]
+files = ["Work/draft.txt"]
+```
+
+and their copies on a destination are moved to the trash on the next run (see above). The
+preview marks every excluded file and folder with the rule that excluded it (or "unchecked in
+What to back up"), and shows how many files each rule hits, so you can see the effect before
+saving. Global defaults (applied to every source) are in `config.toml` under
 `[defaults.exclude]`.
 
 From a terminal: `rustash preview --source Documents --excluded-only`.

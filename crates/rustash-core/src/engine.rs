@@ -18,12 +18,13 @@ use crate::exclude::{ExcludeMatcher, RuleError};
 use crate::exec::{self, ExecCtx};
 use crate::exit::ExitCode;
 use crate::lock::{LockDir, LockGuard, TryLock};
+use crate::marker::{self, Verdict};
 use crate::model::TargetKind;
 use crate::names;
 use crate::plan::{self, Plan, PlanOptions, PlanSkip};
 use crate::providers::{Availability, Registry};
 use crate::report::{
-    Event, Issue, JobReport, JobStatus, RunReport, RunUi, SourceReport, Summary, TripReason, TrippedJob,
+    Event, Issue, JobPhase, JobReport, JobStatus, RunReport, RunUi, SourceReport, Summary, TripReason, TrippedJob,
 };
 use crate::scan::{self, RootState, ScanOptions, ScanResult};
 use crate::state::{EventRow, IndexEntry, JobRow, StateDb, now_rfc3339};
@@ -154,26 +155,13 @@ fn target_selected(t: &Target, filter: &[String]) -> bool {
             .any(|f| f == &t.id || f.eq_ignore_ascii_case(t.kind.as_str()))
 }
 
-/// Contents of the `.rustash-job` marker for a job.
+/// Contents of the `.rustash-job` marker for a job (see [`marker`]).
 pub fn marker_contents(source: &Source, target: &Target) -> String {
-    format!(
-        "# Rustash job root: this folder is a one-way mirror managed by Rustash.\n\
-         # Files deleted from the source wait in .rustash/trash for a while.\n\
-         job = \"{}/{}\"\nsource_name = \"{}\"\ncreated = \"{}\"\n",
-        source.id,
-        target.id,
-        source.name.replace('"', "'"),
-        now_rfc3339()
-    )
+    marker::contents(source, target)
 }
 
 /// The `job = "..."` value of a marker.
-pub fn marker_job(contents: &str) -> Option<&str> {
-    contents.lines().find_map(|l| {
-        let v = l.trim().strip_prefix("job")?.trim_start().strip_prefix('=')?.trim();
-        v.strip_prefix('"')?.strip_suffix('"')
-    })
-}
+pub use crate::marker::marker_job;
 
 /// Deletion-limit check for one job (plan §5.4 item 3).
 pub fn deletion_limit_trip(trash_files: u64, target_files: u64, max_count: u64, max_percent: u8) -> bool {
@@ -193,7 +181,10 @@ struct Prepared<'a> {
     blocked: Option<(JobStatus, String)>,
     plan: Plan,
     root_exists: bool,
+    /// The marker is this job's (nothing to write).
     marker_ok: bool,
+    /// A Rustash marker this job may use is there (no "unmarked" guard).
+    claimed: bool,
     partials: Vec<String>,
     trip: Option<TripReason>,
     index_count: u64,
@@ -276,7 +267,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
     let mut matchers = Vec::new();
     for s in &sources {
         matchers.push(
-            ExcludeMatcher::new(&config.defaults.exclude, &s.exclude).map_err(|err| RunError::Rules {
+            ExcludeMatcher::for_source(&config.defaults.exclude, s).map_err(|err| RunError::Rules {
                 name: s.name.clone(),
                 err,
             })?,
@@ -367,8 +358,8 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
         });
         let name = src.name.clone();
         let mut last_emit = Instant::now();
-        let scanned = scan::scan(
-            &src.path,
+        let scanned = scan::scan_source(
+            src,
             &matchers[si],
             ScanOptions {
                 symlinks: settings.symlinks,
@@ -443,6 +434,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 }
             };
             let location = backend.location();
+            let phase_loc = location.clone();
             let mut p = Prepared {
                 job,
                 source_idx: si,
@@ -453,11 +445,23 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 plan: Plan::default(),
                 root_exists: false,
                 marker_ok: false,
+                claimed: false,
                 partials: Vec::new(),
                 trip: None,
                 index_count: state.index_count(&t.id).unwrap_or(0),
                 issues: Vec::new(),
             };
+            let phase = |phase: JobPhase, count: Option<u64>| {
+                ui.event(&Event::JobPhase {
+                    job,
+                    source: src.name.clone(),
+                    kind: t.kind,
+                    location: phase_loc.clone(),
+                    phase,
+                    count,
+                })
+            };
+            phase(JobPhase::Connecting, None);
             match backend.probe() {
                 Health::Ready => {}
                 Health::Unavailable(m) => {
@@ -472,22 +476,24 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 }
             }
             let caps = backend.capabilities();
+            phase(JobPhase::Listing, None);
             let listing = match backend.root_exists() {
                 Ok(true) => {
                     p.root_exists = true;
                     match backend.read_marker() {
-                        Ok(Some(m)) => {
-                            let want = format!("{}/{}", src.id, t.id);
-                            match marker_job(&m) {
-                                Some(j) if j == want => p.marker_ok = true,
-                                Some(j) => p.trip = Some(TripReason::ForeignMarker { marker: j.to_owned() }),
-                                None => {
-                                    p.trip = Some(TripReason::ForeignMarker {
-                                        marker: "unreadable marker".into(),
-                                    })
-                                }
+                        Ok(Some(m)) => match marker::check(&m, src, t, config) {
+                            Verdict::Ours => {
+                                p.marker_ok = true;
+                                p.claimed = true;
                             }
-                        }
+                            Verdict::Join => p.claimed = true,
+                            Verdict::Foreign(j) => p.trip = Some(TripReason::ForeignMarker { marker: j }),
+                            Verdict::Refuse(msg) => {
+                                p.blocked = Some((JobStatus::Failed, msg));
+                                jobs.push(p);
+                                continue;
+                            }
+                        },
                         Ok(None) => {}
                         Err(e) => {
                             p.blocked = Some((JobStatus::Failed, e.to_string()));
@@ -517,6 +523,22 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                     continue;
                 }
             };
+            // A file source manages only its own file at the target: every
+            // other entry there is out of its scope (never trashed, never
+            // counted). If the source file is missing, nothing is in scope, so
+            // even `--allow-empty-source` never deletes the copy.
+            let listing = if src.is_file() {
+                match file_source_scope(listing, src, scan.files > 0, caps.case_insensitive) {
+                    Ok(l) => l,
+                    Err(msg) => {
+                        p.blocked = Some((JobStatus::Failed, msg));
+                        jobs.push(p);
+                        continue;
+                    }
+                }
+            } else {
+                listing
+            };
             for (rel, msg) in &listing.errors {
                 p.issues.push(Issue {
                     kind: "target_unreadable".into(),
@@ -528,7 +550,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             // Unreadable target folders: never trash what we could not list.
             let mut protected = scan.protected.clone();
             protected.extend(listing.errors.iter().map(|(r, _)| r.clone()));
-            if p.root_exists && !p.marker_ok && p.trip.is_none() && !listing.entries.is_empty() {
+            if p.root_exists && !p.claimed && p.trip.is_none() && !listing.entries.is_empty() {
                 p.trip = Some(TripReason::UnmarkedTarget {
                     entries: listing.entries.len() as u64,
                 });
@@ -546,7 +568,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 symlinks_supported: caps.symlinks && settings.symlinks == SymlinkPolicy::CopyLink,
             };
             let b = &*backend;
-            let src_root = &src.path;
+            let src_root = src.scan_root();
             p.plan = plan::plan(
                 &scan.entries,
                 &protected,
@@ -588,9 +610,9 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             .filter(|j| runnable(j))
             .any(|j| j.plan.stats.target_files > 0 || j.index_count > 0);
         let reason = match scan.root_state {
-            RootState::Missing => Some(format!("source folder {} is missing", src.path.display())),
-            RootState::NotADirectory => Some(format!("source {} is not a folder", src.path.display())),
-            RootState::Unreadable => Some(format!("source folder {} cannot be read", src.path.display())),
+            RootState::Missing => Some(format!("source {} {} is missing", src.noun(), src.path.display())),
+            RootState::NotADirectory => Some(format!("source {} is not a {}", src.path.display(), src.noun())),
+            RootState::Unreadable => Some(format!("source {} {} cannot be read", src.noun(), src.path.display())),
             RootState::Ok if scan.files == 0 && target_has_files => Some(format!(
                 "source folder {} is empty (or everything is excluded) but its targets hold files; \
                  is a drive unmounted?",
@@ -759,19 +781,24 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
         }
 
         let backend = j.backend.as_deref().expect("runnable job has a backend");
+        ui.event(&Event::JobPhase {
+            job: j.job,
+            source: src.name.clone(),
+            kind: j.target.kind,
+            location: j.location.clone(),
+            phase: JobPhase::Preparing,
+            count: None,
+        });
         // First run: create the job root and its marker.
-        let setup = (|| {
-            if !j.root_exists {
-                backend.create_root()?;
-            }
-            if !j.marker_ok {
-                backend.write_marker(&marker_contents(src, j.target))?;
-            }
-            Ok::<(), crate::backend::BackendError>(())
-        })();
+        let setup = if j.root_exists && j.marker_ok {
+            Ok(())
+        } else {
+            let adopt = matches!(j.trip, Some(TripReason::ForeignMarker { .. })) && allow_deletes;
+            claim_folder(backend, locks, &holder, src, j.target, config, adopt)
+        };
         if let Err(e) = setup {
             rep.status = JobStatus::Failed;
-            rep.message = Some(e.to_string());
+            rep.message = Some(e);
             finish_job(&mut rep, t0);
             ui.event(&Event::TargetDone(Box::new(rep.clone())));
             reports.push(rep);
@@ -815,7 +842,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 job: j.job,
                 source_name: &src.name,
                 backend,
-                source_root: &src.path,
+                source_root: src.scan_root(),
                 allow_deletes,
                 deletion_mode: safety.deletion_mode,
                 trash_batch: &batch,
@@ -1027,6 +1054,7 @@ fn blocked_job<'a>(job: usize, source_idx: usize, t: &'a Target, why: (JobStatus
         plan: Plan::default(),
         root_exists: false,
         marker_ok: false,
+        claimed: false,
         partials: Vec::new(),
         trip: None,
         index_count: 0,
@@ -1034,15 +1062,139 @@ fn blocked_job<'a>(job: usize, source_idx: usize, t: &'a Target, why: (JobStatus
     }
 }
 
+/// How long a run waits for another run on this machine that is setting up
+/// the same destination folder.
+const MARKER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Create the destination folder if needed and make sure it carries a marker
+/// this job may use, writing one when needed.
+///
+/// Safe against other runs: under a per-folder lock (same machine), the
+/// marker is read again just before writing (another run may have claimed the
+/// folder since planning) and read back afterwards (a run on another machine
+/// may have written at the same moment). File sources all write the same
+/// shared marker, so concurrent writes of it cannot lose anything.
+fn claim_folder(
+    backend: &dyn Backend,
+    locks: &LockDir,
+    holder: &str,
+    src: &Source,
+    target: &Target,
+    config: &Config,
+    adopt: bool,
+) -> Result<(), String> {
+    let _guard = match locks.lock_marker(&backend.location(), holder, MARKER_LOCK_WAIT) {
+        Ok(TryLock::Acquired(g)) => Some(g),
+        Ok(TryLock::Held(h)) => {
+            return Err(format!(
+                "another Rustash run is setting up this destination folder ({}); try again",
+                h.unwrap_or_else(|| "another Rustash process".into())
+            ));
+        }
+        Err(e) => {
+            tracing::warn!("cannot lock the destination marker: {e}; continuing without lock");
+            None
+        }
+    };
+    let err = |e: crate::backend::BackendError| e.to_string();
+    if !backend.root_exists().map_err(err)? {
+        backend.create_root().map_err(err)?;
+    }
+    let write = match backend.read_marker().map_err(err)? {
+        None => true,
+        Some(m) => match marker::check(&m, src, target, config) {
+            Verdict::Ours => false,
+            Verdict::Join => true,
+            Verdict::Foreign(_) if adopt => true,
+            Verdict::Foreign(j) => {
+                return Err(format!(
+                    "another Rustash job ({j}) claimed this destination folder while this run was planning; \
+                     nothing was changed"
+                ));
+            }
+            Verdict::Refuse(msg) => return Err(msg),
+        },
+    };
+    if write {
+        backend.write_marker(&marker::contents(src, target)).map_err(err)?;
+        let back = backend.read_marker().map_err(err)?.unwrap_or_default();
+        match marker::check(&back, src, target, config) {
+            Verdict::Ours => {}
+            Verdict::Refuse(msg) => return Err(msg),
+            _ => {
+                return Err(
+                    "another Rustash run wrote this destination folder's marker at the same time; nothing was \
+                     changed. Run again"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The part of a target listing a file source manages: the entry with the
+/// file's own name (by the target's matching rules), and nothing else. Errors
+/// if a folder by that name is in the way (it is not replaced).
+fn file_source_scope(listing: Listing, src: &Source, present: bool, ci: bool) -> Result<Listing, String> {
+    let name = src.path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    // Leftover temp files of interrupted copies of this file only.
+    let part_prefix = format!(".{name}{}", crate::backend::PART_INFIX);
+    let partials: Vec<String> = listing
+        .partials
+        .into_iter()
+        .filter(|p| !name.is_empty() && p.starts_with(&part_prefix))
+        .collect();
+    if !present || name.is_empty() {
+        return Ok(Listing {
+            partials,
+            ..Listing::default()
+        });
+    }
+    let key = names::match_key(name, ci);
+    let mut entries = Vec::new();
+    for e in listing.entries {
+        if names::match_key(&e.rel, ci) != key {
+            continue;
+        }
+        if e.kind == EntryKind::Dir {
+            return Err(format!(
+                "a folder named {:?} is at the destination; Rustash does not replace it with the file. \
+                 Move or rename it, then run again",
+                e.rel
+            ));
+        }
+        entries.push(e);
+    }
+    let errors = listing
+        .errors
+        .into_iter()
+        .filter(|(rel, _)| names::match_key(rel, ci) == key)
+        .collect();
+    Ok(Listing {
+        entries,
+        errors,
+        partials,
+    })
+}
+
 /// Files of a target listing that are excluded by a source's rules now
-/// (for the preview's "N files at the target are now excluded").
-pub fn excluded_at_target(listing: &Listing, matcher: &ExcludeMatcher) -> Vec<String> {
-    listing
-        .entries
-        .iter()
-        .filter(|e| e.kind != EntryKind::Dir && matcher.check_with_parents(&e.rel, false).is_some())
-        .map(|e| e.rel.clone())
-        .collect()
+/// (for the preview's "N files at the target are now excluded"), split into
+/// (kept: matched by an exclusion rule, left in place; trashed: unchecked in
+/// the "What to back up" tree, moved to the trash on the next run).
+pub fn excluded_at_target(listing: &Listing, matcher: &ExcludeMatcher) -> (Vec<String>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut trashed = Vec::new();
+    for e in listing.entries.iter().filter(|e| e.kind != EntryKind::Dir) {
+        if let Some(r) = matcher.check_with_parents(&e.rel, false) {
+            if matcher.is_deselection(&r) {
+                trashed.push(e.rel.clone());
+            } else {
+                kept.push(e.rel.clone());
+            }
+        }
+    }
+    (kept, trashed)
 }
 
 #[cfg(test)]
@@ -1055,8 +1207,10 @@ mod tests {
             id: "src_1".into(),
             name: "Docs \"x\"".into(),
             path: "/x".into(),
+            kind: Default::default(),
             include_in_run_all: true,
             exclude: Default::default(),
+            deselected: Default::default(),
             targets: vec![],
             safety: None,
         };

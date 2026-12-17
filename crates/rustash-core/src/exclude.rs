@@ -6,8 +6,14 @@
 //! `*.log` excluded):
 //!
 //! built-in junk → defaults (extensions, folders, files, patterns) →
-//! source (extensions, folders, files, patterns) → non-path filters
+//! source (extensions, folders, files, patterns) → items unchecked in the
+//! GUI's "What to back up" tree (`[sources.deselected]`) → non-path filters
 //! (size, hidden).
+//!
+//! Tree unchecks come last, so no `!` pattern can bring them back. They
+//! differ from every other rule in one way only: what they match at a target
+//! is trashed on the next run (see [`ExcludeMatcher::is_deselection`] and
+//! `plan.rs`), while matches of the other rules are kept there.
 //!
 //! Two matchers are built from the same ordered list: one for directories
 //! (without the `files` rules, which apply to files only) and one for files.
@@ -17,7 +23,7 @@
 //! re-included (same as git): the scanner never descends into it, and
 //! [`ExcludeMatcher::check_with_parents`] mirrors that for target paths.
 
-use crate::config::{CaseMode, Exclude};
+use crate::config::{CaseMode, Deselected, Exclude, Source};
 use bytesize::ByteSize;
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -37,6 +43,10 @@ pub enum RuleField {
     Folders,
     Files,
     Patterns,
+    /// A folder unchecked in the "What to back up" tree.
+    DeselectedFolders,
+    /// A file unchecked in the "What to back up" tree.
+    DeselectedFiles,
 }
 
 impl RuleField {
@@ -47,7 +57,19 @@ impl RuleField {
             Self::Folders => "Folders",
             Self::Files => "Files",
             Self::Patterns => "Patterns",
+            Self::DeselectedFolders => "Unchecked folders",
+            Self::DeselectedFiles => "Unchecked files",
         }
+    }
+
+    /// Applies to files only (left out of the directory matcher).
+    fn files_only(self) -> bool {
+        matches!(self, Self::Files | Self::DeselectedFiles)
+    }
+
+    /// An item unchecked in the "What to back up" tree.
+    pub fn is_deselection(self) -> bool {
+        matches!(self, Self::DeselectedFolders | Self::DeselectedFiles)
     }
 }
 
@@ -73,6 +95,8 @@ impl Rule {
         let scope = if self.from_defaults { "Defaults · " } else { "" };
         if self.field == RuleField::Junk {
             format!("built-in junk `{}`", self.text)
+        } else if self.field.is_deselection() {
+            format!("unchecked in What to back up (`{}`)", self.text)
         } else {
             format!(
                 "rule `{}` ({scope}{} #{})",
@@ -198,6 +222,11 @@ fn compile_extension(ext: &str) -> String {
 impl ExcludeMatcher {
     /// Compile the rules for a source. `defaults` is `[defaults.exclude]`.
     pub fn new(defaults: &Exclude, source: &Exclude) -> Result<Self, RuleError> {
+        Self::with_deselected(defaults, source, &Deselected::default())
+    }
+
+    /// Like [`Self::new`], plus the items unchecked in the tree.
+    pub fn with_deselected(defaults: &Exclude, source: &Exclude, deselected: &Deselected) -> Result<Self, RuleError> {
         let options = Options::merge(defaults, source);
         let mut rules = Vec::new();
         if options.exclude_junk {
@@ -256,6 +285,31 @@ impl ExcludeMatcher {
                 push(RuleField::Patterns, i, p, p.trim().to_owned());
             }
         }
+        // Tree unchecks: always anchored at the source root, always literal.
+        for (field, list) in [
+            (RuleField::DeselectedFolders, &deselected.folders),
+            (RuleField::DeselectedFiles, &deselected.files),
+        ] {
+            for (i, d) in list.iter().enumerate() {
+                let (p, _) = literal_path(d);
+                if p.is_empty() {
+                    continue;
+                }
+                let compiled = if field == RuleField::DeselectedFolders {
+                    format!("/{p}/")
+                } else {
+                    format!("/{p}")
+                };
+                rules.push(Rule {
+                    field,
+                    from_defaults: false,
+                    index: i,
+                    text: d.trim().trim_matches('/').to_owned(),
+                    compiled,
+                    negation: false,
+                });
+            }
+        }
 
         let build = |include_files: bool| -> Result<Gitignore, RuleError> {
             let mut b = GitignoreBuilder::new(".");
@@ -267,7 +321,7 @@ impl ExcludeMatcher {
                 message: e.to_string(),
             })?;
             for (id, r) in rules.iter().enumerate() {
-                if r.field == RuleField::Files && !include_files {
+                if r.field.files_only() && !include_files {
                     continue;
                 }
                 // The rule id travels in the glob's "from" path so matches can be attributed.
@@ -292,6 +346,40 @@ impl ExcludeMatcher {
             rules,
             options,
         })
+    }
+
+    /// The matcher a run uses for a configured source.
+    ///
+    /// Folder sources: `[defaults.exclude]`, the source's own rules, and the
+    /// items unchecked in the GUI's "What to back up" tree (`deselected`).
+    /// Anchored `/rel` entries in `exclude.folders` / `files` are ordinary
+    /// rules (the tree stored its unchecks there before `deselected`
+    /// existed; those keep their copies at the target, see
+    /// `ui/src/app/exclusions.ts`).
+    ///
+    /// File sources: no rules at all (not even built-in junk). The user picked
+    /// that one file, so no pattern may drop it. (Other entries in the
+    /// target folder are out of the file source's scope altogether: the
+    /// engine never lists, counts or trashes them.)
+    pub fn for_source(defaults: &Exclude, source: &Source) -> Result<Self, RuleError> {
+        if source.is_file() {
+            let none = Exclude {
+                exclude_junk: Some(false),
+                ..Exclude::default()
+            };
+            return Self::new(&none, &none);
+        }
+        Self::with_deselected(defaults, &source.exclude, &source.deselected)
+    }
+
+    /// `true` if `reason` (from [`Self::check_with_parents`] or
+    /// [`Self::check_path`]) is an item unchecked in the tree, or something
+    /// inside one: its copies at a target go to the trash, not kept.
+    pub fn is_deselection(&self, reason: &Reason) -> bool {
+        match reason {
+            Reason::Rule(id) | Reason::InExcludedDir { rule: id, .. } => self.rules[*id].field.is_deselection(),
+            _ => false,
+        }
     }
 
     /// The compiled rules, in evaluation order.

@@ -80,6 +80,13 @@ impl ICloudOptions {
     }
 }
 
+/// Where rclone's log and error count stood (see [`Cloud::icloud_mark`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IcloudMark {
+    pub log: u64,
+    pub errors: u64,
+}
+
 /// The shared sidecar of a [`Cloud`].
 #[derive(Default)]
 pub struct Runtime {
@@ -161,6 +168,47 @@ impl Cloud {
         let r = Arc::new(Rcd::new(self.icloud_source(false)?));
         *g = Some(r.clone());
         Ok(r)
+    }
+
+    /// Mark for [`Self::icloud_status`]: rclone's log size and error count now.
+    pub fn icloud_mark(&self) -> IcloudMark {
+        let errors = self
+            .icloud_peek_stats()
+            .and_then(|st| st.get("errors").and_then(Value::as_u64))
+            .unwrap_or(0);
+        IcloudMark {
+            log: rustash_rclone::sidecar::log_size(&self.icloud_opts().dir),
+            errors,
+        }
+    }
+
+    fn icloud_peek_stats(&self) -> Option<Value> {
+        let rcd = self.icloud.rcd.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+        rcd.peek("core/stats", json!({}))?.ok()
+    }
+
+    /// What the iCloud helper reports while nothing seems to move: uploads
+    /// in flight, rclone's latest error if it is new since `mark`, and log
+    /// entries written since `mark`. Empty if the sidecar is not running (it
+    /// is never started for this).
+    pub fn icloud_status(&self, mark: IcloudMark) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(st) = self.icloud_peek_stats() {
+            let n = st.get("transferring").and_then(Value::as_array).map_or(0, Vec::len);
+            if n > 0 {
+                out.push(format!(
+                    "rclone: {n} upload{} in progress",
+                    if n == 1 { "" } else { "s" }
+                ));
+            }
+            let errors = st.get("errors").and_then(Value::as_u64).unwrap_or(0);
+            let last = st.get("lastError").and_then(Value::as_str).unwrap_or_default();
+            if errors > mark.errors && !last.is_empty() {
+                out.push(format!("rclone error: {last}"));
+            }
+        }
+        out.extend(rustash_rclone::sidecar::log_since(&self.icloud_opts().dir, mark.log, 3));
+        out
     }
 
     /// Stop the sidecar (end of a run; it restarts on demand).
@@ -405,6 +453,12 @@ impl Backend for ICloudBackend {
     }
 
     fn read_marker(&self) -> BResult<Option<String>> {
+        // Stat first: `getfile` on a missing file makes rclone cache that path
+        // as a directory, and a later `getfile` of the marker written there
+        // (same sidecar) then fails with "not a directory".
+        if self.stat_full(&self.full(MARKER_FILE))?.is_none() {
+            return Ok(None);
+        }
         match self.call(
             "operations/getfile",
             json!({ "fs": self.fs(), "remote": self.full(MARKER_FILE), "maxSize": 65536 }),
@@ -433,10 +487,18 @@ impl Backend for ICloudBackend {
         if cancel.is_cancelled() {
             return Err(BackendError::Cancelled);
         }
-        let v = match self.call(
+        // A recursive listing of a large iCloud tree takes minutes: run it as
+        // an async job so Cancel works while it is going.
+        let rcd = self.cloud.icloud_rcd()?;
+        let v = match run_job(
+            &*rcd,
             "operations/list",
             json!({ "fs": self.fs(), "remote": self.root, "opt": { "recurse": true, "noMimeType": true } }),
-        ) {
+            &mut |_| {},
+            &|| cancel.is_cancelled(),
+        )
+        .map_err(|e| self.map_err(e))
+        {
             Ok(v) => v,
             Err(e) if e.to_string().contains("not found") => return Ok(Listing::default()),
             Err(e) => return Err(e),

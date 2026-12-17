@@ -30,6 +30,7 @@ function draft(over: Partial<Draft> = {}): Draft {
     id: "",
     name: "Docs",
     path: "/home/me/Docs",
+    kind: "folder",
     include: true,
     locals: [],
     localOn: false,

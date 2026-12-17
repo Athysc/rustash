@@ -21,7 +21,7 @@ use rustash_core::cancel::Cancel;
 use rustash_core::config::{self, Config, Target};
 use rustash_core::engine::{self, RunEnv, RunRequest, Selection, Trigger};
 use rustash_core::lock::LockDir;
-use rustash_core::report::{JobStatus, NullUi, RunReport};
+use rustash_core::report::{Event, JobPhase, JobStatus, RunReport, RunUi, TrippedJob};
 use rustash_core::state::StateDb;
 use rustash_fakecloud::icloud::{FAKE_2FA_CODE, FAKE_APPLE_ID, FAKE_APPLE_PASSWORD, FAKE_SMS_CODE, FakeICloud};
 use rustash_rclone::Problem;
@@ -30,8 +30,21 @@ use rustash_vault::keystore::MemoryKeyStore;
 use rustash_vault::{CreateOptions, KdfParams, Vault};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+/// Keeps the events of a run.
+#[derive(Default)]
+struct Record(Mutex<Vec<Event>>);
+
+impl RunUi for Record {
+    fn event(&self, e: &Event) {
+        self.0.lock().unwrap().push(e.clone());
+    }
+    fn confirm_deletions(&self, _: &[TrippedJob]) -> Option<bool> {
+        None
+    }
+}
 
 fn sidecar() -> Option<PathBuf> {
     match rustash_rclone::locate::find_sidecar() {
@@ -55,6 +68,8 @@ struct Fx {
     cloud: Arc<Cloud>,
     db: StateDb,
     locks: LockDir,
+    /// Events of the latest [`Fx::run`].
+    events: Vec<Event>,
 }
 
 impl Fx {
@@ -106,6 +121,7 @@ impl Fx {
         Self {
             db: StateDb::open(&state_db).unwrap(),
             locks: LockDir::new(root.join("locks")),
+            events: Vec::new(),
             _dir: dir,
             src,
             drive,
@@ -154,13 +170,14 @@ path = "Rustash/Docs"
         let cfg = self.config();
         let cloud = self.cloud.clone();
         let open = move |t: &Target| open_with(t, Some(&cloud));
+        let ui = Record::default();
         let r = engine::run(
             RunEnv {
                 config: &cfg,
                 state: &mut self.db,
                 locks: &self.locks,
                 open: &open,
-                ui: &NullUi,
+                ui: &ui,
                 cancel: &Cancel::new(),
                 now: SystemTime::now(),
             },
@@ -175,6 +192,7 @@ path = "Rustash/Docs"
         )
         .unwrap();
         self.cloud.stop_icloud();
+        self.events = ui.0.into_inner().unwrap();
         r
     }
 
@@ -211,9 +229,49 @@ fn mirror_cycle(fx: &mut Fx) {
     assert_eq!(r.exit_code, 0, "{:#?}", r.targets);
     let t = &r.targets[0];
     assert_eq!((t.status, t.copied), (JobStatus::Ok, 5), "{t:#?}");
+    // Every slow step is announced (the GUI's status bar shows them), and
+    // each folder created on iCloud is reported before any file is copied.
+    let phases: Vec<(JobPhase, Option<u64>)> = fx
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::JobPhase { phase, count, .. } => Some((*phase, *count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        vec![
+            (JobPhase::Connecting, None),
+            (JobPhase::Listing, None),
+            (JobPhase::Preparing, None),
+            (JobPhase::Folders, Some(3)),
+        ]
+    );
+    let mkdirs = fx
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::FileDone { action: "mkdir", .. }))
+        .count();
+    assert_eq!(mkdirs, 3);
+    let started = fx
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::JobStarted { .. }))
+        .unwrap();
+    let last_mkdir = fx
+        .events
+        .iter()
+        .rposition(|e| matches!(e, Event::FileDone { action: "mkdir", .. }))
+        .unwrap();
+    assert!(last_mkdir < started);
     let jr = fx.job_root();
     assert_eq!(fs::read(jr.join("sub/b.txt")).unwrap(), b"bravo");
     assert!(jr.join(".rustash-job").exists(), "marker written through the sidecar");
+    // The run read the marker when it was missing, wrote it, and read it back
+    // (same sidecar): reading it again still works (rclone path-cache regression).
+    let b = open_with(&fx.config().sources[0].targets[0], Some(&fx.cloud)).unwrap();
+    assert!(b.read_marker().unwrap().unwrap().contains("job = \"src_a/"));
     // mtime kept (to the second at least).
     assert_eq!(mtime_s(&jr.join("a.txt")), mtime_s(&fx.src.join("a.txt")));
 

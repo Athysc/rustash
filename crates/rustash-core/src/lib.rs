@@ -7,6 +7,7 @@
 //! confirmation per run → [`exec`], orchestrated by [`engine`], recorded in
 //! [`state`]. Destinations implement [`backend::Backend`].
 
+pub mod activity;
 pub mod backend;
 pub mod cancel;
 pub mod config;
@@ -18,6 +19,7 @@ pub mod exit;
 pub mod hash;
 pub mod lock;
 pub mod logging;
+pub mod marker;
 pub mod model;
 pub mod names;
 pub mod paths;

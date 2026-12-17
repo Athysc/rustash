@@ -82,3 +82,49 @@ details.disclosure.trip > summary .chev { margin-top: 3px; flex: none; }
 @media (max-width: 760px) { .cloud-folder { grid-template-columns: 1fr; } }
 .new-local .hint, .cloud-dest .hint { font-size: 12px; color: var(--text-3); }
 .cloud-dest { display: grid; gap: 6px; }
+
+/* Run view status bar: one plain line saying what is happening right now.
+   Sticky at the bottom of the scrolling main area, below the progress bars. */
+.run-status {
+  position: sticky; bottom: 0; z-index: 2; margin-top: 16px;
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  padding: 8px 12px; font-size: 12.5px; color: var(--text-2);
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm, 6px);
+  box-shadow: var(--shadow-sm, none);
+}
+.run-status > span { flex: 1; min-width: 0; }
+.run-status svg { flex: none; color: var(--text-3); }
+.run-status.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 35%, var(--border)); }
+.run-status.err { color: var(--err); background: var(--err-soft); border-color: color-mix(in srgb, var(--err) 35%, var(--border)); }
+.run-status.ok svg { color: var(--ok); }
+.run-status.warn svg, .run-status.err svg { color: currentColor; }
+
+/* Source picker: kind badge, path, then Folder… and File… buttons. */
+.input-group.src-pick .input-addon { gap: 5px; }
+.input-group.src-pick .input-addon + .input { border-radius: 0; }
+.input-group.src-pick .btn:not(:last-child) { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+
+/* "What to back up": tri-state tree (role=tree, roving tabindex). Indentation
+   is set per item, so nested lists add none. */
+.sel-tree { max-height: 360px; padding: 4px 6px 6px; }
+.sel-tree ul, .sel-tree > ul { padding-left: 0; }
+.sel-tree [role="treeitem"] { outline: none; }
+.sel-tree [role="treeitem"]:focus-visible > .node { box-shadow: var(--focus); }
+.sel-tree .node { min-height: 26px; }
+.sel-tree .twisty { cursor: pointer; flex: none; }
+.sel-tree .tcheck {
+  width: 15px; height: 15px; flex: none; border-radius: 4px; cursor: pointer;
+  border: 1.5px solid var(--border-strong); background: var(--panel);
+  display: grid; place-items: center; color: var(--on-accent);
+}
+.sel-tree .tcheck svg { color: var(--on-accent); }
+.sel-tree .tcheck.checked, .sel-tree .tcheck.mixed { background: var(--accent); border-color: var(--accent); }
+.sel-tree .tcheck.mixed i { display: block; width: 8px; height: 2px; border-radius: 1px; background: var(--on-accent); }
+.sel-tree [aria-disabled="true"] > .node .tcheck { opacity: .45; cursor: not-allowed; }
+.sel-tree .tname { display: inline-flex; align-items: center; gap: 6px; min-width: 0; cursor: pointer; }
+.sel-tree .tname .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sel-tree .tsize, .sel-tree .tdeep { margin-left: auto; white-space: nowrap; }
+.sel-tree .tdeep { font-style: italic; }
+.sel-tree .tsize + .tdeep { margin-left: 8px; }
+.sel-foot { padding: 4px 14px 12px; display: grid; gap: 4px; }
+.source .src-sel { margin-top: 2px; }

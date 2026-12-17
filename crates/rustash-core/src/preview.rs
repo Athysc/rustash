@@ -1,7 +1,8 @@
 //! "What is excluded" preview (plan §6.3): a scan-only pass that lists
 //! included and excluded entries with the rule responsible, per-rule hit
-//! counts (zero-hit rules are likely typos), and files at each reachable
-//! target that the rules now exclude (left in place; opt-in purge later).
+//! counts (zero-hit rules are likely typos), files at each reachable target
+//! that the rules now exclude (left in place), and files there that were
+//! unchecked in the "What to back up" tree (trashed on the next run).
 
 use crate::cancel::Cancel;
 use crate::config::{Config, Source};
@@ -42,8 +43,11 @@ pub struct TargetPreview {
     pub target: String,
     pub kind: crate::model::TargetKind,
     pub location: String,
-    /// Files at the target that the rules now exclude.
+    /// Files at the target that the exclusion rules now exclude (kept there).
     pub now_excluded: Vec<String>,
+    /// Files at the target unchecked in the "What to back up" tree: the next
+    /// run moves them to the trash (subject to the deletion limit).
+    pub to_trash: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -80,9 +84,9 @@ pub fn preview(
     open: &OpenBackend,
     cancel: &Cancel,
 ) -> Result<PreviewReport, PreviewError> {
-    let m = ExcludeMatcher::new(&config.defaults.exclude, &source.exclude)?;
-    let s = scan::scan(
-        &source.path,
+    let m = ExcludeMatcher::for_source(&config.defaults.exclude, source)?;
+    let s = scan::scan_source(
+        source,
         &m,
         ScanOptions {
             symlinks: config.settings.symlinks,
@@ -133,7 +137,8 @@ pub fn preview(
         .rules()
         .iter()
         .zip(hits)
-        .filter(|(r, _)| r.field != RuleField::Junk)
+        // Built-in junk and tree unchecks are not rules the user typed.
+        .filter(|(r, _)| r.field != RuleField::Junk && !r.field.is_deselection())
         .map(|(r, hits)| RuleHits {
             field: r.field,
             from_defaults: r.from_defaults,
@@ -159,6 +164,7 @@ pub fn preview(
             kind: t.kind,
             location: t.path.clone(),
             now_excluded: Vec::new(),
+            to_trash: Vec::new(),
             note: None,
         };
         let avail = registry.availability(t);
@@ -169,7 +175,7 @@ pub fn preview(
                 Ok(b) => {
                     tp.location = b.location();
                     match b.list(cancel) {
-                        Ok(l) => tp.now_excluded = excluded_at_target(&l, &m),
+                        Ok(l) => (tp.now_excluded, tp.to_trash) = excluded_at_target(&l, &m),
                         Err(e) => tp.note = Some(e.to_string()),
                     }
                 }

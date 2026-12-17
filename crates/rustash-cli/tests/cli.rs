@@ -478,3 +478,46 @@ fn notify_and_log_files() {
     e.cmd().args(["list"]).assert().success();
     assert_eq!(fs::read_dir(e.p("data/logs")).unwrap().count(), before);
 }
+
+#[test]
+fn file_sources_from_the_command_line() {
+    let e = Env::new();
+    e.cmd().args(["config", "init"]).assert().success();
+    // An existing file is detected; --file is only needed for one not there yet.
+    for (name, file, flag) in [
+        ("Alpha", "Documents/a.txt", None),
+        ("Later", "Documents/later.txt", Some("--file")),
+    ] {
+        let mut c = e.cmd();
+        c.args(["config", "add-source", name]).arg(e.p(file));
+        if let Some(f) = flag {
+            c.arg(f);
+        }
+        c.assert().success().stdout(predicate::str::contains("(single file)"));
+        e.cmd()
+            .args(["config", "add-target", name])
+            .arg(e.p(&format!("Backup/{name}")))
+            .assert()
+            .success();
+    }
+    e.cmd()
+        .args(["config", "add-source", "Bad", "--file"])
+        .arg(e.p("Documents"))
+        .assert()
+        .code(2);
+    let cfg = fs::read_to_string(e.p("config.toml")).unwrap();
+    assert_eq!(cfg.matches("kind = \"file\"").count(), 2, "{cfg}");
+    let (_, list) = e.json(&["list", "sources", "--output", "json"]);
+    assert_eq!(list[0]["kind"], "file");
+
+    let (code, v) = e.json(&["run", "--source", "Alpha", "--output", "json"]);
+    assert_eq!(code, 0, "{v:#}");
+    assert!(exists(&e.p("Backup/Alpha/a.txt")));
+    assert!(!exists(&e.p("Backup/Alpha/sub")), "only the file");
+    // The file that does not exist yet stops safely.
+    let (code, _) = e.json(&["run", "--source", "Later", "--output", "json"]);
+    assert_eq!(code, 5);
+    let (_, st) = e.json(&["status", "--source", "Later", "--output", "json"]);
+    assert_eq!(st[0]["source_kind"], "file");
+    assert_eq!(st[0]["source_present"], false);
+}

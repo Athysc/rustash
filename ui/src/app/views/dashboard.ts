@@ -24,6 +24,7 @@ import {
 } from "../state";
 import { destIcon, health, latestJobs, pill } from "./common";
 import type { SourceView } from "../../services/types";
+import { sourceSummary } from "../selection";
 
 export function renderSidebar(): string {
   const item = (v: View, label: string, ic: Parameters<typeof icon>[0], badge = "") => `
@@ -169,10 +170,11 @@ function sourceRow(s: SourceView, sortable: boolean): string {
     ? `<button class="grip" id="grip-${esc(s.id)}" data-grip="${esc(s.id)}" data-tip="Drag to reorder (or focus and use ↑ ↓)" aria-label="Reorder ${esc(s.name)}: use the up and down arrow keys" aria-keyshortcuts="ArrowUp ArrowDown Home End">${icon("grip", 16)}</button>`
     : "";
   return `<div class="card source ${sortable ? "sortable" : ""} ${s.includeInRunAll ? "" : "excluded"}" data-id="${esc(s.id)}">
-    ${grip}<div class="ficon">${icon("folder", 20)}</div>
+    ${grip}<div class="ficon">${icon(s.kind === "file" ? "file" : "folder", 20)}</div>
     <div style="min-width:0">
       <div class="name">${esc(s.name)} ${pill(h.cls, h.label)}</div>
       <div class="path ellipsis" title="${esc(s.path)}">${esc(s.path)}${s.stats ? ` · ${bytes(s.stats.bytes)}` : ""}</div>
+      <div class="muted small ellipsis src-sel" data-tip="${s.kind === "file" ? "Backs up just this file" : "What is backed up from this folder (Edit to change)"}">Backs up: ${esc(sourceSummary(s))}</div>
     </div>
     <div class="meta">
       <div>Last run: ${last ? `${ago(last.at)} <span class="muted">· ${dur(last.ms)}</span>` : '<span class="muted">never</span>'}</div>

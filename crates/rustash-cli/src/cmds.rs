@@ -7,8 +7,8 @@ use rustash_core::backend::Health;
 use rustash_core::cancel::Cancel;
 use rustash_core::config::{self, Config, Target, path_within};
 use rustash_core::config_edit::{ConfigDocument, EditError, write_atomic};
-use rustash_core::engine::marker_job;
 use rustash_core::exclude::ExcludeMatcher;
+use rustash_core::marker::{self, Verdict};
 use rustash_core::model::TargetKind;
 use rustash_core::names;
 use rustash_core::preview::preview as build_preview;
@@ -158,6 +158,20 @@ pub fn preview(
         for p in t.now_excluded.iter().take(20) {
             println!("      {}", s.dim(p));
         }
+        if !t.to_trash.is_empty() {
+            println!(
+                "  {}{}",
+                pad("", 11),
+                s.red(&format!(
+                    "− {} files there were unchecked in What to back up: the next run moves them to the trash \
+                     (deletion limit applies)",
+                    n(t.to_trash.len() as u64)
+                ))
+            );
+            for p in t.to_trash.iter().take(20) {
+                println!("      {}", s.dim(p));
+            }
+        }
     }
     ExitCode::Ok
 }
@@ -169,6 +183,8 @@ struct SourceRow<'a> {
     id: &'a str,
     name: &'a str,
     path: String,
+    /// `folder` or `file`.
+    kind: &'static str,
     include_in_run_all: bool,
     targets: usize,
 }
@@ -198,6 +214,7 @@ pub fn list(cfg: Option<PathBuf>, what: &str, output: Output) -> ExitCode {
                     id: &x.id,
                     name: &x.name,
                     path: x.path.display().to_string(),
+                    kind: x.noun(),
                     include_in_run_all: x.include_in_run_all,
                     targets: x.targets.len(),
                 })
@@ -215,10 +232,15 @@ pub fn list(cfg: Option<PathBuf>, what: &str, output: Output) -> ExitCode {
                 } else {
                     s.dim("○ not in Run all")
                 };
+                let shown = if r.kind == "file" {
+                    format!("{} (file)", tilde(&r.path))
+                } else {
+                    tilde(&r.path)
+                };
                 println!(
                     "{}  {}  {}  {}",
                     pad(r.name, 16),
-                    s.dim(&pad(&tilde(&r.path), 36)),
+                    s.dim(&pad(&shown, 36)),
                     flag,
                     s.dim(&format!("{} target(s) · {}", r.targets, r.id))
                 );
@@ -296,6 +318,8 @@ struct StatusRow {
     source: String,
     source_id: String,
     source_path: String,
+    /// `folder` or `file`.
+    source_kind: &'static str,
     source_present: bool,
     include_in_run_all: bool,
     locked_by: Option<String>,
@@ -350,7 +374,8 @@ pub fn status(cfg: Option<PathBuf>, source: Option<&str>, output: Output) -> Exi
             source: src.name.clone(),
             source_id: src.id.clone(),
             source_path: src.path.display().to_string(),
-            source_present: src.path.is_dir(),
+            source_kind: src.noun(),
+            source_present: src.present(),
             include_in_run_all: src.include_in_run_all,
             locked_by: locks.source_holder(&src.id).ok().flatten(),
             targets: src
@@ -381,7 +406,7 @@ pub fn status(cfg: Option<PathBuf>, source: Option<&str>, output: Output) -> Exi
             s.dim(&tilde(&r.source_path))
         );
         if !r.source_present {
-            head.push_str(&format!("  {}", s.red("✖ folder missing")));
+            head.push_str(&format!("  {}", s.red(&format!("✖ {} missing", r.source_kind))));
         }
         if !r.include_in_run_all {
             head.push_str(&format!("  {}", s.dim("(not in Run all)")));
@@ -602,19 +627,31 @@ pub fn doctor(cfg: Option<PathBuf>, output: Output) -> ExitCode {
         }
         for src in &c.sources {
             let what = format!("source {}", src.name);
-            if let Err(e) = ExcludeMatcher::new(&c.defaults.exclude, &src.exclude) {
+            if let Err(e) = ExcludeMatcher::for_source(&c.defaults.exclude, src) {
                 add("error", what.clone(), e.to_string());
                 config_ok = false;
             }
-            match std::fs::read_dir(&src.path) {
-                Ok(mut rd) => {
-                    if rd.next().is_none() {
-                        add("warn", what.clone(), format!("{} is empty", src.path.display()));
-                    } else {
-                        add("ok", what.clone(), format!("{} readable", src.path.display()));
-                    }
+            if src.is_file() {
+                match std::fs::File::open(&src.path) {
+                    Ok(_) if src.path.is_file() => add(
+                        "ok",
+                        what.clone(),
+                        format!("{} readable (file source)", src.path.display()),
+                    ),
+                    Ok(_) => add("error", what.clone(), format!("{} is not a file", src.path.display())),
+                    Err(e) => add("error", what.clone(), format!("{}: {e}", src.path.display())),
                 }
-                Err(e) => add("error", what.clone(), format!("{}: {e}", src.path.display())),
+            } else {
+                match std::fs::read_dir(&src.path) {
+                    Ok(mut rd) => {
+                        if rd.next().is_none() {
+                            add("warn", what.clone(), format!("{} is empty", src.path.display()));
+                        } else {
+                            add("ok", what.clone(), format!("{} readable", src.path.display()));
+                        }
+                    }
+                    Err(e) => add("error", what.clone(), format!("{}: {e}", src.path.display())),
+                }
             }
             let canon_src = std::fs::canonicalize(&src.path).ok();
             for t in &src.targets {
@@ -667,24 +704,39 @@ pub fn doctor(cfg: Option<PathBuf>, output: Output) -> ExitCode {
                         detail.push_str(" · will be created on the first run");
                         "ok"
                     }
-                    Ok(true) => match b.read_marker() {
-                        Ok(Some(m)) if marker_job(&m) == Some(&format!("{}/{}", src.id, t.id)) => "ok",
-                        Ok(Some(m)) => {
-                            detail.push_str(&format!(
-                                " · folder belongs to another job ({})",
-                                marker_job(&m).unwrap_or("?")
-                            ));
-                            "warn"
+                    Ok(true) => {
+                        match b.read_marker() {
+                            Ok(Some(m)) => match marker::check(&m, src, t, c) {
+                                Verdict::Ours if marker::parse(&m) == marker::Marker::SharedFiles => {
+                                    detail.push_str(" · folder shared by single-file backups");
+                                    "ok"
+                                }
+                                Verdict::Ours => "ok",
+                                Verdict::Join => {
+                                    detail.push_str(" · folder used by another file source (shared; the next run updates the marker)");
+                                    "ok"
+                                }
+                                Verdict::Foreign(j) => {
+                                    detail.push_str(&format!(
+                                        " · folder belongs to another job ({j}); the first run asks before adopting it"
+                                    ));
+                                    "warn"
+                                }
+                                Verdict::Refuse(msg) => {
+                                    detail.push_str(&format!(" · {msg}"));
+                                    "error"
+                                }
+                            },
+                            Ok(None) => {
+                                detail.push_str(" · no .rustash-job marker yet (the first run asks before mirroring into a non-empty folder)");
+                                "ok"
+                            }
+                            Err(e) => {
+                                detail.push_str(&format!(" · {e}"));
+                                "error"
+                            }
                         }
-                        Ok(None) => {
-                            detail.push_str(" · no .rustash-job marker yet (the first run asks before mirroring into a non-empty folder)");
-                            "ok"
-                        }
-                        Err(e) => {
-                            detail.push_str(&format!(" · {e}"));
-                            "error"
-                        }
-                    },
+                    }
                     Err(e) => {
                         detail.push_str(&format!(" · {e}"));
                         "error"
@@ -797,7 +849,7 @@ pub fn config_validate(explicit: Option<PathBuf>) -> ExitCode {
     match config::load(&path) {
         Ok(cfg) => {
             for src in &cfg.sources {
-                if let Err(e) = ExcludeMatcher::new(&cfg.defaults.exclude, &src.exclude) {
+                if let Err(e) = ExcludeMatcher::for_source(&cfg.defaults.exclude, src) {
                     eprintln!("rustash: {}: source {:?}: {e}", path.display(), src.name);
                     return ExitCode::UsageOrConfig;
                 }
@@ -893,16 +945,29 @@ fn absolute(p: &Path) -> PathBuf {
     out
 }
 
-pub fn config_add_source(explicit: Option<PathBuf>, name: &str, path: &Path, off: bool) -> ExitCode {
+pub fn config_add_source(explicit: Option<PathBuf>, name: &str, path: &Path, off: bool, file: bool) -> ExitCode {
     let (cfg_path, mut d) = match load_doc(explicit) {
         Ok(x) => x,
         Err(c) => return c,
     };
     let abs = absolute(path);
-    if !abs.is_dir() {
+    let kind = if file || abs.is_file() {
+        rustash_core::config::SourceMode::File
+    } else {
+        rustash_core::config::SourceMode::Folder
+    };
+    let is_file = kind == rustash_core::config::SourceMode::File;
+    if is_file && abs.is_dir() {
+        eprintln!(
+            "rustash: {} is a folder; leave out --file to back up a folder",
+            abs.display()
+        );
+        return ExitCode::UsageOrConfig;
+    }
+    if !abs.exists() {
         eprintln!("rustash: warning: {} does not exist (yet)", abs.display());
     }
-    let id = match d.add_source(name, &abs) {
+    let id = match d.add_source_of_kind(name, &abs, kind) {
         Ok(id) => id,
         Err(e) => {
             eprintln!("rustash: {e}");
@@ -917,7 +982,8 @@ pub fn config_add_source(explicit: Option<PathBuf>, name: &str, path: &Path, off
     // add one next, but say so. Validation runs again on add-target.
     match write_atomic(&cfg_path, d.text().as_bytes()) {
         Ok(()) => {
-            println!("Added source {name:?} ({id}) → {}", abs.display());
+            let what = if is_file { " (single file)" } else { "" };
+            println!("Added source {name:?} ({id}) → {}{what}", abs.display());
             println!("Next: rustash config add-target {name:?} <BACKUP FOLDER>");
             ExitCode::Ok
         }
@@ -1050,7 +1116,7 @@ pub fn config_import(explicit: Option<PathBuf>, file: &Path) -> ExitCode {
     let s = Style::detect();
     println!("Importing {} source(s) from {}", new.sources.len(), file.display());
     for src in &new.sources {
-        let mark = if src.path.is_dir() {
+        let mark = if src.present() {
             s.green("✔")
         } else {
             s.yellow("⚠ missing on this machine")

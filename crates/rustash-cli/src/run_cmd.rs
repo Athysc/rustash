@@ -5,7 +5,7 @@ use crate::Output;
 use crate::style::{self, Style, n, pad, tilde};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rustash_core::model::TargetKind;
-use rustash_core::report::{Event, JobReport, JobStatus, RunUi, TripReason, TrippedJob};
+use rustash_core::report::{Event, JobPhase, JobReport, JobStatus, RunUi, TripReason, TrippedJob};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Mutex;
@@ -380,6 +380,41 @@ impl RunUi for HumanUi {
                     );
                 } else if *how == "flag" && !self.d.quiet {
                     self.println(&s.dim("Deletions over the limit confirmed by --yes."));
+                }
+            }
+            Event::JobPhase {
+                source,
+                kind,
+                location,
+                phase,
+                count,
+                ..
+            } => {
+                if self.d.quiet {
+                    return;
+                }
+                match phase {
+                    // Slow destinations (iCloud: ≈10 s per folder) get their
+                    // own line, so a first run does not look hung.
+                    JobPhase::Folders if *kind == TargetKind::Icloud || self.d.verbose > 0 => {
+                        self.ensure_source_header(&mut st, source);
+                        let n = count.unwrap_or(0);
+                        let what = if n == 1 { "folder" } else { "folders" };
+                        self.println(&s.dim(&format!(
+                            "    {} {}: creating {n} {what} first…",
+                            kind_label(*kind),
+                            tilde(location)
+                        )));
+                    }
+                    JobPhase::Connecting | JobPhase::Listing if self.d.verbose > 0 => {
+                        let what = if *phase == JobPhase::Connecting {
+                            "connecting to"
+                        } else {
+                            "reading"
+                        };
+                        self.println(&s.dim(&format!("    {what} {} {}…", kind_label(*kind), tilde(location))));
+                    }
+                    _ => {}
                 }
             }
             Event::JobStarted { job, files, bytes } => {

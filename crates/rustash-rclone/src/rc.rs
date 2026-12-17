@@ -114,6 +114,21 @@ impl std::fmt::Debug for RcClient {
 }
 
 impl RcClient {
+    /// A client for quick status calls (`core/stats`): gives up after
+    /// `timeout`, so a busy or wedged server cannot block the caller.
+    pub fn quick(&self, timeout: Duration) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(timeout))
+            .build()
+            .into();
+        Self {
+            base: self.base.clone(),
+            auth: self.auth.clone(),
+            agent,
+        }
+    }
+
     pub fn new(ep: &RcEndpoint) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -193,10 +208,14 @@ pub fn run_job(
 ) -> Result<Value, RcError> {
     params["_async"] = json!(true);
     let job = rc.call(method, params)?;
-    let id = job
-        .get("jobid")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| RcError::Transport(format!("no jobid in the answer to {method}")))?;
+    let Some(id) = job.get("jobid").and_then(Value::as_i64) else {
+        // An rc server that ignores `_async` (test fakes for some methods)
+        // answers with the result itself.
+        return match job {
+            Value::Object(_) => Ok(job),
+            _ => Err(RcError::Transport(format!("no jobid in the answer to {method}"))),
+        };
+    };
     let group = format!("job/{id}");
     let mut last = 0u64;
     let mut wait = Duration::from_millis(50);

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ExcludeDto } from "../../services/types";
-import { autoExcluded, emptyDraft, exclCount, fromDto, isUnchecked, newSourceDraft, normExt, normRel, ruleText, toDto, toggleUnchecked } from "../exclusions";
+import { autoExcluded, emptyDraft, exclCount, fromDto, isKept, newSourceDraft, normExt, normRel, ruleText, toDeselected, toDto } from "../exclusions";
+import { setChecked, type Children } from "../selection";
 
 const dto = (over: Partial<ExcludeDto> = {}): ExcludeDto => ({
   folders: [],
@@ -29,7 +30,9 @@ describe("exclusion draft <-> config mapping", () => {
     d.skipHidden = true;
     d.maxSize = { on: true, val: 2, unit: "GB" };
     const out = toDto(d);
-    expect(out.folders).toEqual([".git", ".cache", "__pycache__", ".pytest_cache", ".gradle", "/Photos/Raw", "cache"]);
+    // Tree unchecks go to `deselected`, not to the exclusion lists.
+    expect(out.folders).toEqual([".git", ".cache", "__pycache__", ".pytest_cache", ".gradle", "cache"]);
+    expect(toDeselected(d)).toEqual({ folders: ["Photos/Raw"], files: [] });
     expect(out.files).toEqual([".DS_Store", "Thumbs.db", "desktop.ini", "secret.txt"]);
     expect(out.patterns).toEqual(["*.tmp", "*.temp", "*.swp", "~$*", "/Archive/Old Scans", "**/*.bak"]);
     expect(out.extensions).toEqual(["log", "iso"]);
@@ -49,7 +52,7 @@ describe("exclusion draft <-> config mapping", () => {
     d.unchecked = ["Archive"];
     d.maxSize = { on: true, val: 500, unit: "MB" };
     d.respectGitignore = true;
-    const back = fromDto(toDto(d));
+    const back = fromDto(toDto(d), toDeselected(d));
     expect(new Set(back.presets)).toEqual(new Set(d.presets));
     expect(back.exts).toEqual(["mkv"]);
     expect(back.rules).toEqual(d.rules);
@@ -59,6 +62,7 @@ describe("exclusion draft <-> config mapping", () => {
     // Same config, up to list order (presets come back in display order).
     const sorted = (x: ExcludeDto) => ({ ...x, folders: [...x.folders].sort(), files: [...x.files].sort(), patterns: [...x.patterns].sort() });
     expect(sorted(toDto(back))).toEqual(sorted(toDto(d)));
+    expect(toDeselected(back)).toEqual({ folders: ["Archive"], files: [] });
   });
 
   it("keeps hand-written entries that are not presets", () => {
@@ -94,16 +98,72 @@ describe("exclusion helpers", () => {
     expect(ruleText({ kind: "glob", v: "**/*.bak" })).toBe("**/*.bak");
   });
 
-  it("tracks unchecked tree folders", () => {
+  it("maps unchecked tree items to deselected and back", () => {
     const d = emptyDraft();
-    toggleUnchecked(d, "A/B", false);
-    toggleUnchecked(d, "A/B/C", false);
-    expect(isUnchecked(d, "A/B/C/D")).toBe(true);
-    expect(isUnchecked(d, "A/Bee")).toBe(false);
-    toggleUnchecked(d, "A", false);
-    expect(d.unchecked).toEqual(["A"]);
-    toggleUnchecked(d, "A", true);
-    expect(d.unchecked).toEqual([]);
+    d.unchecked = ["Archive"];
+    d.uncheckedFiles = ["Work/draft.txt"];
+    const out = toDto(d);
+    expect(out.folders).toEqual([]);
+    expect(out.files).toEqual([]);
+    const sel = toDeselected(d);
+    expect(sel).toEqual({ folders: ["Archive"], files: ["Work/draft.txt"] });
+    const back = fromDto(out, sel);
+    expect(back.unchecked).toEqual(["Archive"]);
+    expect(back.uncheckedFiles).toEqual(["Work/draft.txt"]);
+    expect(back.kept).toEqual([]);
+    // Unanchored or glob file entries stay rules.
+    const h = fromDto(dto({ files: ["secret.txt", "/a*.txt"] }));
+    expect(h.uncheckedFiles).toEqual([]);
+    expect(h.rules).toEqual([
+      { kind: "file", v: "secret.txt" },
+      { kind: "file", v: "/a*.txt" },
+    ]);
+    // Tree items are summarised on General, not counted as exclusion rules.
+    expect(exclCount(d)).toBe(0);
+  });
+
+  it("keeps unchecks saved by older versions where they were, until changed in the tree", () => {
+    // An old config: the tree stored unchecks as anchored exclusion entries.
+    const old = dto({ folders: ["/Archive", "/Work/Old"], files: ["/notes.txt"] });
+    const d = fromDto(old, { folders: ["Music"], files: [] });
+    expect(d.unchecked).toEqual(["Archive", "Work/Old", "Music"]);
+    expect(d.uncheckedFiles).toEqual(["notes.txt"]);
+    expect(d.kept).toEqual(["Archive", "Work/Old", "notes.txt"]);
+    expect(isKept(d, "Archive/x")).toBe(true);
+    expect(isKept(d, "Music")).toBe(false);
+    // Saved unchanged: the exact same config (copies stay kept).
+    expect(toDto(d)).toEqual(old);
+    expect(toDeselected(d)).toEqual({ folders: ["Music"], files: [] });
+
+    // Checking one item inside an old uncheck: its siblings stay "kept".
+    const kids: Record<string, { name: string; isDir: boolean }[]> = {
+      "": [
+        { name: "Archive", isDir: true },
+        { name: "Work", isDir: true },
+        { name: "Music", isDir: true },
+        { name: "notes.txt", isDir: false },
+      ],
+      Archive: [
+        { name: "2023", isDir: true },
+        { name: "2024", isDir: true },
+      ],
+      Work: [{ name: "Old", isDir: true }, { name: "Now", isDir: true }],
+    };
+    const children = ((dir: string) => kids[dir]?.map((k) => ({ ...k, hidden: false, size: 0, expandable: k.isDir, depthLimited: false }))) as Children;
+    expect(setChecked(d, children, "Archive/2024", true, true)).toBe(true);
+    expect(d.unchecked).toContain("Archive/2023");
+    expect(toDto(d).folders).toEqual(["/Work/Old", "/Archive/2023"]);
+
+    // Re-checking and unchecking an old item in the tree makes it a tree
+    // uncheck: its copies will be trashed.
+    setChecked(d, children, "notes.txt", false, true);
+    setChecked(d, children, "notes.txt", false, false);
+    expect(toDto(d).files).toEqual([]);
+    expect(toDeselected(d).files).toEqual(["notes.txt"]);
+    // Unchecking a folder that holds an old uncheck takes it over too.
+    setChecked(d, children, "Work", true, false);
+    expect(toDto(d).folders).toEqual(["/Archive/2023"]);
+    expect(toDeselected(d).folders).toEqual(["Music", "Work"]);
   });
 
   it("explains folders excluded by presets, rules or hidden", () => {
@@ -114,6 +174,12 @@ describe("exclusion helpers", () => {
     expect(autoExcluded(d, ".config", true)).toBe("");
     d.skipHidden = true;
     expect(autoExcluded(d, ".config", true)).toBe("hidden");
+    // Files: preset file names and extension chips.
+    expect(autoExcluded(d, ".DS_Store", true, false)).toBe(".DS_Store");
+    d.exts = ["iso"];
+    expect(autoExcluded(d, "disk.ISO", false, false)).toBe(".iso");
+    expect(autoExcluded(d, ".git", true, false)).toBe("hidden");
+    d.exts = [];
     expect(exclCount(d)).toBe(5 + 1 + 1);
   });
 });

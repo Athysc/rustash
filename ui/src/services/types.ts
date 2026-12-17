@@ -42,6 +42,23 @@ export interface Settings {
   notifications: boolean;
   tray: boolean;
   closeToTray: boolean;
+  /** Levels shown in the editor's "What to back up" tree (1–8). */
+  sourceTreeDepth: number;
+}
+
+/** What a source's path points at (`kind` in the config; folder when absent). */
+export type SourceMode = "folder" | "file";
+
+/** How much of a folder source is selected (dashboard summary). */
+export interface SelectionDto {
+  /** Items unchecked in the tree, at any level. */
+  unchecked: number;
+  /** Items directly in the folder (null: nothing unchecked, or unreadable). */
+  topTotal: number | null;
+  /** Of those, the ones (fully or partly) backed up. */
+  topSelected: number | null;
+  /** Some unchecked items lie below the top level. */
+  nested: boolean;
 }
 
 export interface ExcludeDto {
@@ -118,8 +135,12 @@ export interface SourceView {
   id: string;
   name: string;
   path: string;
+  kind: SourceMode;
   includeInRunAll: boolean;
   exclude: ExcludeDto;
+  /** Items unchecked in the "What to back up" tree (copies trashed at destinations). */
+  deselected: DeselectedDto;
+  selection: SelectionDto;
   targets: TargetDto[];
   stats: SourceStats | null;
   lastJobs: JobRow[];
@@ -147,15 +168,30 @@ export interface SourceInput {
   id: string;
   name: string;
   path: string;
+  kind: SourceMode;
   includeInRunAll: boolean;
   exclude: ExcludeDto;
+  deselected: DeselectedDto;
   targets: TargetDto[];
 }
 
-export interface DirEntry {
+/** `[sources.deselected]`: source-relative paths unchecked in the tree. */
+export interface DeselectedDto {
+  folders: string[];
+  files: string[];
+}
+
+/** One item of the "What to back up" tree (one folder level, loaded lazily). */
+export interface TreeEntry {
   name: string;
+  isDir: boolean;
   hidden: boolean;
-  hasChildren: boolean;
+  /** Bytes (files only). */
+  size: number;
+  /** A non-empty folder above the depth limit. */
+  expandable: boolean;
+  /** A non-empty folder at the depth limit: one item for all it holds. */
+  depthLimited: boolean;
 }
 
 export interface PathInfo {
@@ -163,6 +199,10 @@ export interface PathInfo {
   isDir: boolean;
   absolute: boolean;
   hasMarker: boolean;
+  /** The marker is the shared one of folders used by file sources. */
+  markerShared: boolean;
+  /** Source id named by a job marker (folder source, or a file source of an older version). */
+  markerSource: string | null;
   entries: number;
 }
 
@@ -289,6 +329,9 @@ export interface RunReport {
   cancelled: boolean;
 }
 
+/** `rustash_core::report::JobPhase`: slow steps before files are copied. */
+export type JobPhase = "connecting" | "listing" | "preparing" | "folders";
+
 export type EngineEvent =
   | { event: "run_started"; run_id: number | null; dry_run: boolean; scope: string; sources: number; configured: number }
   | { event: "scan_started"; source: string; path: string }
@@ -300,6 +343,7 @@ export type EngineEvent =
   | { event: "job_skipped"; job: number; source: string; target: string; kind: Kind; location: string; status: JobStatus; reason: string }
   | { event: "confirmation_required"; jobs: TrippedJob[] }
   | { event: "confirmation_answered"; confirmed: boolean; how: string }
+  | { event: "job_phase"; job: number; source: string; kind: Kind; location: string; phase: JobPhase; count?: number }
   | { event: "job_started"; job: number; files: number; bytes: number }
   | { event: "trash_started"; job: number; items: number; files: number }
   | ({ event: "warning"; job?: number; source: string } & Issue)
@@ -309,7 +353,9 @@ export type EngineEvent =
 /** What a run channel delivers (src-tauri/src/runner.rs `GuiEvent`). */
 export type GuiEvent =
   | { type: "engine"; event: EngineEvent }
-  | { type: "progress"; job: number; filesDone: number; bytesDone: number; current: string | null }
+  | { type: "progress"; job: number; filesDone: number; bytesDone: number; foldersDone: number; current: string | null }
+  /** No engine event for `idleSecs` (src-tauri `STALL_AFTER`); the run goes on. */
+  | { type: "stalled"; job: number | null; idleSecs: number; detail: string[] }
   | { type: "planSample"; job: number; copy: string[]; update: string[]; trash: string[] }
   | { type: "finished"; report: RunReport }
   | { type: "failed"; message: string };

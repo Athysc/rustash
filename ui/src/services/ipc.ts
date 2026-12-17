@@ -5,7 +5,6 @@ import type {
   AccountsView,
   AppInfo,
   CloudKind,
-  DirEntry,
   EventRow,
   GuiEvent,
   ICloudResult,
@@ -21,6 +20,7 @@ import type {
   SignInStarted,
   Snapshot,
   SourceInput,
+  TreeEntry,
 } from "./types";
 
 export const inApp = isTauri();
@@ -63,9 +63,10 @@ export const api = {
   saveSource: (input: SourceInput): Promise<string> => invoke("save_source", { input }),
   deleteSource: (id: string): Promise<void> => invoke("delete_source", { id }),
   previewDraft: (input: SourceInput): Promise<PreviewReport> => invoke("preview_draft", { input }),
-  listDirs: (root: string, rel: string): Promise<DirEntry[]> => invoke("list_dirs", { root, rel }),
+  listEntries: (root: string, rel: string, depth: number): Promise<TreeEntry[]> => invoke("list_entries", { root, rel, depth }),
   pathInfo: (path: string): Promise<PathInfo> => invoke("path_info", { path }),
   pickFolder: (title: string, start?: string): Promise<string | null> => invoke("pick_folder", { title, start: start || null }),
+  pickFile: (title: string, start?: string): Promise<string | null> => invoke("pick_file", { title, start: start || null }),
   pickConfigFile: (save: boolean): Promise<string | null> => invoke("pick_config_file", { save }),
   configText: (): Promise<string> => invoke("config_text"),
   exportConfig: (dest: string): Promise<void> => invoke("export_config", { dest }),

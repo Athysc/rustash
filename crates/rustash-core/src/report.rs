@@ -240,6 +240,20 @@ impl RunReport {
     }
 }
 
+/// Phases of a job reported by [`Event::JobPhase`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobPhase {
+    /// Checking the destination is reachable (and signed in).
+    Connecting,
+    /// Reading what the destination already holds.
+    Listing,
+    /// Creating the job folder and marker, cleaning up leftovers, pruning the trash.
+    Preparing,
+    /// Creating the folder tree (before any file is copied).
+    Folders,
+}
+
 /// Engine events, in order. Serialised as ndjson with an `event` tag.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -302,6 +316,19 @@ pub enum Event {
         confirmed: bool,
         /// `prompt`, `flag` (--yes) or `non_interactive`.
         how: &'static str,
+    },
+    /// What a job is doing between the bigger milestones. Slow destinations
+    /// (iCloud: ≈10 s per folder) can spend minutes in one of these phases
+    /// without any file finishing, so front-ends say what is going on.
+    JobPhase {
+        job: usize,
+        source: String,
+        kind: TargetKind,
+        location: String,
+        phase: JobPhase,
+        /// Items in this phase (folders to create), when known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        count: Option<u64>,
     },
     JobStarted {
         job: usize,

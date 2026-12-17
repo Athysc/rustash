@@ -5,7 +5,8 @@ import { api, errText, inApp } from "../services/ipc";
 import type { CloudKind, GuiEvent, ICloudResult, ICloudStep, RunSelection, SourceInput, SourceView, Theme } from "../services/types";
 import { icon } from "../ui/icons";
 import { MODAL, closeModal, confirmModal, copyText, dismissModal, openModal, renderModal, toast } from "../ui/overlay";
-import { fromDto, newSourceDraft, normExt, normRel, toDto, toggleUnchecked } from "./exclusions";
+import { fromDto, newSourceDraft, normExt, normRel, toDeselected, toDto } from "./exclusions";
+import { clampDepth, joinRel, parentOf, setChecked, triState } from "./selection";
 import { oneLiner, snippet } from "./snippets";
 import {
   DEST,
@@ -33,7 +34,7 @@ import { applyTheme, followSystemTheme } from "./theme";
 import { confirmBody, confirmFoot, dryRunBody, dryRunFoot, viewActivity } from "./views/activity";
 import { viewAccounts, viewAutomation, viewSettings, licensesBody } from "./views/configure";
 import { renderSidebar, viewConfigError, viewDashboard } from "./views/dashboard";
-import { cloudHint, editorFoot, newLocalHint, previewPanel, validate, viewEditor } from "./views/editor";
+import { cloudHint, editorFoot, newLocalHint, previewPanel, treeChildren, treeDepth, treeItemId, validate, viewEditor } from "./views/editor";
 import { viewHistory } from "./views/history";
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string, r: ParentNode = document) => r.querySelector(s) as T | null;
@@ -459,6 +460,7 @@ function draftFrom(s: SourceView | null, path = ""): Draft {
     id: s?.id ?? "",
     name: s?.name ?? (path ? baseName(path) : ""),
     path: s?.path ?? path,
+    kind: s?.kind ?? "folder",
     include: s?.includeInRunAll ?? true,
     locals: locals.map((t) => ({ ...t })),
     localOn: s ? locals.length > 0 : true,
@@ -467,7 +469,7 @@ function draftFrom(s: SourceView | null, path = ""): Draft {
       gdrive: cloudDraft(s, "gdrive"),
       onedrive: cloudDraft(s, "onedrive"),
     },
-    ex: s ? fromDto(s.exclude) : newSourceDraft(),
+    ex: s ? fromDto(s.exclude, s.deselected) : newSourceDraft(),
     pathInfo: null,
     localInfo: {},
     newLocal: null,
@@ -491,8 +493,10 @@ function draftInput(d: Draft): SourceInput {
     id: d.id,
     name: d.name.trim(),
     path: d.path.trim(),
+    kind: d.kind,
     includeInRunAll: d.include,
     exclude: toDto(d.ex),
+    deselected: toDeselected(d.ex),
     targets: [
       ...(d.localOn ? d.locals : []),
       ...NATIVE.filter((k) => d.clouds[k].on).map((k) => ({ id: d.clouds[k].id, kind: k, path: d.clouds[k].path.trim() })),
@@ -511,7 +515,7 @@ function startEdit(s: SourceView | null, opts: { path?: string; copyOf?: SourceV
   }
   ui.draftNew = !s;
   ui.etab = "general";
-  ui.tree = { open: new Set(), children: new Map() };
+  resetTree();
   ui.preview = { loading: false, report: null, error: null, seq: 0 };
   go("editor");
   void refreshPathInfo();
@@ -524,6 +528,11 @@ function refreshEditorChrome(): void {
   if (f && ui.draft) f.innerHTML = editorFoot(validate(ui.draft));
 }
 
+/** Forget the loaded "What to back up" tree (new path, new depth). */
+function resetTree(): void {
+  ui.tree = { open: new Set(), children: new Map(), focus: "" };
+}
+
 let pathTimer = 0;
 async function refreshPathInfo(): Promise<void> {
   const d = ui.draft;
@@ -531,6 +540,15 @@ async function refreshPathInfo(): Promise<void> {
   const p = d.path.trim();
   d.pathInfo = p ? await api.pathInfo(p).catch(() => null) : null;
   if (ui.draft !== d) return;
+  // A path that exists decides the kind (typed paths, edited sources).
+  if (d.pathInfo?.exists && d.pathInfo.absolute) {
+    const kind = d.pathInfo.isDir ? "folder" : "file";
+    if (kind !== d.kind) {
+      d.kind = kind;
+      resetTree();
+    }
+  }
+  if (d.kind === "folder" && d.pathInfo?.exists && d.pathInfo.isDir) void loadTree("");
   if (ui.view === "editor" && ui.etab === "general") {
     const active = document.activeElement?.id;
     render();
@@ -592,12 +610,12 @@ async function loadTree(rel: string): Promise<void> {
   if (!d || !d.path.trim() || ui.tree.children.has(rel)) return;
   ui.tree.children.set(rel, "loading");
   try {
-    const kids = await api.listDirs(d.path.trim(), rel);
+    const kids = await api.listEntries(d.path.trim(), rel, treeDepth());
     if (ui.draft === d) ui.tree.children.set(rel, kids);
   } catch (e) {
     if (ui.draft === d) ui.tree.children.set(rel, errText(e));
   }
-  if (ui.view === "editor" && ui.etab === "excl") {
+  if (ui.draft === d && ui.view === "editor" && ui.etab === "general") {
     const active = document.activeElement?.id;
     render();
     restoreFocus(active);
@@ -619,6 +637,98 @@ function addRule(): void {
   const ex = ui.draft.ex;
   if (v && !ex.rules.some((r) => r.v === v && r.kind === ui.ruleKind)) ex.rules.push({ kind: ui.ruleKind, v });
   exclChanged("rule-input");
+}
+
+/** A new source path: the old tree selection does not apply to it. */
+function clearSelection(d: Draft): void {
+  d.ex.unchecked = [];
+  d.ex.uncheckedFiles = [];
+  d.ex.kept = [];
+}
+
+/** After a tree check change: re-render, keep focus, refresh the preview. */
+function selectionChanged(focus?: string): void {
+  render();
+  restoreFocus(focus);
+  schedulePreview();
+}
+
+function treeEntry(path: string) {
+  return treeChildren(parentOf(path))?.find((k) => joinRel(parentOf(path), k.name) === path);
+}
+
+function toggleCheck(path: string): void {
+  const d = ui.draft;
+  const n = treeEntry(path);
+  if (!d || !n) return;
+  if (document.getElementById(treeItemId(path))?.getAttribute("aria-disabled") === "true") return;
+  ui.tree.focus = path;
+  // Checked or partly checked → unchecked; unchecked → checked (all of it).
+  if (!setChecked(d.ex, treeChildren, path, n.isDir, triState(d.ex, path) === "unchecked")) return;
+  selectionChanged(treeItemId(path));
+}
+
+function toggleOpen(path: string, open?: boolean): void {
+  const n = treeEntry(path);
+  if (!n?.expandable) return;
+  const now = ui.tree.open.has(path);
+  const want = open ?? !now;
+  if (want === now) return;
+  if (want) {
+    ui.tree.open.add(path);
+    void loadTree(path);
+  } else ui.tree.open.delete(path);
+  ui.tree.focus = path;
+  render();
+  restoreFocus(treeItemId(path));
+}
+
+/** WAI-ARIA tree keys: ↑ ↓ Home End move, → opens / enters, ← closes / goes
+ *  up, Space toggles the checkbox, Enter opens a folder or toggles a file. */
+function treeKey(t: HTMLElement, e: KeyboardEvent): boolean {
+  const path = t.dataset.tpath;
+  if (path === undefined) return false;
+  const items = Array.from(document.querySelectorAll<HTMLElement>('[role="tree"] [role="treeitem"]'));
+  const i = items.indexOf(t);
+  const move = (el: HTMLElement | undefined) => {
+    if (!el) return;
+    for (const x of items) x.tabIndex = -1;
+    el.tabIndex = 0;
+    ui.tree.focus = el.dataset.tpath!;
+    el.focus();
+  };
+  const expandable = t.hasAttribute("aria-expanded");
+  const open = t.getAttribute("aria-expanded") === "true";
+  switch (e.key) {
+    case "ArrowDown":
+      move(items[i + 1]);
+      return true;
+    case "ArrowUp":
+      move(items[i - 1]);
+      return true;
+    case "Home":
+      move(items[0]);
+      return true;
+    case "End":
+      move(items[items.length - 1]);
+      return true;
+    case "ArrowRight":
+      if (expandable && !open) toggleOpen(path, true);
+      else if (open) move(t.querySelector<HTMLElement>('[role="group"] > [role="treeitem"]') ?? undefined);
+      return true;
+    case "ArrowLeft":
+      if (open) toggleOpen(path, false);
+      else move(t.parentElement?.closest<HTMLElement>('[role="treeitem"]') ?? undefined);
+      return true;
+    case " ":
+      toggleCheck(path);
+      return true;
+    case "Enter":
+      if (expandable) toggleOpen(path);
+      else toggleCheck(path);
+      return true;
+  }
+  return false;
 }
 
 function addLocal(path: string): void {
@@ -696,6 +806,9 @@ function newRun(selection: RunSelection, dry: boolean, label: string): RunView {
     report: null,
     error: null,
     warnings: [],
+    lastEvent: Date.now(),
+    activeJob: null,
+    stall: null,
     thenDry: null,
   };
 }
@@ -724,6 +837,10 @@ function job(r: RunView, n: number): JobView {
       filesDone: 0,
       bytesDone: 0,
       current: null,
+      phase: null,
+      phaseCount: null,
+      foldersDone: 0,
+      trashing: false,
       samples: null,
       speed: 0,
       lastSample: null,
@@ -745,9 +862,19 @@ function srcRun(r: RunView, name: string, path = "") {
 }
 
 function onRunEvent(r: RunView, ev: GuiEvent): void {
+  if (ev.type === "stalled") {
+    // Not activity: the silence goes on; keep counting from the last real event.
+    r.stall = { job: ev.job, detail: ev.detail };
+    renderSoon();
+    return;
+  }
+  r.lastEvent = Date.now();
+  r.stall = null;
   switch (ev.type) {
     case "progress": {
       const j = job(r, ev.job);
+      r.activeJob = ev.job;
+      j.foldersDone = ev.foldersDone;
       const now = performance.now();
       if (j.lastSample && now - j.lastSample.t > 250) {
         const inst = ((ev.bytesDone - j.lastSample.b) * 1000) / (now - j.lastSample.t);
@@ -818,14 +945,26 @@ function onRunEvent(r: RunView, ev: GuiEvent): void {
         case "confirmation_answered":
           r.answered = e.confirmed;
           break;
+        case "job_phase": {
+          srcRun(r, e.source);
+          const j = job(r, e.job);
+          Object.assign(j, { source: e.source, kind: e.kind, location: e.location, phase: e.phase, phaseCount: e.count ?? null });
+          r.activeJob = e.job;
+          break;
+        }
         case "job_started": {
           const j = job(r, e.job);
           j.filesTotal = e.files;
           j.bytesTotal = e.bytes;
+          j.phase = null;
+          j.current = null;
+          r.activeJob = e.job;
           break;
         }
         case "trash_started": {
           const j = job(r, e.job);
+          j.trashing = true;
+          r.activeJob = e.job;
           j.current = `Moving ${fmt(e.items)} item${e.items === 1 ? "" : "s"} (${fmt(e.files)} files) to the trash folder…`;
           break;
         }
@@ -1258,10 +1397,8 @@ const A: Record<string, Act> = {
     ui.etab = el.dataset.tab as typeof ui.etab;
     render();
     restoreFocus("tab-" + ui.etab);
-    if (ui.etab === "excl") {
-      void loadTree("");
-      if (!ui.preview.report) schedulePreview(0);
-    }
+    if (ui.etab === "general" && ui.draft?.kind === "folder" && ui.draft.pathInfo?.isDir) void loadTree("");
+    if (ui.etab === "excl" && ui.draft?.kind === "folder" && !ui.preview.report) schedulePreview(0);
   },
   "cancel-edit": () => {
     ui.draft = null;
@@ -1309,9 +1446,11 @@ const A: Record<string, Act> = {
     });
     if (!p || ui.draft !== d) return;
     if (kind === "source") {
+      if (p !== d.path) clearSelection(d);
       d.path = p;
+      d.kind = "folder";
       if (!d.name.trim()) d.name = baseName(p);
-      ui.tree = { open: new Set(), children: new Map() };
+      resetTree();
       ui.preview.report = null;
       render();
       void refreshPathInfo();
@@ -1337,6 +1476,25 @@ const A: Record<string, Act> = {
       if (!d.ex.rules.some((r) => r.v === rel)) d.ex.rules.push({ kind: "path", v: rel });
       exclChanged();
     }
+  },
+  "pick-file": async () => {
+    const d = ui.draft;
+    if (!d) return;
+    const start = d.path.trim() ? (d.kind === "file" ? dirOf(d.path.trim()) : d.path.trim()) : "";
+    const p = await api.pickFile("Choose the file to back up", start).catch((e) => {
+      toast(errText(e), "err");
+      return null;
+    });
+    if (!p || ui.draft !== d) return;
+    if (p !== d.path) clearSelection(d);
+    d.path = p;
+    d.kind = "file";
+    if (!d.name.trim()) d.name = baseName(p);
+    resetTree();
+    ui.preview.report = null;
+    render();
+    restoreFocus("pick-source-file");
+    void refreshPathInfo();
   },
   "rm-local": (el) => {
     ui.draft!.locals.splice(+el.dataset.i!, 1);
@@ -1379,17 +1537,17 @@ const A: Record<string, Act> = {
     exclChanged();
   },
   "tree-twisty": (el) => {
-    const p = el.dataset.path!;
-    if (ui.tree.open.has(p)) ui.tree.open.delete(p);
-    else {
-      ui.tree.open.add(p);
-      void loadTree(p);
-    }
-    render();
+    toggleOpen(el.dataset.path!);
+  },
+  "tree-check": (el) => {
+    toggleCheck(el.dataset.path!);
   },
   "tree-all": () => {
-    ui.draft!.ex.unchecked = [];
-    exclChanged();
+    setChecked(ui.draft!.ex, treeChildren, "", true, true);
+    selectionChanged("pick-source-folder");
+  },
+  "tree-none": () => {
+    if (setChecked(ui.draft!.ex, treeChildren, "", true, false)) selectionChanged("pick-source-folder");
   },
   "pv-filter": (el) => {
     ui.pvFilter = el.dataset.v as typeof ui.pvFilter;
@@ -1547,10 +1705,6 @@ const C: Record<string, (el: HTMLInputElement) => void> = {
     setPath(ui.draft as unknown as Record<string, unknown>, el.dataset.path!, Math.max(0.1, +el.value || 1));
     draftChanged(el.dataset.path!);
   },
-  tree: (el) => {
-    toggleUnchecked(ui.draft!.ex, el.dataset.path!, el.checked);
-    exclChanged(el.id);
-  },
   include: (el) => void mutate(api.setInclude(el.dataset.id!, el.checked)).then(() => restoreFocus(el.id)),
   provider: (el) => {
     const k = el.dataset.k as CloudKind;
@@ -1580,7 +1734,17 @@ const C: Record<string, (el: HTMLInputElement) => void> = {
     render();
   },
   "setting-num": (el) => {
-    const k = el.dataset.k as "maxDeleteCount" | "maxDeletePercent" | "trashRetentionDays" | "concurrency";
+    const k = el.dataset.k as "maxDeleteCount" | "maxDeletePercent" | "trashRetentionDays" | "concurrency" | "sourceTreeDepth";
+    if (k === "sourceTreeDepth") {
+      const v = clampDepth(el.value);
+      el.value = String(v);
+      resetTree();
+      void mutate(api.setSetting(k, v)).then(() => {
+        restoreFocus(el.id);
+        if (ui.draft?.kind === "folder" && ui.draft.pathInfo?.isDir) void loadTree("");
+      });
+      return;
+    }
     const v = Math.max(k === "concurrency" ? 1 : 0, Math.round(+el.value || 0));
     void mutate(api.setSetting(k, v)).then(() => restoreFocus(el.id));
   },
@@ -1624,7 +1788,7 @@ const I: Record<string, (el: HTMLInputElement) => void> = {
     setPath(d as unknown as Record<string, unknown>, el.dataset.path!, el.value);
     refreshEditorChrome();
     if (el.dataset.path === "path") {
-      ui.tree = { open: new Set(), children: new Map() };
+      resetTree();
       ui.preview.report = null;
       clearTimeout(pathTimer);
       pathTimer = window.setTimeout(() => void refreshPathInfo(), 300);
@@ -1804,6 +1968,10 @@ function wire(): void {
           e.preventDefault();
         }
       }
+    }
+    if (t.getAttribute?.("role") === "treeitem" && !e.altKey && !e.ctrlKey && !e.metaKey && treeKey(t, e)) {
+      e.preventDefault();
+      return;
     }
     // Tabs (WAI-ARIA tabs pattern): arrow keys / Home / End move between tabs.
     if (t.getAttribute?.("role") === "tab" && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {

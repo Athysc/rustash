@@ -2,7 +2,8 @@
 // by the engine (mockup: viewEditor, edGeneral, edDests, edExcl).
 import { bytes, esc, fmt } from "../../lib/format";
 import { icon } from "../../ui/icons";
-import { PRESETS, autoExcluded, exclCount, ruleText } from "../exclusions";
+import { PRESETS, autoExcluded, exclCount, isKept, ruleText } from "../exclusions";
+import { clampDepth, draftSummary, joinRel, levelOf, nothingSelected, parentOf, triState, type Children } from "../selection";
 import {
   CLOUD,
   CLOUD_PREFIX,
@@ -21,6 +22,7 @@ import {
   ui,
   type Draft,
 } from "../state";
+import type { Kind, PathInfo } from "../../services/types";
 import { destIcon, pill } from "./common";
 
 export interface Validation {
@@ -41,14 +43,50 @@ function within(inner: string, outer: string): boolean {
   return a === b || a.startsWith(b + "/");
 }
 
+const normCloud = (p: string) => p.trim().replace(/^\/+|\/+$/g, "").replace(/\/+/g, "/");
+
+/**
+ * Why this source may not use a destination folder that another source uses
+ * (from the config) or that holds another source's marker (on disk), or null.
+ * File sources may share a folder with each other (same file name: the last
+ * run wins); a folder source's mirror shares with nothing.
+ */
+export function destConflict(d: Draft, kind: Kind, path: string, info?: PathInfo | null): { error?: string; warning?: string } | null {
+  const same = (p: string) => (kind === "local" ? (caseFold() ? norm(p).toLowerCase() === norm(path).toLowerCase() : norm(p) === norm(path)) : normCloud(p) === normCloud(path));
+  const where = kind === "local" ? path : `${DEST[kind].label}: ${normCloud(path)}`;
+  for (const s of sources()) {
+    if (s.id === d.id || !s.targets.some((t) => t.kind === kind && same(t.path))) continue;
+    if (d.kind === "file" && s.kind === "file") continue;
+    if (d.kind === "file")
+      return { error: `${where} is the mirror of folder source “${s.name}”, whose runs would move this file to the trash. Choose another folder` };
+    if (s.kind === "file")
+      return { error: `${where} holds the single-file backup of “${s.name}”; mirroring a folder there would move it to the trash. Choose another folder` };
+    return { warning: `${where} is also the destination of “${s.name}”: two folder mirrors cannot share a folder, and the second one asks before taking it over` };
+  }
+  if (!info?.hasMarker) return null;
+  if (info.markerShared && d.kind === "folder")
+    return { error: `${where} holds single-file backups shared by file sources; mirroring a folder there would move them to the trash. Choose another folder` };
+  const owner = info.markerSource && info.markerSource !== d.id ? getSource(info.markerSource) : undefined;
+  if (owner && d.kind === "file" && owner.kind === "folder")
+    return { error: `${where} is the mirror of folder source “${owner.name}”, whose runs would move this file to the trash. Choose another folder` };
+  if (owner && d.kind === "folder" && owner.kind === "file")
+    return { error: `${where} holds the single-file backup of “${owner.name}”; mirroring a folder there would move it to the trash. Choose another folder` };
+  return null;
+}
+
 export function validate(d: Draft): Validation {
   const errors: string[] = [];
   const warnings: string[] = [];
   if (!d.name.trim()) errors.push("Give this source a name");
   else if (sources().some((s) => s.id !== d.id && s.name.toLowerCase() === d.name.trim().toLowerCase()))
     errors.push(`Another source is already called “${d.name.trim()}”`);
-  if (!d.path.trim()) errors.push("Choose a source folder");
-  else if (!isAbs(d.path)) errors.push("The source folder must be a full path");
+  const noun = d.kind === "file" ? "file" : "folder";
+  if (!d.path.trim()) errors.push("Choose a folder or a file to back up");
+  else if (!isAbs(d.path)) errors.push(`The source ${noun} must be a full path`);
+  else if (d.pathInfo?.exists && d.pathInfo.isDir !== (d.kind === "folder"))
+    errors.push(d.kind === "file" ? "This is a folder: choose it with Folder…" : "This is a file: choose it with File…");
+  else if (d.kind === "folder" && nothingSelected(d.ex, treeChildren))
+    errors.push("Nothing is selected in “What to back up”: check at least one item");
   const locals = d.localOn ? d.locals : [];
   const clouds = NATIVE.filter((k) => provOn(k) && d.clouds[k].on);
   const active = locals.length + clouds.length;
@@ -56,7 +94,7 @@ export function validate(d: Draft): Validation {
   for (const t of locals) {
     if (!isAbs(t.path)) errors.push(`Destination ${t.path} must be a full path`);
     else if (d.path && within(t.path, d.path)) errors.push("A destination folder cannot be inside the source folder");
-    else if (d.path && within(d.path, t.path)) errors.push("The source folder cannot be inside a destination folder");
+    else if (d.path && within(d.path, t.path)) errors.push(`The source ${noun} cannot be inside a destination folder`);
   }
   for (const k of clouds) {
     const e = cloudPathError(d.clouds[k].path);
@@ -69,10 +107,15 @@ export function validate(d: Draft): Validation {
     if (seen.has(k)) errors.push("The same destination folder is listed twice");
     seen.add(k);
   }
-  if (d.pathInfo && d.path && !d.pathInfo.exists) warnings.push("The source folder does not exist right now; runs will stop safely until it does");
+  if (d.pathInfo && d.path && !d.pathInfo.exists) warnings.push(`The source ${noun} does not exist right now; runs will stop safely until it does`);
   for (const t of locals) {
     const i = d.localInfo[t.path];
-    if (i?.exists && !i.hasMarker && i.entries > 0 && !t.id) warnings.push(`${t.path} is not empty; the first run will ask before mirroring into it`);
+    if (d.kind === "folder" && i?.exists && !i.hasMarker && i.entries > 0 && !t.id) warnings.push(`${t.path} is not empty; the first run will ask before mirroring into it`);
+  }
+  const conflicts = [...locals.map((t) => destConflict(d, "local", t.path, d.localInfo[t.path])), ...clouds.map((k) => destConflict(d, k, d.clouds[k].path))];
+  for (const c of conflicts) {
+    if (c?.error) errors.push(c.error);
+    if (c?.warning) warnings.push(c.warning);
   }
   for (const k of clouds) {
     if (!signedIn(k)) warnings.push(`${DEST[k].label} is not signed in: runs stop with “Needs sign-in” until you sign in on Accounts`);
@@ -89,14 +132,14 @@ export function viewEditor(): string {
   const tabs: [typeof ui.etab, string, string][] = [
     ["general", "General", ""],
     ["dests", "Destinations", `<span class="badge ${nDest ? "" : "err"}" id="tb-dests">${nDest}</span>`],
-    ["excl", "Exclusions", `<span class="badge">${exclCount(d.ex)}</span>`],
+    ["excl", "Exclusions", `<span class="badge">${d.kind === "file" ? 0 : exclCount(d.ex)}</span>`],
   ];
   const body = { general: edGeneral, dests: edDests, excl: edExcl }[ui.etab](d);
   const orig = getSource(d.id);
   return `<div class="editor-wrap"><div class="page">
     <div class="crumbs"><button data-action="cancel-edit">Dashboard</button>${icon("chevR", 12)}<span>${ui.draftNew ? "New source" : esc(orig ? orig.name : d.name)}</span></div>
     <div class="page-head">
-      <div><h1>${ui.draftNew ? "New source" : "Edit source"}</h1><p>A source folder and where it should be mirrored to.</p></div>
+      <div><h1>${ui.draftNew ? "New source" : "Edit source"}</h1><p>A folder (or a single file) and where it should be mirrored to.</p></div>
       ${ui.draftNew ? "" : `<div class="actions"><button class="btn" data-action="dry" data-id="${esc(d.id)}">${icon("flask")} Dry run saved settings</button></div>`}
     </div>
     <div class="tabs" role="tablist" aria-label="Source settings">
@@ -118,38 +161,138 @@ export function editorFoot(v: Validation): string {
     <button class="btn primary" data-action="save-source" ${v.errors.length || d.saving ? 'disabled aria-disabled="true"' : ""}>${d.saving ? "Saving…" : ui.draftNew ? "Create source" : "Save changes"}</button>`;
 }
 
+/** Lookup of loaded tree levels for ../selection.ts. */
+export const treeChildren: Children = (dir) => {
+  const v = ui.tree.children.get(dir);
+  return Array.isArray(v) ? v : undefined;
+};
+
+export const treeDepth = (): number => clampDepth(S.snap?.settings.sourceTreeDepth);
+
 function edGeneral(d: Draft): string {
   const st = getSource(d.id)?.stats;
   const settings = S.snap!.settings;
-  let hint = "The folder whose contents will be mirrored.";
+  const file = d.kind === "file";
+  let hint = file ? "Just this file is copied to each destination; nothing else there is touched." : "The folder whose contents will be mirrored.";
   if (d.path && d.pathInfo) {
-    if (!d.pathInfo.absolute) hint = "Use a full path, or Browse…";
-    else if (!d.pathInfo.exists) hint = `<span style="color:var(--warn)">This folder does not exist right now.</span>`;
-    else if (!d.pathInfo.isDir) hint = `<span style="color:var(--err)">This is a file, not a folder.</span>`;
+    if (!d.pathInfo.absolute) hint = "Use a full path, or Folder… / File…";
+    else if (!d.pathInfo.exists) hint = `<span style="color:var(--warn)">This ${file ? "file" : "folder"} does not exist right now.</span>`;
+    else if (file) hint = `Single file${st ? ` · ${bytes(st.bytes)} <span class="muted">· at the last run</span>` : ""}`;
     else hint = st ? `${fmt(st.files)} files · ${bytes(st.bytes)} <span class="muted">· at the last run</span>` : `Folder found · ${fmt(d.pathInfo.entries)}${d.pathInfo.entries >= 1000 ? "+" : ""} items at the top level`;
   }
   const trash = settings.deletionMode === "trash";
+  const showTree = !file && !!d.path.trim() && !!d.pathInfo?.exists && d.pathInfo.isDir;
   return `<div class="stack">
     <div class="card card-pad stack">
       <div class="field"><label for="f-name">Name</label>
         <input class="input" id="f-name" data-input="draft" data-path="name" value="${esc(d.name)}" placeholder="e.g. Documents" autocomplete="off">
         <div class="hint">Used on the command line: <code>rustash run --source "${esc(d.name || "Name")}"</code></div></div>
-      <div class="field"><label for="f-path">Source folder</label>
-        <div class="input-group">
-          <input class="input mono" id="f-path" data-input="draft" data-path="path" value="${esc(d.path)}" placeholder="${S.info?.platform === "windows" ? "C:\\Users\\you\\Documents" : "/home/you/Documents"}">
-          <button class="btn" data-action="pick-folder" data-for="source">${icon("folder")} Browse…</button>
+      <div class="field"><label for="f-path">Back up</label>
+        <div class="input-group src-pick">
+          <span class="input-addon small" id="f-kind" aria-live="polite">${file ? `${icon("file", 13)} File` : `${icon("folder", 13)} Folder`}</span>
+          <input class="input mono" id="f-path" data-input="draft" data-path="path" value="${esc(d.path)}" placeholder="${S.info?.platform === "windows" ? "C:\\Users\\you\\Documents" : "/home/you/Documents"}" aria-describedby="f-kind path-hint">
+          <button class="btn" id="pick-source-folder" data-action="pick-folder" data-for="source" data-tip="Back up a whole folder, or the parts of it you choose">${icon("folder")} Folder…</button>
+          <button class="btn" id="pick-source-file" data-action="pick-file" data-tip="Back up one file">${icon("file")} File…</button>
         </div>
         <div class="hint" id="path-hint">${hint}</div>
       </div>
       <div class="row"><label class="switch"><input type="checkbox" id="f-enabled" data-change="draft-bool" data-path="include" ${d.include ? "checked" : ""}><span></span></label>
         <label for="f-enabled"><b>Include in “Run all”</b><div class="muted small">Runs when you click Run all, or call <code>rustash run</code> without <code>--source</code>.</div></label></div>
     </div>
-    <div class="banner info">${icon("sync", 18)}<div class="grow"><b>How mirroring works</b>Each destination becomes an exact copy of this folder. New and changed files are copied. ${
-      trash
-        ? `Files you delete here are moved to <code>.rustash/trash</code> on the destination (kept ${settings.trashRetentionDays} days).`
-        : `Files you delete here are <b style="display:inline">deleted permanently</b> on the destination (Settings → Mirror behaviour).`
-    } If a run would delete more than ${fmt(settings.maxDeleteCount)} files (or ${settings.maxDeletePercent}% of a destination), Rustash asks you once first.</div></div>
+    ${showTree ? selectionCard(d) : ""}
+    ${
+      file
+        ? `<div class="banner info">${icon("sync", 18)}<div class="grow"><b>How a single file is backed up</b>Each destination folder keeps an up-to-date copy of this file. Rustash only adds or updates that one file: other files and folders in the destination folder are never moved or deleted. Several single-file sources can share a destination folder (same file name: the last run wins), but not with a folder source. If the file goes missing here, the run stops and the copy on the destination is left as it is.</div></div>`
+        : `<div class="banner info">${icon("sync", 18)}<div class="grow"><b>How mirroring works</b>Each destination becomes an exact copy of what you back up here. New and changed files are copied. ${
+            trash
+              ? `Files you delete here are moved to <code>.rustash/trash</code> on the destination (kept ${settings.trashRetentionDays} days).`
+              : `Files you delete here are <b style="display:inline">deleted permanently</b> on the destination (Settings → Mirror behaviour).`
+          } If a run would delete more than ${fmt(settings.maxDeleteCount)} files (or ${settings.maxDeletePercent}% of a destination), Rustash asks you once first.</div></div>`
+    }
   </div>`;
+}
+
+/** The "What to back up" card: tri-state tree over the source folder. */
+function selectionCard(d: Draft): string {
+  const depth = treeDepth();
+  const all = [...d.ex.unchecked, ...d.ex.uncheckedFiles];
+  const removed = all.filter((u) => !isKept(d.ex, u)).length;
+  const kept = all.length - removed;
+  const settings = S.snap!.settings;
+  const gone =
+    settings.deletionMode === "trash"
+      ? `<b>moved to the trash on the destination</b> (<code>.rustash/trash</code>, kept ${settings.trashRetentionDays} days)`
+      : `<b>deleted permanently on the destination</b> (Settings → Mirror behaviour)`;
+  const root = triState(d.ex, "");
+  return `<div class="card sel-card">
+    <div class="card-head"><h3>What to back up</h3><span class="muted small" id="sel-summary">${esc(draftSummary(d.ex, treeChildren))}</span>
+      <span class="grow"></span>
+      <button class="link-btn small" data-action="tree-all" ${root === "checked" ? "disabled" : ""}>Select all</button>
+      <button class="link-btn small" data-action="tree-none">Clear</button></div>
+    <div class="tree sel-tree">${treeHTML(d, "")}</div>
+    <div class="sel-foot muted small">
+      <div>${icon("info", 12)} Checked folders are backed up with everything in them, including files added later. Showing ${depth} level${depth === 1 ? "" : "s"}; <button class="link-btn small" data-action="go" data-view="settings">change in Settings</button>.</div>
+      ${removed ? `<div id="sel-remove-note">${icon("alert", 12)} Unchecked items are no longer backed up. Copies already backed up are ${gone} on the next run. If that is more than ${fmt(settings.maxDeleteCount)} files (or ${settings.maxDeletePercent}% of a destination), Rustash asks you once first.</div>` : ""}
+      ${kept ? `<div id="sel-kept-note">${icon("info", 12)} Items marked <i>copies kept</i> were unchecked in an earlier version of Rustash: their copies stay on the destination. Check and uncheck one again to have its copies removed too.</div>` : ""}
+    </div>
+  </div>`;
+}
+
+/** Stable DOM id for a tree item. */
+export function treeItemId(path: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < path.length; i++) h = Math.imul(h ^ path.charCodeAt(i), 0x01000193);
+  return `ti-${(h >>> 0).toString(36)}-${path.length}`;
+}
+
+/** One folder level. `inherited`: the folder is left out by an exclusion rule, so all of it is. */
+function treeHTML(d: Draft, dir: string, inherited = ""): string {
+  const kids = ui.tree.children.get(dir);
+  const level = levelOf(dir) + 1;
+  const pad = `style="padding-left:${8 + (level - 1) * 18 + 22}px"`;
+  const wrap = (inner: string) => (dir ? `<ul role="group">${inner}</ul>` : `<ul role="tree" aria-label="What to back up" aria-describedby="sel-summary">${inner}</ul>`);
+  if (kids === undefined || kids === "loading") return wrap(`<li role="none"><div class="node muted small" ${pad}>Loading…</div></li>`);
+  if (typeof kids === "string") return wrap(`<li role="none"><div class="node small" ${pad}><span style="color:var(--err)">${esc(kids)}</span></div></li>`);
+  if (!kids.length) return dir ? "" : wrap(`<li role="none"><div class="node muted small" ${pad}>This folder is empty.</div></li>`);
+  const focus = treeFocus();
+  const items = kids
+    .map((n, i) => {
+      const path = joinRel(dir, n.name);
+      const auto = inherited || autoExcluded(d.ex, n.name, n.hidden, n.isDir);
+      const st = auto ? "unchecked" : triState(d.ex, path);
+      const open = n.expandable && ui.tree.open.has(path);
+      const aria = st === "mixed" ? "mixed" : String(st === "checked");
+      const label = n.isDir ? (n.depthLimited ? `${n.name}, folder, contents not shown` : `${n.name}, folder`) : n.name;
+      return `<li role="treeitem" id="${treeItemId(path)}" data-tpath="${esc(path)}" data-dir="${n.isDir}" ${n.expandable ? `aria-expanded="${open}"` : ""}
+        aria-checked="${aria}" aria-level="${level}" aria-setsize="${kids.length}" aria-posinset="${i + 1}" aria-label="${esc(label)}"
+        ${auto ? 'aria-disabled="true"' : ""} tabindex="${path === focus ? 0 : -1}" data-open="${open}">
+      <div class="node ${st === "unchecked" ? "off" : ""}" style="padding-left:${8 + (level - 1) * 18}px">
+        <span class="twisty ${n.expandable ? "" : "leaf"}" ${n.expandable ? `data-action="tree-twisty" data-path="${esc(path)}"` : ""} aria-hidden="true">${icon("chevR", 12)}</span>
+        <span class="tcheck ${st}" ${auto ? "" : `data-action="tree-check" data-path="${esc(path)}"`} aria-hidden="true">${st === "checked" ? icon("check", 11) : st === "mixed" ? "<i></i>" : ""}</span>
+        <span class="tname" ${auto ? "" : `data-action="tree-check" data-path="${esc(path)}"`}>${icon(n.isDir ? "folder" : "file", 14)}<span class="nm">${esc(n.name)}</span></span>
+        ${n.isDir ? "" : `<span class="muted small tsize">${bytes(n.size)}</span>`}
+        ${!auto && st === "unchecked" && isKept(d.ex, path) && (d.ex.unchecked.includes(path) || d.ex.uncheckedFiles.includes(path)) ? `<span class="pill plain kept" data-tip="Unchecked in an earlier version of Rustash: copies already on a destination are kept there">copies kept</span>` : ""}
+        ${n.depthLimited ? `<span class="muted small tdeep" data-tip="Raise “Source tree depth” in Settings to choose inside it">contents not shown — raise depth in Settings</span>` : ""}
+        ${auto && !inherited ? `<span class="pill plain auto" data-tip="Left out by ${auto === "hidden" ? "the skip-hidden option" : "an exclusion (Exclusions tab)"}">${esc(auto)}</span>` : ""}
+      </div>
+      ${open ? treeHTML(d, path, auto) : ""}
+    </li>`;
+    })
+    .join("");
+  return wrap(items);
+}
+
+/** The item that takes Tab focus (roving tabindex): the last focused one
+ *  while it is shown, else the first top-level item. */
+export function treeFocus(): string {
+  const f = ui.tree.focus;
+  if (f) {
+    const dir = parentOf(f);
+    let shown = !!treeChildren(dir)?.some((k) => joinRel(dir, k.name) === f);
+    for (let p = dir; shown && p; p = parentOf(p)) if (!ui.tree.open.has(p)) shown = false;
+    if (shown) return f;
+  }
+  return treeChildren("")?.[0]?.name ?? "";
 }
 
 /** Under the cloud folder fields: the full path, or what is wrong with it. */
@@ -186,7 +329,7 @@ function edDests(d: Draft): string {
     const on = d.localOn;
     const body = on
       ? `<div class="stack-sm">
-        <div class="label">Destination folders <span class="muted small" style="font-weight:400">(each one receives a full mirror)</span></div>
+        <div class="label">Destination folders <span class="muted small" style="font-weight:400">(each one receives ${d.kind === "file" ? "a copy of the file; file backups may share a folder" : "a full mirror"})</span></div>
         <div class="list">${
           d.locals.length
             ? d.locals
@@ -199,7 +342,11 @@ function edDests(d: Draft): string {
                       : !inf.exists
                         ? '<span class="muted small">will be created</span>'
                         : inf.hasMarker
-                          ? '<span class="muted small">Rustash backup folder</span>'
+                          ? inf.markerShared
+                            ? '<span class="muted small" data-tip="Single-file backups share this folder; each adds or updates only its own file">shared by file backups</span>'
+                            : '<span class="muted small">Rustash backup folder</span>'
+                          : inf.entries && d.kind === "file"
+                            ? '<span class="muted small" data-tip="A single-file backup adds or updates only its own file here; nothing else is touched">has other items (left alone)</span>'
                           : inf.entries
                             ? '<span class="small" style="color:var(--warn)" data-tip="The first run asks before mirroring into a folder Rustash did not create">not empty</span>'
                             : '<span class="muted small">empty folder</span>';
@@ -290,33 +437,6 @@ function edDests(d: Draft): string {
   </div>`;
 }
 
-function treeHTML(prefix: string, parentOff: boolean): string {
-  const d = ui.draft!;
-  const kids = ui.tree.children.get(prefix);
-  if (kids === undefined || kids === "loading") return `<ul><li><div class="node muted small" style="padding-left:28px">Loading…</div></li></ul>`;
-  if (typeof kids === "string") return `<ul><li><div class="node small" style="padding-left:28px;color:var(--err)">${esc(kids)}</div></li></ul>`;
-  if (!kids.length) return prefix ? "" : `<ul><li><div class="node muted small" style="padding-left:28px">No subfolders.</div></li></ul>`;
-  return `<ul>${kids
-    .map((n) => {
-      const path = prefix ? `${prefix}/${n.name}` : n.name;
-      const auto = autoExcluded(d.ex, n.name, n.hidden);
-      const unchecked = d.ex.unchecked.includes(path);
-      const off = parentOff || unchecked || !!auto;
-      const open = ui.tree.open.has(path);
-      const id = "tree-" + path.replace(/[^a-z0-9]/gi, "_");
-      return `<li data-open="${open}">
-      <div class="node ${off ? "off" : ""}">
-        <button class="twisty ${n.hasChildren ? "" : "leaf"}" data-action="tree-twisty" data-path="${esc(path)}" aria-label="${open ? "Collapse" : "Expand"} ${esc(n.name)}" ${n.hasChildren ? "" : 'tabindex="-1"'}>${icon("chevR", 12)}</button>
-        <input type="checkbox" id="${id}" data-change="tree" data-path="${esc(path)}" ${!off ? "checked" : ""} ${parentOff || auto ? "disabled" : ""}>
-        ${icon("folder", 14)}<label class="nm" for="${id}">${esc(n.name)}</label>
-        ${auto ? `<span class="pill plain auto" data-tip="Excluded by ${auto === "hidden" ? "the skip-hidden option" : "a preset or folder rule"}">${esc(auto)}</span>` : ""}
-      </div>
-      ${open && n.hasChildren ? treeHTML(path, off) : ""}
-    </li>`;
-    })
-    .join("")}</ul>`;
-}
-
 export function previewPanel(): string {
   const d = ui.draft!;
   const p = ui.preview;
@@ -324,6 +444,7 @@ export function previewPanel(): string {
   const head = `<div class="card-head"><h3>${icon("eye", 15)} Preview</h3><span class="muted small">${p.loading ? "scanning…" : r ? "live, from the real folder" : ""}</span>
       <button class="btn sm ghost icon" style="margin-left:auto" data-action="rescan" data-tip="Rescan source" aria-label="Rescan">${icon("refresh", 14)}</button></div>`;
   if (!d.path.trim()) return `<div class="card">${head}<div class="list-empty" style="padding:24px">Choose a source folder to see what will be included.</div></div>`;
+  const unchecked = d.ex.unchecked.length + d.ex.uncheckedFiles.length;
   if (p.error && !r) return `<div class="card">${head}<div class="list-empty" style="padding:24px;color:var(--err)">${esc(p.error)}</div></div>`;
   if (!r) return `<div class="card">${head}<div style="padding:24px"><div class="progress indet"><div></div></div></div></div>`;
   if (r.root_state !== "ok")
@@ -340,6 +461,7 @@ export function previewPanel(): string {
       <div><div class="v" style="color:var(--err)">${fmt(r.excluded)}</div><div class="k">files and folders excluded${r.skipped ? ` · ${fmt(r.skipped)} skipped` : ""}</div></div>
     </div>
     <div class="ratio"><div style="width:${ratio}%"></div></div>
+    ${unchecked ? `<div class="muted small" style="padding:8px 14px 0">${icon("info", 12)} Includes the ${fmt(unchecked)} item${unchecked === 1 ? "" : "s"} unchecked in “What to back up” (General).</div>` : ""}
     <div style="padding:10px 14px 6px"><div class="seg">
       ${(
         [
@@ -367,6 +489,8 @@ export function previewPanel(): string {
 }
 
 function edExcl(d: Draft): string {
+  if (d.kind === "file")
+    return `<div class="card card-pad"><h3>No exclusions for a single file</h3><p class="muted small" style="margin:0">This source backs up just <span class="mono">${esc(d.path.trim() || "the chosen file")}</span>, so there is nothing to leave out. To back up part of a folder, choose the folder with <b>Folder…</b> on the General tab and uncheck what you do not need.</p></div>`;
   const ex = d.ex;
   const hits = new Map((ui.preview.report?.rules ?? []).filter((r) => !r.from_defaults).map((r) => [`${r.field}:${r.text}`, r]));
   const ruleHit = (kind: string, text: string) => {
@@ -427,13 +551,6 @@ function edExcl(d: Draft): string {
             : '<div class="list-empty">No custom rules.</div>'
         }</div>
         ${defaultsNote ? `<p class="muted small" style="margin:8px 0 0">${icon("info", 12)} Global defaults from <code>[defaults.exclude]</code> also apply (${esc([...defaults.patterns, ...defaults.folders, ...defaults.files, ...defaults.extensions.map((e) => "*." + e)].join(", "))}).</p>` : ""}
-      </div>
-
-      <div class="card">
-        <div class="card-head"><h3>Choose subfolders</h3><span class="muted small">Uncheck folders to leave them out</span>
-          <button class="link-btn small" style="margin-left:auto" data-action="tree-all">Select all</button></div>
-        <div class="tree">${d.path.trim() ? treeHTML("", false) : '<div class="list-empty">Choose a source folder first.</div>'}</div>
-        ${ex.unchecked.length ? `<div class="muted small" style="padding:0 14px 12px">${fmt(ex.unchecked.length)} folder${ex.unchecked.length === 1 ? "" : "s"} unchecked</div>` : ""}
       </div>
 
       <div class="card">

@@ -242,13 +242,17 @@ enum ConfigCommand {
     },
     /// Open the config file in $VISUAL / $EDITOR, then validate it.
     Edit,
-    /// Add a source folder.
+    /// Add a source: a folder, or a single file (an existing file is
+    /// detected; use --file for one that does not exist yet).
     AddSource {
         name: String,
         path: PathBuf,
         /// Leave it out of "Run all".
         #[arg(long)]
         exclude_from_run_all: bool,
+        /// Back up just this one file (`kind = "file"`).
+        #[arg(long)]
+        file: bool,
     },
     /// Add a target to a source (local folders in this version).
     AddTarget {
@@ -393,7 +397,8 @@ fn dispatch(cli: Cli) -> ExitCode {
                 name,
                 path,
                 exclude_from_run_all,
-            } => cmds::config_add_source(cfg, &name, &path, exclude_from_run_all),
+                file,
+            } => cmds::config_add_source(cfg, &name, &path, exclude_from_run_all, file),
             ConfigCommand::AddTarget { source, path, kind } => {
                 cmds::config_add_target(cfg, &source, &path, kind.into())
             }

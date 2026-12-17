@@ -30,6 +30,12 @@ pub const STOP_GRACE: Duration = Duration::from_secs(5);
 pub const MAX_RESTARTS: u32 = 3;
 /// The sidecar log is truncated at start when it grows beyond this.
 const MAX_LOG: u64 = 4 * 1024 * 1024;
+/// Network limits handed to rclone. Its defaults (`--timeout 5m`,
+/// `--low-level-retries 10`) let one stuck iCloud request block a run for
+/// close to an hour without a word; these bound it to minutes while staying
+/// generous for slow uploads (`--timeout` is an idle timeout, not a cap on
+/// the transfer). Rustash's own GUI watchdog reports stalls well before.
+pub const NETWORK_FLAGS: [&str; 6] = ["--contimeout", "30s", "--timeout", "3m", "--low-level-retries", "5"];
 
 /// What to start.
 pub struct SidecarOptions {
@@ -55,6 +61,77 @@ fn random_token() -> Zeroizing<String> {
     let mut raw = [0u8; 18];
     getrandom::fill(&mut raw).expect("OS random number generator");
     Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw))
+}
+
+fn open_log_for_stderr(dir: &PrivateDir) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(dir.log_file())
+}
+
+/// Current size of the sidecar log (a mark for [`log_since`]).
+pub fn log_size(dir: &PrivateDir) -> u64 {
+    std::fs::metadata(dir.log_file()).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The last `max` log entries written after `mark` (from [`log_size`]),
+/// oldest first. Multi-line entries (JSON error bodies) are folded onto one
+/// line, routine start-up notices are dropped, long entries are shortened.
+pub fn log_since(dir: &PrivateDir, mark: u64, max: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    /// Read at most this much from the end.
+    const WINDOW: u64 = 64 * 1024;
+    let Ok(mut f) = std::fs::File::open(dir.log_file()) else {
+        return Vec::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    // Truncated (new sidecar) since the mark: read it all.
+    let mark = if mark > len { 0 } else { mark };
+    let start = mark.max(len.saturating_sub(WINDOW));
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    parse_log(&String::from_utf8_lossy(&buf), max)
+}
+
+fn parse_log(text: &str, max: usize) -> Vec<String> {
+    const MAX_CHARS: usize = 240;
+    let is_entry = |l: &str| l.len() > 19 && l.as_bytes()[4] == b'/' && l.as_bytes()[0].is_ascii_digit();
+    let mut entries: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if is_entry(line) {
+            entries.push(t.to_owned());
+        } else if let Some(last) = entries.last_mut() {
+            last.push(' ');
+            last.push_str(t);
+        } else {
+            // A partial entry at the start of the window, or stderr output.
+            entries.push(t.to_owned());
+        }
+    }
+    entries.retain(|e| !e.contains("Serving remote control on"));
+    let skip = entries.len().saturating_sub(max);
+    entries
+        .into_iter()
+        .skip(skip)
+        .map(|e| {
+            if e.chars().count() > MAX_CHARS {
+                format!("{}…", e.chars().take(MAX_CHARS).collect::<String>())
+            } else {
+                e
+            }
+        })
+        .collect()
 }
 
 /// Remove every `RCLONE_*` variable from the child's environment.
@@ -130,13 +207,17 @@ impl Sidecar {
             .arg(o.dir.log_file())
             .args(["--log-level", o.log_level])
             .arg("--ask-password=false")
+            .args(NETWORK_FLAGS)
             // Secrets go through the environment, never argv (§9.4).
             .env("RCLONE_RC_USER", &*user)
             .env("RCLONE_RC_PASS", &*pass)
             .env("RCLONE_CONFIG_PASS", &*o.config_pass)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            // rclone moves its own stderr into `--log-file`, but anything
+            // printed before that (bad flags, a Go panic at start-up) would
+            // be lost: append it to the same log.
+            .stderr(open_log_for_stderr(&o.dir).map_or_else(|_| Stdio::null(), Stdio::from));
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -350,6 +431,13 @@ impl Rcd {
         self.running().map(|_| ())
     }
 
+    /// Call only if a server is already up: never starts or restarts one
+    /// (status watchers must not wake a stopped sidecar). `None` = not running.
+    pub fn peek(&self, method: &str, params: Value) -> Option<Result<Value, RcError>> {
+        let r = self.lock().running.clone()?;
+        Some(r.client().quick(Duration::from_secs(3)).call(method, params))
+    }
+
     /// Whether a server is up (without starting one).
     pub fn is_started(&self) -> bool {
         self.lock().running.is_some()
@@ -414,5 +502,48 @@ impl Rc for Rcd {
 impl Drop for Rcd {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_entries_are_folded_filtered_and_limited() {
+        let log = "2026/12/16 20:08:45 NOTICE: Serving remote control on http://127.0.0.1:39687/\n\
+2026/12/16 20:11:27 ERROR : a: error listing: directory not found\n\
+2026/12/16 20:12:00 ERROR : rc: \"config/create\": error: 401 : {\n  \"code\" : \"-20283\"\n}\n\
+2026/12/16 20:13:00 NOTICE: b: retrying\n";
+        let got = parse_log(log, 2);
+        assert_eq!(
+            got,
+            vec![
+                "2026/12/16 20:12:00 ERROR : rc: \"config/create\": error: 401 : { \"code\" : \"-20283\" }".to_owned(),
+                "2026/12/16 20:13:00 NOTICE: b: retrying".to_owned(),
+            ]
+        );
+        assert!(parse_log(log, 10).iter().all(|e| !e.contains("Serving remote control")));
+        let long = format!("2026/12/16 20:13:00 ERROR : {}", "x".repeat(500));
+        assert!(parse_log(&long, 1)[0].ends_with('…'));
+    }
+
+    #[test]
+    fn log_since_reads_only_new_entries() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = PrivateDir::new(d.path());
+        dir.ensure().unwrap();
+        std::fs::write(dir.log_file(), "2026/12/16 20:00:00 ERROR : old\n").unwrap();
+        let mark = log_size(&dir);
+        assert!(log_since(&dir, mark, 5).is_empty());
+        let mut f = std::fs::OpenOptions::new().append(true).open(dir.log_file()).unwrap();
+        std::io::Write::write_all(&mut f, b"2026/12/16 20:01:00 ERROR : new\n").unwrap();
+        assert_eq!(
+            log_since(&dir, mark, 5),
+            vec!["2026/12/16 20:01:00 ERROR : new".to_owned()]
+        );
+        // A shorter file than the mark (log truncated at sidecar start): all of it.
+        std::fs::write(dir.log_file(), "2026/12/16 20:02:00 NOTICE: x\n").unwrap();
+        assert_eq!(log_since(&dir, 10_000, 5).len(), 1);
     }
 }

@@ -52,7 +52,30 @@ pub struct Settings {
     pub tray: bool,
     /// Desktop app: closing the window keeps Rustash running in the tray.
     pub close_to_tray: bool,
+    /// Desktop app: how many levels below a source folder its "What to back
+    /// up" tree shows (1–8). Read it through [`Settings::tree_depth`], which
+    /// clamps hand-edited values into range.
+    pub source_tree_depth: u8,
     pub safety: Safety,
+}
+
+/// Smallest and largest [`Settings::source_tree_depth`].
+pub const TREE_DEPTH_MIN: u8 = 1;
+pub const TREE_DEPTH_MAX: u8 = 8;
+/// Default [`Settings::source_tree_depth`].
+pub const TREE_DEPTH_DEFAULT: u8 = 2;
+
+/// Clamp a requested tree depth into `TREE_DEPTH_MIN..=TREE_DEPTH_MAX`.
+pub fn clamp_tree_depth(depth: i64) -> u8 {
+    depth.clamp(TREE_DEPTH_MIN.into(), TREE_DEPTH_MAX.into()) as u8
+}
+
+impl Settings {
+    /// The source tree depth, clamped into range (a hand-edited `0` or `99`
+    /// does not make the config unloadable; it is treated as 1 or 8).
+    pub fn tree_depth(&self) -> u8 {
+        clamp_tree_depth(self.source_tree_depth.into())
+    }
 }
 
 impl Default for Settings {
@@ -66,6 +89,7 @@ impl Default for Settings {
             notifications: true,
             tray: true,
             close_to_tray: false,
+            source_tree_depth: TREE_DEPTH_DEFAULT,
             safety: Safety::default(),
         }
     }
@@ -250,6 +274,46 @@ impl<'de> Deserialize<'de> for CaseMode {
     }
 }
 
+/// `[sources.deselected]`: items unchecked in the "What to back up" tree.
+///
+/// Paths are relative to the source folder, `/`-separated, always anchored
+/// at the source root (a leading `/` is accepted and ignored) and literal (no
+/// glob syntax). `folders` covers the folder and everything in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Deselected {
+    pub folders: Vec<String>,
+    pub files: Vec<String>,
+}
+
+impl Deselected {
+    pub fn is_empty(&self) -> bool {
+        self.folders
+            .iter()
+            .chain(&self.files)
+            .all(|p| p.trim().trim_matches('/').is_empty())
+    }
+}
+
+/// What a source's `path` points at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceMode {
+    /// A folder: its contents are mirrored, minus the exclusion rules
+    /// (and minus the items unchecked in the GUI's tree, `deselected`).
+    #[default]
+    Folder,
+    /// A single file: each target keeps a copy of just that file; nothing
+    /// else in the target folder is touched (see `engine::file_source_scope`).
+    File,
+}
+
+impl SourceMode {
+    fn is_folder(&self) -> bool {
+        *self == Self::Folder
+    }
+}
+
 /// `[[sources]]`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -257,13 +321,23 @@ pub struct Source {
     /// Stable generated id (short ULID), so renames keep history.
     pub id: String,
     pub name: String,
-    /// Absolute path of the folder to back up.
+    /// Absolute path of the folder (or, with `kind = "file"`, the file) to back up.
     pub path: PathBuf,
+    /// `"folder"` (the default, and what every config written before file
+    /// sources existed means) or `"file"`. Omitted from the file for folders.
+    #[serde(default, skip_serializing_if = "SourceMode::is_folder")]
+    pub kind: SourceMode,
     /// D9: the only per-source on/off concept. Single-source runs ignore it.
     #[serde(default = "default_true")]
     pub include_in_run_all: bool,
     #[serde(default)]
     pub exclude: Exclude,
+    /// Items unchecked in the GUI's "What to back up" tree. Unlike the
+    /// exclusion rules in `exclude` (whose matches are kept at a target),
+    /// copies of these already at a target are moved to its trash on the
+    /// next run, through the deletion-limit confirmation. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Deselected::is_empty")]
+    pub deselected: Deselected,
     #[serde(default)]
     pub targets: Vec<Target>,
     /// Reserved for a per-source deletion-limit override (§5.4). Accepted so
@@ -274,6 +348,38 @@ pub struct Source {
 
 fn default_true() -> bool {
     true
+}
+
+impl Source {
+    /// A single-file source.
+    pub fn is_file(&self) -> bool {
+        self.kind == SourceMode::File
+    }
+
+    /// The folder that is scanned and copied from: the source folder itself,
+    /// or the folder holding a file source (entries are relative to it).
+    pub fn scan_root(&self) -> &Path {
+        match self.kind {
+            SourceMode::Folder => &self.path,
+            SourceMode::File => self.path.parent().unwrap_or(&self.path),
+        }
+    }
+
+    /// The source exists here with the expected type (folder or file).
+    pub fn present(&self) -> bool {
+        match self.kind {
+            SourceMode::Folder => self.path.is_dir(),
+            SourceMode::File => self.path.is_file(),
+        }
+    }
+
+    /// "folder" or "file", for messages.
+    pub fn noun(&self) -> &'static str {
+        match self.kind {
+            SourceMode::Folder => "folder",
+            SourceMode::File => "file",
+        }
+    }
 }
 
 /// `[[sources.targets]]`
@@ -330,6 +436,11 @@ pub enum ConfigIssue {
         source: String,
         target: String,
     },
+    /// `kind = "file"` with a path that names no file (e.g. `/`).
+    NotAFilePath {
+        source: String,
+        path: String,
+    },
 }
 
 impl fmt::Display for ConfigIssue {
@@ -364,6 +475,9 @@ impl fmt::Display for ConfigIssue {
             }
             Self::SourceInsideTarget { source, target } => {
                 write!(f, "source {source:?}: the source folder lies inside target {target:?}")
+            }
+            Self::NotAFilePath { source, path } => {
+                write!(f, "source {source:?}: {path:?} does not name a file (kind = \"file\")")
             }
         }
     }
@@ -473,6 +587,12 @@ impl Config {
             }
             if src.targets.is_empty() {
                 issues.push(ConfigIssue::NoTargets { source: label.clone() });
+            }
+            if src.is_file() && src.path.file_name().is_none() {
+                issues.push(ConfigIssue::NotAFilePath {
+                    source: label.clone(),
+                    path: src.path.display().to_string(),
+                });
             }
 
             let mut cloud_seen = HashSet::new();
@@ -626,6 +746,98 @@ mod tests {
         assert!(c.validate().is_empty());
     }
 
+    /// Configs written before file sources and the tree-depth setting existed
+    /// load unchanged: folder sources, depth 2, and saving adds no new keys.
+    #[test]
+    fn configs_without_selection_data_load_as_before() {
+        let old = "version = 1\n[settings]\ntheme = \"dark\"\n\n[[sources]]\nid = \"s1\"\nname = \"Docs\"\npath = \"/home/a/Docs\"\n\n[sources.exclude]\nfolders = [\"/Archive/Old\"]\n\n[[sources.targets]]\nid = \"t1\"\nkind = \"local\"\npath = \"/mnt/b/Docs\"\n";
+        let c = parse_str(old).unwrap();
+        assert_eq!(c.settings.source_tree_depth, TREE_DEPTH_DEFAULT);
+        assert_eq!(c.settings.tree_depth(), 2);
+        let s = &c.sources[0];
+        assert_eq!(s.kind, SourceMode::Folder);
+        assert!(!s.is_file());
+        assert_eq!(s.scan_root(), Path::new("/home/a/Docs"));
+        let text = toml::to_string(&c).unwrap();
+        assert!(
+            !text.contains("kind = \"folder\""),
+            "folder is the implicit default:\n{text}"
+        );
+        assert_eq!(parse_str(&text).unwrap(), c);
+        // The old tree's anchored entry stays an exclusion rule (kept at the
+        // target); nothing is moved into `deselected`, and no table appears.
+        assert_eq!(s.exclude.folders, ["/Archive/Old"]);
+        assert!(s.deselected.is_empty());
+        assert!(!text.contains("deselected"), "{text}");
+        // Same for the sample from the plan.
+        let c = parse_str(PLAN_SAMPLE).unwrap();
+        assert!(c.sources.iter().all(|s| s.kind == SourceMode::Folder));
+        assert!(c.sources.iter().all(|s| s.deselected.is_empty()));
+    }
+
+    #[test]
+    fn deselected_items_parse_and_roundtrip() {
+        let c = parse_str(
+            "version = 1\n[[sources]]\nid = \"s1\"\nname = \"Docs\"\npath = \"/home/a/Docs\"\n[sources.deselected]\nfolders = [\"Archive/Old\"]\nfiles = [\"/Work/draft.txt\"]\n[[sources.targets]]\nid = \"t1\"\nkind = \"local\"\npath = \"/mnt/b/Docs\"\n",
+        )
+        .unwrap();
+        let d = &c.sources[0].deselected;
+        assert_eq!(d.folders, ["Archive/Old"]);
+        assert_eq!(d.files, ["/Work/draft.txt"]);
+        let text = toml::to_string(&c).unwrap();
+        assert_eq!(parse_str(&text).unwrap(), c);
+        // Unknown keys are refused, as everywhere else.
+        assert!(
+            parse_str(
+                "version = 1\n[[sources]]\nid = \"a\"\nname = \"a\"\npath = \"/a\"\n[sources.deselected]\nglobs = []\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn file_sources_parse_and_scan_from_their_folder() {
+        let c = parse_str(
+            "version = 1\n[[sources]]\nid = \"s1\"\nname = \"Report\"\npath = \"/home/a/report.pdf\"\nkind = \"file\"\n[[sources.targets]]\nid = \"t1\"\nkind = \"local\"\npath = \"/mnt/b/Report\"\n",
+        )
+        .unwrap();
+        let s = &c.sources[0];
+        assert!(s.is_file());
+        assert_eq!(s.scan_root(), Path::new("/home/a"));
+        assert_eq!(s.noun(), "file");
+        #[cfg(unix)]
+        assert_eq!(c.validate(), vec![]);
+        let text = toml::to_string(&c).unwrap();
+        assert!(text.contains("kind = \"file\""), "{text}");
+        assert!(
+            parse_str("version = 1\n[[sources]]\nid = \"a\"\nname = \"a\"\npath = \"/a\"\nkind = \"disk\"\n").is_err()
+        );
+
+        let mut c = c;
+        c.sources[0].path = PathBuf::from("/");
+        assert!(
+            c.validate()
+                .iter()
+                .any(|i| matches!(i, ConfigIssue::NotAFilePath { .. }))
+        );
+    }
+
+    #[test]
+    fn tree_depth_is_clamped() {
+        assert_eq!(clamp_tree_depth(0), 1);
+        assert_eq!(clamp_tree_depth(-5), 1);
+        assert_eq!(clamp_tree_depth(1), 1);
+        assert_eq!(clamp_tree_depth(5), 5);
+        assert_eq!(clamp_tree_depth(8), 8);
+        assert_eq!(clamp_tree_depth(9), 8);
+        assert_eq!(clamp_tree_depth(i64::MAX), 8);
+        for (raw, want) in [(0, 1), (3, 3), (200, 8)] {
+            let c = parse_str(&format!("version = 1\n[settings]\nsource_tree_depth = {raw}\n")).unwrap();
+            assert_eq!(c.settings.tree_depth(), want);
+            assert!(c.validate().is_empty(), "out-of-range depth is clamped, not an error");
+        }
+    }
+
     #[test]
     fn unknown_keys_are_rejected_with_location() {
         let err = parse_str("version = 1\n[settings]\nthme = \"dark\"\n").unwrap_err();
@@ -662,8 +874,10 @@ mod tests {
             id: id.into(),
             name: id.into(),
             path,
+            kind: SourceMode::Folder,
             include_in_run_all: true,
             exclude: Exclude::default(),
+            deselected: Deselected::default(),
             targets,
             safety: None,
         }

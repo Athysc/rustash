@@ -570,3 +570,87 @@ fn concurrent_uploads_create_each_folder_once() {
         assert_eq!(w.folder_count(root, "Rustash/Docs/new/deep"), 1, "{kind:?}");
     }
 }
+
+/// File sources share one cloud folder (shared marker read and written
+/// through the provider); a folder source is refused there; an old
+/// single-owner marker of a file source is still read and upgraded on join.
+#[test]
+fn file_sources_share_a_cloud_folder() {
+    for kind in KINDS {
+        let mut fx = Fx::new();
+        fx.sign_in(rustash_backends::cloud::provider_of(kind).unwrap());
+        fx.write("a/report.pdf", b"r1");
+        fx.write("b/budget.xlsx", b"b1");
+        fx.write("tree/x.txt", b"x");
+        let mut text = String::from("version = 1\n");
+        for (id, name, path, k) in [
+            ("src_r", "Report", "a/report.pdf", "file"),
+            ("src_b", "Budget", "b/budget.xlsx", "file"),
+            ("src_t", "Tree", "tree", "folder"),
+        ] {
+            text.push_str(&format!(
+                "[[sources]]\nid = \"{id}\"\nname = \"{name}\"\npath = '{}'\nkind = \"{k}\"\n\
+                 [[sources.targets]]\nid = \"t_{id}\"\nkind = \"{}\"\npath = \"Rustash/Docs\"\n",
+                fx.src.join(path).display(),
+                kind.as_str()
+            ));
+        }
+        let cfg = config::parse_str(&text).unwrap();
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+        let named = |name: &str| {
+            let mut c = cfg.clone();
+            for s in &mut c.sources {
+                s.include_in_run_all = s.name == name;
+            }
+            c
+        };
+        let backend = open_with(&cfg.sources[0].targets[0], Some(&fx.cloud)).unwrap();
+        let files = |fx: &Fx| -> Vec<String> {
+            fx.remote(kind)
+                .into_iter()
+                .map(|(p, _)| p)
+                .filter(|p| p != ".rustash-job")
+                .collect()
+        };
+
+        // An old-format marker written by the Report file source.
+        backend.create_root().unwrap();
+        backend
+            .write_marker("job = \"src_r/t_src_r\"\nsource_name = \"Report\"\ncreated = \"2026-12-01T10:00:00Z\"\n")
+            .unwrap();
+        let r = fx.run(&named("Report"));
+        assert_eq!(job(&r).status, JobStatus::Ok, "{kind:?}: {r:?}");
+        assert!(
+            backend.read_marker().unwrap().unwrap().contains("src_r/t_src_r"),
+            "{kind:?}"
+        );
+        let r = fx.run(&named("Budget"));
+        assert_eq!(job(&r).status, JobStatus::Ok, "{kind:?}: {r:?}");
+        assert!(
+            backend.read_marker().unwrap().unwrap().contains("shared = \"files\""),
+            "{kind:?}: joined, marker upgraded"
+        );
+        assert_eq!(files(&fx), ["budget.xlsx", "report.pdf"], "{kind:?}");
+
+        // Repeated runs: each updates only its own file.
+        fx.write("b/budget.xlsx", b"b2 changed");
+        let r = fx.run(&named("Budget"));
+        assert_eq!((job(&r).updated, job(&r).trashed), (1, 0), "{kind:?}: {r:?}");
+        let r = fx.run(&named("Report"));
+        assert_eq!(
+            (job(&r).copied, job(&r).updated, job(&r).trashed),
+            (0, 0, 0),
+            "{kind:?}: {r:?}"
+        );
+        assert_eq!(files(&fx), ["budget.xlsx", "report.pdf"], "{kind:?}");
+
+        // The folder source is refused, nothing changes.
+        let r = fx.run(&named("Tree"));
+        assert_eq!(job(&r).status, JobStatus::Failed, "{kind:?}: {r:?}");
+        assert!(
+            job(&r).message.as_deref().unwrap().contains("single-file backups"),
+            "{kind:?}"
+        );
+        assert_eq!(files(&fx), ["budget.xlsx", "report.pdf"], "{kind:?}");
+    }
+}

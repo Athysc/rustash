@@ -1,11 +1,103 @@
 // Run view, dry-run preview and the single deletion-limit dialog, all fed by
 // real engine events (mockup: viewActivity, openDryRun, openLimitConfirm).
-import { ago, bytes, dur, esc, fmt, hm, ts } from "../../lib/format";
+import { ago, bytes, dur, esc, fmt, hm, plural, ts } from "../../lib/format";
 import { icon } from "../../ui/icons";
 import { DEST, S, describeTrip, live, type JobView, type RunView } from "../state";
 import { destIcon, jobProgress, JOB_STATUS, pill, runPill } from "./common";
 import { runAllButtons } from "./dashboard";
 import { historyTable } from "./history";
+
+/** Seconds without any run event before the status bar says so (src-tauri `STALL_AFTER`). */
+export const STALL_SECS = 30;
+
+/** Destination name for plain text: "iCloud Drive", or the local folder path. */
+function destName(j: JobView): string {
+  return j.kind === "local" ? j.location || "the local folder" : DEST[j.kind].label;
+}
+
+/** What a job is doing right now, in one plain sentence (no HTML). */
+export function jobActivity(j: JobView): string {
+  const where = j.kind === "local" ? j.location : j.location || DEST[j.kind].label;
+  if (j.trashing) return `Moving deleted files to the trash folder on ${destName(j)}…`;
+  switch (j.phase) {
+    case "connecting":
+      return j.kind === "local" ? `Checking ${where}…` : `Connecting to ${destName(j)} (checking the sign-in)…`;
+    case "listing":
+      return j.kind === "icloud" ? `Reading what is already in ${where} (large iCloud folders can take minutes)…` : `Reading what is already in ${where}…`;
+    case "preparing":
+      return `Preparing ${where}…`;
+    case "folders": {
+      const total = j.phaseCount ?? 0;
+      const slow = j.kind === "icloud" ? " · iCloud takes about 10 s per folder" : "";
+      return `Creating folders on ${destName(j)}: ${fmt(j.foldersDone)} of ${fmt(total)}${slow}`;
+    }
+    default:
+      break;
+  }
+  if (j.stats || j.filesTotal) {
+    const verb = j.kind === "local" ? "Copying to" : "Uploading to";
+    const speed = j.speed > 0 ? `, ${bytes(j.speed)}/s` : "";
+    return `${verb} ${destName(j)}: ${fmt(j.filesDone)}/${fmt(j.filesTotal)} files${speed}`;
+  }
+  return `Working on ${destName(j)}…`;
+}
+
+/** The run view's status bar: what is happening right now, in plain text.
+ *  `tone` colours it ("" normal, "warn" waiting/stalled, "err", "ok"). */
+export function statusLine(r: RunView, now = Date.now()): { text: string; tone: "" | "warn" | "err" | "ok"; title: string } {
+  if (r.error) return { text: `Could not start: ${r.error}`, tone: "err", title: "" };
+  const jobs = [...r.jobs.values()];
+  if (r.finished) {
+    const rep = r.report;
+    if (!rep) return { text: "Finished.", tone: "", title: "" };
+    const bad = rep.targets.filter((t) => ["failed", "unavailable", "sign_in_needed", "partial"].includes(t.status));
+    const took = `in ${dur(r.finished - r.started)}`;
+    if (rep.cancelled) return { text: `Cancelled after ${dur(r.finished - r.started)}. Files already copied are kept.`, tone: "warn", title: "" };
+    if (bad.length) {
+      const first = bad[0]!;
+      const name = first.kind === "local" ? first.location : DEST[first.kind].label;
+      return { text: `Finished ${took} with problems · ${name}: ${first.message ?? JOB_STATUS[first.status]?.[1] ?? first.status}`, tone: "err", title: first.message ?? "" };
+    }
+    return { text: `Finished ${took} · ${plural(rep.targets.length, "destination")} done.`, tone: "ok", title: "" };
+  }
+  const confirming = !!r.confirm && r.answered === null;
+  if (confirming && !r.dry) return { text: "Waiting for you to confirm deletions…", tone: "warn", title: "" };
+
+  const active = r.activeJob !== null ? r.jobs.get(r.activeJob) : undefined;
+  const scanning = r.sources.find((s) => s.scanning);
+  let text: string;
+  if (r.cancelling) text = "Stopping after the files in flight…";
+  else if (active && !active.done && !active.skipped) text = jobActivity(active);
+  else if (active?.done && !jobs.some((j) => !j.done && !j.skipped && j.stats)) text = "Finishing…";
+  else if (scanning) text = `Scanning ${scanning.name}… ${plural(scanning.scanFiles, "file")}`;
+  else if (r.sources.some((s) => s.scanned)) text = "Planning…";
+  else text = "Starting…";
+
+  // Destinations run one after another: say who is waiting for whom.
+  if (active && !active.done && !r.cancelling) {
+    const queued = jobs.filter((j) => j.job > active.job && !j.done && !j.skipped && j.stats);
+    if (queued.length) text += ` · next: ${[...new Set(queued.map(destName))].join(", ")}`;
+  }
+
+  const idle = Math.floor((now - r.lastEvent) / 1000);
+  if (r.stall || idle >= STALL_SECS) {
+    const who = active && !active.done ? destName(active) : "the run";
+    const detail = r.stall?.detail ?? [];
+    const head = `Waiting for ${who} — no progress for ${dur(idle * 1000)}`;
+    return {
+      text: `${head} · ${text}${detail.length ? ` · ${detail[detail.length - 1]}` : ""}`,
+      tone: "warn",
+      title: [head, text, ...detail].join("\n"),
+    };
+  }
+  return { text, tone: "", title: "" };
+}
+
+function statusBar(r: RunView): string {
+  const st = statusLine(r);
+  const ic = st.tone === "err" ? "alert" : st.tone === "warn" ? "alert" : st.tone === "ok" ? "check" : "activity";
+  return `<div class="run-status ${st.tone}" role="status" aria-live="polite"${st.title ? ` title="${esc(st.title)}"` : ""}>${icon(ic, 13)}<span class="ellipsis">${esc(st.text)}</span></div>`;
+}
 
 export function jobsOf(r: RunView, source: string): JobView[] {
   return [...r.jobs.values()].filter((j) => j.source === source).sort((a, b) => a.job - b.job);
@@ -49,6 +141,8 @@ function phaseText(r: RunView, source: string): string {
   if (src.scanning) return `${icon("search", 12)} Scanning ${esc(src.path)}… ${fmt(src.scanFiles)} files`;
   const jobs = jobsOf(r, source);
   if (r.confirm && r.answered === null && !r.finished && jobs.some((j) => j.tripped)) return `${icon("alert", 12)} Waiting for you to confirm deletions…`;
+  const busy = jobs.find((j) => !j.done && !j.skipped && (j.phase || j.trashing));
+  if (busy) return `${icon(busy.phase === "connecting" || busy.phase === "listing" ? "search" : "folder", 12)} ${esc(jobActivity(busy))}`;
   const cur = jobs.find((j) => !j.done && j.current);
   if (cur) return `${icon("file", 12)} ${esc(cur.current)}`;
   if (jobs.length && jobs.every((j) => j.done || j.skipped)) {
@@ -199,6 +293,7 @@ export function viewActivity(): string {
         : ""
     }
     ${extHtml}
+    ${statusBar(r)}
   </div>`;
 }
 

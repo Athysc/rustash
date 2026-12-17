@@ -9,7 +9,9 @@
 //!
 //! What lies at the target but not in the filtered source is trashed, except:
 //! paths excluded by the source's rules are left alone (§5.1), and paths the
-//! scanner could not read are protected. A folder whose whole content goes
+//! scanner could not read are protected. Items unchecked in the GUI's "What
+//! to back up" tree (`[sources.deselected]`) are not "left alone": the user
+//! asked for them to go, so they are trashed like deleted source files. A folder whose whole content goes
 //! is trashed as one move.
 
 use crate::backend::{EntryKind, RemoteEntry};
@@ -63,6 +65,11 @@ pub enum Op {
         is_dir: bool,
         files: u64,
         bytes: u64,
+        /// Unchecked in the "What to back up" tree: it still exists in the
+        /// source on purpose (so the executor does not treat that as "it
+        /// appeared in the source during the run").
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unchecked: bool,
     },
 }
 
@@ -344,6 +351,7 @@ pub fn plan(
     let protected_keys: Vec<String> = protected.iter().map(|p| key(p)).collect();
     let mut kept: Vec<&str> = Vec::new();
     let mut candidates: Vec<usize> = Vec::new();
+    let mut unchecked: HashSet<usize> = HashSet::new();
     for (i, t) in target.iter().enumerate() {
         if matched[i] {
             kept.push(&t.rel);
@@ -360,16 +368,22 @@ pub fn plan(
         // Judge exclusion by the path after renames: on a case-insensitive
         // target a renamed parent can stop (or start) matching a
         // case-sensitive pattern, and the next run would see that spelling.
-        if matcher
-            .check_with_parents(&current_path(&t.rel), t.kind == EntryKind::Dir)
-            .is_some()
-        {
-            if t.kind != EntryKind::Dir {
-                out.stats.excluded_at_target += 1;
-                out.excluded_at_target.push(t.rel.clone());
+        // Items unchecked in the "What to back up" tree are the exception:
+        // the user asked for them to go, so they are trash candidates like a
+        // file deleted from the source (and count toward the deletion limit).
+        match matcher.check_with_parents(&current_path(&t.rel), t.kind == EntryKind::Dir) {
+            Some(reason) if matcher.is_deselection(&reason) => {
+                unchecked.insert(i);
             }
-            kept.push(&t.rel);
-            continue;
+            Some(_) => {
+                if t.kind != EntryKind::Dir {
+                    out.stats.excluded_at_target += 1;
+                    out.excluded_at_target.push(t.rel.clone());
+                }
+                kept.push(&t.rel);
+                continue;
+            }
+            None => {}
         }
         candidates.push(i);
     }
@@ -415,6 +429,7 @@ pub fn plan(
             is_dir: t.kind == EntryKind::Dir,
             files,
             bytes,
+            unchecked: unchecked.contains(&i),
         });
     }
 
@@ -612,13 +627,15 @@ mod tests {
                     path: "gone".into(),
                     is_dir: true,
                     files: 2,
-                    bytes: 12
+                    bytes: 12,
+                    unchecked: false
                 },
                 Op::Trash {
                     path: "mixed/old.txt".into(),
                     is_dir: false,
                     files: 1,
-                    bytes: 2
+                    bytes: 2,
+                    unchecked: false
                 },
             ]
         );
@@ -626,6 +643,68 @@ mod tests {
         assert_eq!(pl.stats.target_files, 5);
         assert_eq!(pl.stats.excluded_at_target, 1);
         assert_eq!(pl.excluded_at_target, ["mixed/app.log"]);
+    }
+
+    #[test]
+    fn tree_unchecks_are_trashed_but_rule_matches_are_kept() {
+        // Source: keep/ stays; old/ and keep/draft.txt were unchecked in the
+        // tree; *.log is an Exclusions-tab rule; /legacy is an anchored rule
+        // written by the old "Choose subfolders" tree (kept, as before).
+        let source = [d("keep"), f("keep/a.txt", 1, 0)];
+        let target = [
+            td("keep"),
+            tf("keep/a.txt", 1, 0),
+            tf("keep/draft.txt", 4, 0),
+            tf("keep/app.log", 3, 0),
+            td("old"),
+            tf("old/x", 5, 0),
+            tf("old/y.log", 6, 0),
+            td("legacy"),
+            tf("legacy/z", 7, 0),
+        ];
+        let base = Exclude {
+            case_insensitive: Some(CaseMode::Sensitive),
+            exclude_junk: Some(false),
+            ..Exclude::default()
+        };
+        let m = ExcludeMatcher::with_deselected(
+            &base,
+            &Exclude {
+                patterns: vec!["*.log".into()],
+                folders: vec!["/legacy".into()],
+                ..Exclude::default()
+            },
+            &crate::config::Deselected {
+                folders: vec!["old".into()],
+                files: vec!["/keep/draft.txt".into()],
+            },
+        )
+        .unwrap();
+        let pl = plan(&source, &[], &target, &m, &opts(false), &mut |_, _| None);
+        assert_eq!(
+            pl.ops,
+            [
+                Op::Trash {
+                    path: "keep/draft.txt".into(),
+                    is_dir: false,
+                    files: 1,
+                    bytes: 4,
+                    unchecked: true
+                },
+                // The whole unchecked folder goes, including a file that an
+                // exclusion rule also matches.
+                Op::Trash {
+                    path: "old".into(),
+                    is_dir: true,
+                    files: 2,
+                    bytes: 11,
+                    unchecked: true
+                },
+            ]
+        );
+        assert_eq!(pl.stats.trash_files, 3);
+        assert_eq!(pl.stats.excluded_at_target, 2);
+        assert_eq!(pl.excluded_at_target, ["keep/app.log", "legacy/z"]);
     }
 
     #[test]
@@ -682,7 +761,8 @@ mod tests {
                     path: "docs/old".into(),
                     is_dir: false,
                     files: 1,
-                    bytes: 1
+                    bytes: 1,
+                    unchecked: false
                 },
             ]
         );

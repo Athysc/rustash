@@ -20,7 +20,7 @@ use crate::cancel::Cancel;
 use crate::config::DeletionMode;
 use crate::names;
 use crate::plan::{Op, Plan};
-use crate::report::{Event, Issue, RunUi};
+use crate::report::{Event, Issue, JobPhase, RunUi};
 use crate::scan::system_time_ns;
 use crate::trash;
 use std::collections::HashSet;
@@ -293,6 +293,15 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
     }
 
     if !deferred_dirs.is_empty() && r.fatal.is_none() {
+        // Minutes on iCloud for a first run of a large tree: say so.
+        ui.event(&Event::JobPhase {
+            job: ctx.job,
+            source: ctx.source_name.to_owned(),
+            kind: b.kind(),
+            location: b.location(),
+            phase: JobPhase::Folders,
+            count: Some(deferred_dirs.len() as u64),
+        });
         mkdir_levels(&deferred_dirs, ctx, workers_for, &mut r, &mut blocked);
     }
 
@@ -427,7 +436,10 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
             s.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(Op::Trash { path, files, .. }) = trash_ops.get(i).copied() else {
+                    let Some(Op::Trash {
+                        path, files, unchecked, ..
+                    }) = trash_ops.get(i).copied()
+                    else {
                         break;
                     };
                     let lock = || shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -439,7 +451,8 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
                         break;
                     }
                     // Re-check: the source may have gained this path during a long run.
-                    if std::fs::symlink_metadata(names::to_native(ctx.source_root, path)).is_ok() {
+                    // (Items unchecked in the tree are in the source on purpose.)
+                    if !*unchecked && std::fs::symlink_metadata(names::to_native(ctx.source_root, path)).is_ok() {
                         let mut g = lock();
                         g.skipped += 1;
                         g.issue(
@@ -513,11 +526,17 @@ fn mkdir_levels(
                         if ctx.cancel.is_cancelled() {
                             break;
                         }
-                        if let Err(e) = ctx.backend.mkdir_all(d) {
-                            failed
+                        match ctx.backend.mkdir_all(d) {
+                            Ok(()) => ctx.ui.event(&Event::FileDone {
+                                job: ctx.job,
+                                action: "mkdir",
+                                path: (*d).to_owned(),
+                                bytes: 0,
+                            }),
+                            Err(e) => failed
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
-                                .push(((*d).to_owned(), e));
+                                .push(((*d).to_owned(), e)),
                         }
                     }
                 });

@@ -187,8 +187,8 @@ pub async fn preview_draft(state: State<'_, AppState>, input: SourceInput) -> GR
 }
 
 #[tauri::command]
-pub async fn list_dirs(root: String, rel: String) -> GResult<Vec<DirEntryDto>> {
-    blocking(move || service::list_dirs(&root, &rel)).await
+pub async fn list_entries(root: String, rel: String, depth: i64) -> GResult<Vec<TreeEntryDto>> {
+    blocking(move || service::list_entries(&root, &rel, depth)).await
 }
 
 #[tauri::command]
@@ -217,6 +217,36 @@ pub async fn pick_folder(app: AppHandle, title: String, start: Option<String>) -
         d = d.set_directory(s);
     }
     d.pick_folder(move |p| {
+        let _ = tx.send(p);
+    });
+    blocking(move || {
+        let p = rx.recv().map_err(|e| GuiError(e.to_string()))?;
+        Ok(p.and_then(|p| p.into_path().ok()).map(|p| p.display().to_string()))
+    })
+    .await
+}
+
+/// Native file dialog: a single file to back up (a file source).
+#[tauri::command]
+pub async fn pick_file(app: AppHandle, title: String, start: Option<String>) -> GResult<Option<String>> {
+    // Debug builds only: answer from a file instead of opening the dialog
+    // (GUI harness). First line = the picked file.
+    #[cfg(debug_assertions)]
+    if let Some(file) = std::env::var_os("RUSTASH_TEST_PICK_FILE") {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        return Ok(text
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut d = app.dialog().file().set_title(title);
+    if let Some(s) = start.filter(|s| Path::new(s).is_dir()) {
+        d = d.set_directory(s);
+    }
+    d.pick_file(move |p| {
         let _ = tx.send(p);
     });
     blocking(move || {

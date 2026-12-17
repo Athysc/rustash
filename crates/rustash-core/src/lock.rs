@@ -103,6 +103,30 @@ impl LockDir {
         }
     }
 
+    /// Lock a destination folder (by its backend location) while a run checks
+    /// and writes its `.rustash-job` marker, so two runs on this machine never
+    /// interleave their check and write. Waits up to `wait` for another run
+    /// holding it; `Held` after that.
+    pub fn lock_marker(&self, location: &str, holder: &str, wait: std::time::Duration) -> std::io::Result<TryLock> {
+        // FNV-1a: stable across builds (the CLI and the GUI may differ).
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in location.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let name = format!("marker-{h:016x}");
+        let until = std::time::Instant::now() + wait;
+        loop {
+            match self.try_lock_file(&name, holder)? {
+                TryLock::Held(h) if std::time::Instant::now() < until => {
+                    drop(h);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                r => return Ok(r),
+            }
+        }
+    }
+
     /// Lock held for the whole duration of a run.
     pub fn lock_run(&self, run_id: i64) -> std::io::Result<TryLock> {
         let name = format!("run-{run_id}");
@@ -160,5 +184,35 @@ mod tests {
         drop(g);
         assert!(!l.run_is_alive(7));
         assert!(!d.path().join("run-7.lock").exists(), "run lock files are removed");
+    }
+    #[test]
+    fn marker_lock_waits_for_the_holder() {
+        use std::time::Duration;
+        let d = tempfile::tempdir().unwrap();
+        let l = LockDir::new(d.path());
+        let g = match l.lock_marker("/dest", "run 1", Duration::ZERO).unwrap() {
+            TryLock::Acquired(g) => g,
+            TryLock::Held(_) => panic!("fresh lock should be free"),
+        };
+        // Another folder is independent; the same folder waits, then gives up.
+        assert!(matches!(
+            l.lock_marker("/other", "run 2", Duration::ZERO).unwrap(),
+            TryLock::Acquired(_)
+        ));
+        assert!(matches!(
+            l.lock_marker("/dest", "run 2", Duration::from_millis(120)).unwrap(),
+            TryLock::Held(Some(h)) if h == "run 1"
+        ));
+        // Released while waiting: acquired.
+        let l2 = l.clone();
+        let t = std::thread::spawn(move || {
+            matches!(
+                l2.lock_marker("/dest", "run 3", Duration::from_secs(10)).unwrap(),
+                TryLock::Acquired(_)
+            )
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        drop(g);
+        assert!(t.join().unwrap());
     }
 }

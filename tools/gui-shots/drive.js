@@ -50,6 +50,7 @@
     await sleep(300);
     type("#f-name", name);
     if (opts.exclude === false) click("#f-enabled");
+    if (opts.tree) await opts.tree();
     if (opts.shot) await mark(opts.shot + "-general");
     click("#tab-dests");
     type("#local-input", dest);
@@ -82,6 +83,26 @@
 
       await addSource("Documents", ENV.docs, ENV.backup + "/Documents", {
         shot: "04-editor",
+        tree: async () => {
+          // "What to back up": expand a folder in the real tree, uncheck one
+          // subfolder (pointer) and one file (keyboard: focus + Space).
+          await waitFor(() => document.querySelector('[data-action="tree-twisty"][data-path="Archive"]'), "tree");
+          click('[data-action="tree-twisty"][data-path="Archive"]');
+          await waitFor(() => document.querySelector('[data-action="tree-check"][data-path="Archive/Old Scans"]'), "subtree");
+          click('[data-action="tree-check"][data-path="Archive/Old Scans"]');
+          await sleep(300);
+          const fin = $('[role="treeitem"][data-tpath="Finance"]');
+          fin.focus();
+          fin.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+          await waitFor(() => document.querySelector('[role="treeitem"][data-tpath="Finance/2026 Taxes.pdf"]'), "finance");
+          const pdf = $('[role="treeitem"][data-tpath="Finance/2026 Taxes.pdf"]');
+          pdf.focus();
+          pdf.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+          await sleep(300);
+          const st = (p) => $(`[role="treeitem"][data-tpath="${p}"]`).getAttribute("aria-checked");
+          if (st("Archive") !== "mixed" || st("Archive/Old Scans") !== "false" || st("Finance/2026 Taxes.pdf") !== "false" || st("Notes") !== "true")
+            throw new Error("tree states: " + ["Archive", "Archive/Old Scans", "Finance/2026 Taxes.pdf", "Notes"].map(st).join(","));
+        },
         excl: async () => {
           type("#ext-input", "log");
           enter("#ext-input");
@@ -89,14 +110,6 @@
           click('[data-action="rule-kind"][data-v="glob"]');
           type("#rule-input", "**/*.bak");
           enter("#rule-input");
-          await sleep(200);
-          // Expand a folder in the real tree and uncheck one.
-          await waitFor(() => document.querySelector('[data-action="tree-twisty"][data-path="Archive"]'), "tree");
-          click('[data-action="tree-twisty"][data-path="Archive"]');
-          await waitFor(() => document.querySelector('[data-change="tree"][data-path="Archive/Old Scans"]'), "subtree");
-          const cb = $('[data-change="tree"][data-path="Archive/Old Scans"]');
-          cb.checked = false;
-          cb.dispatchEvent(new Event("change", { bubbles: true }));
           await sleep(600);
           await waitFor(() => R.ui.preview.report && !R.ui.preview.loading, "preview 2");
           await mark("06-editor-exclusions", 1800);

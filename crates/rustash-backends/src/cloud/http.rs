@@ -240,6 +240,10 @@ impl Api {
         }
     }
 
+    fn provider_label(&self) -> &'static str {
+        if self.google { "Google Drive" } else { "OneDrive" }
+    }
+
     pub fn tokens(&self) -> &TokenSource {
         &self.tokens
     }
@@ -317,7 +321,14 @@ impl Api {
                         return Err(BackendError::Unavailable(format!("network error: {e}")));
                     }
                     tracing::debug!("network error, retrying (attempt {attempt}): {e}");
-                    sleep_cancellable(self.retry.backoff(attempt), cancel)?;
+                    let wait = self.retry.backoff(attempt);
+                    rustash_core::activity::note(format!(
+                        "{}: network error ({e}); retry {attempt} of {} in {} s",
+                        self.provider_label(),
+                        self.retry.attempts - 1,
+                        wait.as_secs().max(1)
+                    ));
+                    sleep_cancellable(wait, cancel)?;
                 }
                 Ok(r) if r.status == 401 && c.auth => {
                     if refreshed {
@@ -338,6 +349,12 @@ impl Api {
                         .map(|d| d.min(Duration::from_secs(300)))
                         .unwrap_or_else(|| self.retry.backoff(attempt));
                     tracing::debug!("HTTP {} from the provider, waiting {:?}", r.status, wait);
+                    rustash_core::activity::note(format!(
+                        "{} is throttling requests (HTTP {}); waiting {} s before retrying",
+                        self.provider_label(),
+                        r.status,
+                        wait.as_secs().max(1)
+                    ));
                     sleep_cancellable(wait, cancel)?;
                 }
                 Ok(r) => return Ok(r),

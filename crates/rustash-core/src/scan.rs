@@ -11,7 +11,7 @@
 //! "could not read" must not turn into "deleted from the backup".
 
 use crate::cancel::Cancel;
-use crate::config::SymlinkPolicy;
+use crate::config::{Source, SymlinkPolicy};
 use crate::exclude::{ExcludeMatcher, GitignoreStack, Reason, is_hidden};
 use crate::names;
 use std::collections::HashSet;
@@ -178,15 +178,8 @@ struct Walker<'a> {
     out: ScanResult,
 }
 
-/// Scan a source folder. Returns `Err(())` only when cancelled.
-pub fn scan(
-    root: &Path,
-    matcher: &ExcludeMatcher,
-    opts: ScanOptions,
-    cancel: &Cancel,
-    progress: &mut dyn FnMut(u64, u64),
-) -> Result<ScanResult, Cancelled> {
-    let mut out = ScanResult {
+fn empty_result(root: &Path) -> ScanResult {
+    ScanResult {
         root: root.to_path_buf(),
         root_state: RootState::Ok,
         entries: Vec::new(),
@@ -196,7 +189,74 @@ pub fn scan(
         protected: Vec::new(),
         files: 0,
         bytes: 0,
+    }
+}
+
+/// Scan a configured source: a folder walk, or for a file source
+/// (`kind = "file"`) just that file, relative to its folder
+/// ([`Source::scan_root`]). A missing file is [`RootState::Missing`] and a
+/// folder where a file was expected is [`RootState::NotADirectory`], so the
+/// engine's missing-source guard stops the run instead of mirroring nothing.
+pub fn scan_source(
+    src: &Source,
+    matcher: &ExcludeMatcher,
+    opts: ScanOptions,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<ScanResult, Cancelled> {
+    if !src.is_file() {
+        return scan(&src.path, matcher, opts, cancel, progress);
+    }
+    let mut out = empty_result(src.scan_root());
+    match std::fs::metadata(&src.path) {
+        Ok(m) if m.is_dir() => {
+            out.root_state = RootState::NotADirectory;
+            return Ok(out);
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            out.root_state = RootState::Missing;
+            return Ok(out);
+        }
+        Err(_) => {
+            out.root_state = RootState::Unreadable;
+            return Ok(out);
+        }
+    }
+    let Some(name) = src.path.file_name() else {
+        out.root_state = RootState::NotADirectory;
+        return Ok(out);
     };
+    let mut w = Walker {
+        matcher,
+        opts,
+        cancel,
+        progress,
+        gitignore: GitignoreStack::default(),
+        followed: HashSet::new(),
+        out,
+    };
+    match name.to_str() {
+        Some(name) => w.visit(&src.path, name.to_owned(), name)?,
+        None => w.skip(
+            name.to_string_lossy().into_owned(),
+            SkipKind::NonUtf8Name,
+            "file name is not valid UTF-8".into(),
+            false,
+        ),
+    }
+    Ok(w.out)
+}
+
+/// Scan a source folder. Returns `Err(())` only when cancelled.
+pub fn scan(
+    root: &Path,
+    matcher: &ExcludeMatcher,
+    opts: ScanOptions,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<ScanResult, Cancelled> {
+    let mut out = empty_result(root);
     match std::fs::metadata(root) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => {

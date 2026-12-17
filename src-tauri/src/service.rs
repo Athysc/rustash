@@ -162,8 +162,11 @@ pub fn snapshot(ctx: &Ctx) -> Snapshot {
             id: s.id.clone(),
             name: s.name.clone(),
             path: s.path.display().to_string(),
+            kind: s.kind,
             include_in_run_all: s.include_in_run_all,
             exclude: ExcludeDto::from(&s.exclude),
+            deselected: s.deselected.clone(),
+            selection: selection_summary(s),
             targets: s.targets.iter().map(TargetDto::from).collect(),
             stats: stats.iter().find(|x| x.source_id == s.id).cloned(),
             last_jobs: last.iter().filter(|j| j.source_id == s.id).cloned().collect(),
@@ -232,6 +235,7 @@ const SETTING_KEYS: &[(&str, &str)] = &[
     ("notifications", "settings.notifications"),
     ("tray", "settings.tray"),
     ("closeToTray", "settings.close_to_tray"),
+    ("sourceTreeDepth", "settings.source_tree_depth"),
 ];
 
 /// Change one setting. `value` is a JSON string, number or bool.
@@ -247,6 +251,10 @@ pub fn set_setting(ctx: &Ctx, key: &str, value: &serde_json::Value) -> GResult<(
                 return Err(GuiError(format!("invalid value {s:?}")));
             }
             format!("\"{s}\"")
+        }
+        // Clamped here too, so a stale or hand-crafted request cannot store 0 or 99.
+        serde_json::Value::Number(n) if key == "sourceTreeDepth" && (n.is_u64() || n.is_i64()) => {
+            config::clamp_tree_depth(n.as_i64().unwrap_or(i64::MAX)).to_string()
         }
         serde_json::Value::Number(n) if n.is_u64() => n.to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
@@ -297,8 +305,20 @@ pub fn save_source(ctx: &Ctx, input: &SourceInput) -> GResult<String> {
         return Err(GuiError("Select at least one destination".into()));
     }
     let src = input.to_source(existing)?;
+    if src.is_file() && src.path.is_dir() {
+        return Err(GuiError(format!(
+            "{} is a folder; choose it with Folder… instead",
+            src.path.display()
+        )));
+    }
+    if !src.is_file() && src.path.is_file() {
+        return Err(GuiError(format!(
+            "{} is a file; choose it with File… instead",
+            src.path.display()
+        )));
+    }
     // Compile the rules now, so a typo is reported in the editor, not at run time.
-    exclude::ExcludeMatcher::new(&cfg.defaults.exclude, &src.exclude).map_err(|e| GuiError(e.to_string()))?;
+    exclude::ExcludeMatcher::for_source(&cfg.defaults.exclude, &src).map_err(|e| GuiError(e.to_string()))?;
     let mut doc = ctx.doc()?;
     let id = doc.put_source(&src)?;
     ctx.save(&doc)?;
@@ -372,7 +392,7 @@ pub fn preview_draft(ctx: &Ctx, input: &SourceInput, cancel: &Cancel) -> GResult
         empty_config()
     };
     if input.path.trim().is_empty() || !Path::new(input.path.trim()).is_absolute() {
-        return Err(GuiError("Choose a source folder first".into()));
+        return Err(GuiError("Choose a source folder or file first".into()));
     }
     let mut src = input.to_source(None)?;
     src.targets.clear();
@@ -396,34 +416,122 @@ pub fn preview_draft(ctx: &Ctx, input: &SourceInput, cancel: &Cancel) -> GResult
     Ok(report)
 }
 
-/// Subfolders of `root/rel` for the exclusion tree (symlinks are not followed).
-pub fn list_dirs(root: &str, rel: &str) -> GResult<Vec<DirEntryDto>> {
+/// Items listed per folder in the "What to back up" tree.
+pub const TREE_LIST_CAP: usize = 5000;
+
+/// Folders and files directly inside `root/rel`, for the editor's "What to
+/// back up" tree. One level per call, so the tree loads lazily and a huge
+/// source stays responsive. `depth` (clamped to 1–8, see
+/// [`config::clamp_tree_depth`]) is how many levels below `root` the tree
+/// shows: folders above it are `expandable`, folders at it are
+/// `depth_limited` (one item for the folder and all it holds), and listing
+/// below it is refused. Symlinks are not followed (listed as items). Rustash's
+/// own `.rustash` folder and `.rustash-job` marker are left out, as the
+/// scanner leaves them out.
+pub fn list_entries(root: &str, rel: &str, depth: i64) -> GResult<Vec<TreeEntryDto>> {
+    let depth = usize::from(config::clamp_tree_depth(depth));
     let mut dir = PathBuf::from(root);
+    let mut level = 0;
     for part in rel.split('/').filter(|p| !p.is_empty()) {
-        if part == ".." {
+        if part == ".." || part == "." {
             return Err(GuiError("invalid folder".into()));
         }
         dir.push(part);
+        level += 1;
     }
+    if level >= depth {
+        return Err(GuiError(format!(
+            "this folder is deeper than the tree depth ({depth}); raise it in Settings"
+        )));
+    }
+    let child_level = level + 1;
     let mut out = Vec::new();
-    for e in std::fs::read_dir(&dir)?.flatten().take(5000) {
-        let Ok(ft) = e.file_type() else { continue };
-        if !ft.is_dir() {
+    for e in std::fs::read_dir(&dir)?.flatten().take(TREE_LIST_CAP) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if level == 0 && (name == rustash_core::backend::INTERNAL_DIR || name == rustash_core::backend::MARKER_FILE) {
             continue;
         }
-        let name = e.file_name().to_string_lossy().into_owned();
-        let hidden = e.metadata().map(|m| exclude::is_hidden(&name, &m)).unwrap_or(false);
-        let has_children = std::fs::read_dir(e.path())
-            .map(|rd| rd.flatten().take(2000).any(|c| c.file_type().is_ok_and(|t| t.is_dir())))
-            .unwrap_or(false);
-        out.push(DirEntryDto {
+        let Ok(ft) = e.file_type() else { continue };
+        let meta = e.metadata().ok();
+        let hidden = meta.as_ref().is_some_and(|m| exclude::is_hidden(&name, m));
+        let is_dir = ft.is_dir();
+        let non_empty = is_dir && std::fs::read_dir(e.path()).is_ok_and(|mut rd| rd.next().is_some());
+        out.push(TreeEntryDto {
             name,
+            is_dir,
             hidden,
-            has_children,
+            size: if ft.is_file() { meta.map_or(0, |m| m.len()) } else { 0 },
+            expandable: non_empty && child_level < depth,
+            depth_limited: non_empty && child_level >= depth,
         });
     }
-    out.sort_by_key(|d| d.name.to_lowercase());
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Ok(out)
+}
+
+/// The items unchecked in a folder source's tree, as relative paths:
+/// `[sources.deselected]` (trashed at the destination), plus anchored,
+/// literal `exclude.folders` / `exclude.files` entries (`/Archive/Old`) that
+/// the tree stored before `deselected` existed (kept at the destination).
+/// Same rule as `fromSource` in `ui/src/app/exclusions.ts`.
+pub fn unchecked_items(s: &config::Source) -> Vec<String> {
+    let e = &s.exclude;
+    let legacy = e
+        .folders
+        .iter()
+        .chain(&e.files)
+        .map(|s| s.trim().replace('\\', "/"))
+        .filter(|s| s.starts_with('/') && !s.contains(['*', '?', '[', ']', '!']));
+    let tree = s
+        .deselected
+        .folders
+        .iter()
+        .chain(&s.deselected.files)
+        .map(|s| s.trim().replace('\\', "/"));
+    let mut out: Vec<String> = Vec::new();
+    for p in tree.chain(legacy) {
+        let p = p.trim_matches('/').to_owned();
+        if !p.is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Dashboard summary of what a source backs up.
+pub fn selection_summary(s: &config::Source) -> SelectionDto {
+    if s.is_file() {
+        return SelectionDto::default();
+    }
+    let unchecked = unchecked_items(s);
+    if unchecked.is_empty() {
+        return SelectionDto::default();
+    }
+    let fold = |n: &str| if cfg!(windows) { n.to_lowercase() } else { n.to_owned() };
+    let top: std::collections::HashSet<String> =
+        unchecked.iter().filter(|u| !u.contains('/')).map(|u| fold(u)).collect();
+    let mut out = SelectionDto {
+        unchecked: unchecked.len() as u32,
+        nested: unchecked.iter().any(|u| u.contains('/')),
+        ..Default::default()
+    };
+    if let Ok(rd) = std::fs::read_dir(&s.path) {
+        let names: Vec<String> = rd
+            .flatten()
+            .take(TREE_LIST_CAP)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != rustash_core::backend::INTERNAL_DIR && n != rustash_core::backend::MARKER_FILE)
+            .collect();
+        let off = names.iter().filter(|n| top.contains(&fold(n))).count();
+        out.top_total = Some(names.len() as u32);
+        out.top_selected = Some((names.len() - off) as u32);
+    }
+    out
 }
 
 /// What is at a path the user typed or picked.
@@ -431,11 +539,24 @@ pub fn path_info(path: &str) -> PathInfo {
     let p = Path::new(path.trim());
     let meta = std::fs::metadata(p).ok();
     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+    let marker_path = p.join(rustash_core::backend::MARKER_FILE);
+    let has_marker = is_dir && marker_path.is_file();
+    let marker = has_marker
+        .then(|| std::fs::read_to_string(&marker_path).ok())
+        .flatten()
+        .map(|m| rustash_core::marker::parse(&m));
     PathInfo {
         exists: meta.is_some(),
         is_dir,
         absolute: p.is_absolute(),
-        has_marker: is_dir && p.join(".rustash-job").is_file(),
+        has_marker,
+        marker_shared: marker == Some(rustash_core::marker::Marker::SharedFiles),
+        marker_source: match marker {
+            Some(rustash_core::marker::Marker::Job(j)) => {
+                Some(j.split_once('/').map_or(j.as_str(), |(s, _)| s).to_owned())
+            }
+            _ => None,
+        },
         entries: if is_dir {
             std::fs::read_dir(p).map(|r| r.take(1000).count() as u64).unwrap_or(0)
         } else {
@@ -469,7 +590,7 @@ pub fn inspect_import(ctx: &Ctx, file: &Path) -> GResult<ImportSummary> {
             .map(|s| ImportSource {
                 name: s.name.clone(),
                 path: s.path.display().to_string(),
-                path_exists: s.path.is_dir(),
+                path_exists: s.present(),
                 targets: s
                     .targets
                     .iter()
@@ -550,8 +671,10 @@ pub mod tests {
             id: String::new(),
             name: name.into(),
             path: src.display().to_string(),
+            kind: Default::default(),
             include_in_run_all: true,
             exclude: ExcludeDto::default(),
+            deselected: Default::default(),
             targets: vec![TargetDto {
                 id: String::new(),
                 kind: TargetKind::Local,
@@ -713,8 +836,10 @@ pub mod tests {
             id: v.id.clone(),
             name: "Renamed".into(),
             path: v.path.clone(),
+            kind: v.kind,
             include_in_run_all: true,
             exclude: v.exclude.clone(),
+            deselected: v.deselected.clone(),
             targets: v.targets.clone(),
         };
         save_source(&c, &input).unwrap();
@@ -803,19 +928,189 @@ pub mod tests {
         assert!(excluded.iter().any(|e| e.path == "node_modules"));
         assert!(r.rules.iter().all(|r| r.hits > 0));
 
-        let dirs = list_dirs(&src.display().to_string(), "").unwrap();
-        let names: Vec<_> = dirs.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, [".hidden", "keep", "node_modules"]);
-        assert!(dirs[0].hidden && dirs[1].has_children && !dirs[0].has_children);
-        assert_eq!(list_dirs(&src.display().to_string(), "keep").unwrap()[0].name, "inner");
-        assert!(list_dirs(&src.display().to_string(), "../..").is_err());
+        let root = src.display().to_string();
+        let items = list_entries(&root, "", 2).unwrap();
+        let names: Vec<_> = items.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [".hidden", "keep", "node_modules", "b.iso"],
+            "folders first, then files"
+        );
+        assert!(
+            items[0].hidden && items[0].is_dir && !items[0].expandable,
+            "empty folder"
+        );
+        assert!(items[1].expandable && !items[1].depth_limited);
+        assert!(!items[3].is_dir && items[3].size == 2 && !items[3].expandable);
+        // Level 2 is the limit at depth 2: `keep/inner` is shown, not expandable.
+        let keep = list_entries(&root, "keep", 2).unwrap();
+        let names: Vec<_> = keep.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["inner", "a.txt"]);
+        assert!(!keep[0].expandable, "inner is empty");
+        assert!(list_entries(&root, "keep/inner", 2).is_err(), "below the depth limit");
+        assert!(list_entries(&root, "../..", 8).is_err());
+        assert!(list_entries(&root, "missing", 8).is_err());
 
         let i = path_info(&src.display().to_string());
         assert!(i.exists && i.is_dir && i.absolute && !i.has_marker && i.entries == 4);
         assert!(!path_info("relative").absolute);
+        assert!(i.marker_source.is_none() && !i.marker_shared);
+        // Markers: an old/folder job marker names its source; the shared one says so.
+        let m = d.path().join("marked");
+        std::fs::create_dir_all(&m).unwrap();
+        std::fs::write(m.join(".rustash-job"), "job = \"src_7/tgt_1\"\n").unwrap();
+        let i = path_info(&m.display().to_string());
+        assert!(i.has_marker && !i.marker_shared && i.marker_source.as_deref() == Some("src_7"));
+        std::fs::write(m.join(".rustash-job"), "shared = \"files\"\n").unwrap();
+        let i = path_info(&m.display().to_string());
+        assert!(i.has_marker && i.marker_shared && i.marker_source.is_none());
         let mut no_path = input.clone();
         no_path.path = String::new();
         assert!(preview_draft(&c, &no_path, &Cancel::new()).is_err());
+    }
+
+    #[test]
+    fn tree_depth_limits_and_clamps() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        std::fs::create_dir_all(src.join("a/b/c")).unwrap();
+        std::fs::write(src.join("a/b/c/deep.txt"), "x").unwrap();
+        std::fs::create_dir_all(src.join(".rustash")).unwrap();
+        std::fs::write(src.join(".rustash-job"), "m").unwrap();
+        let root = src.display().to_string();
+        // Depth 1: only the top level; `a` is one item for everything in it.
+        let top = list_entries(&root, "", 1).unwrap();
+        assert_eq!(top.len(), 1, "Rustash's own folder and marker are hidden: {top:?}");
+        assert!(top[0].depth_limited && !top[0].expandable);
+        assert!(list_entries(&root, "a", 1).is_err());
+        // 0 and negative clamp to 1; 99 clamps to 8.
+        assert!(list_entries(&root, "", 0).unwrap()[0].depth_limited);
+        assert!(list_entries(&root, "", -3).unwrap()[0].depth_limited);
+        assert!(list_entries(&root, "a/b", 99).unwrap()[0].expandable);
+        // Depth 3: `a/b/c` is at the limit.
+        assert!(list_entries(&root, "a/b", 3).unwrap()[0].depth_limited);
+        assert!(list_entries(&root, "a/b/c", 3).is_err());
+        assert!(list_entries(&root, "a/b/c", 4).unwrap()[0].name == "deep.txt");
+    }
+
+    #[test]
+    fn file_sources_selection_summary_and_depth_setting() {
+        let d = tempfile::tempdir().unwrap();
+        let c = ctx(d.path());
+        init_config(
+            &c,
+            ProvidersDto {
+                icloud: false,
+                gdrive: false,
+                onedrive: false,
+            },
+        )
+        .unwrap();
+        let src = d.path().join("docs");
+        std::fs::create_dir_all(src.join("Archive/Old")).unwrap();
+        std::fs::create_dir_all(src.join("Work")).unwrap();
+        std::fs::write(src.join("notes.txt"), "n").unwrap();
+        std::fs::write(src.join("todo.md"), "t").unwrap();
+        let file = src.join("notes.txt");
+
+        // A file source: kind is stored, its exclusion rules are dropped.
+        let mut input = local_source("Notes", &file, &d.path().join("dst-notes"));
+        input.kind = config::SourceMode::File;
+        input.exclude.patterns = vec!["*.txt".into()];
+        let id = save_source(&c, &input).unwrap();
+        let snap = snapshot(&c);
+        let v = snap.sources.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(v.kind, config::SourceMode::File);
+        assert!(v.exclude.patterns.is_empty());
+        assert_eq!(v.selection, SelectionDto::default());
+        // A preview of a file source shows just the file, despite `*.txt` in defaults or rules.
+        let r = preview_draft(&c, &input, &Cancel::new()).unwrap();
+        assert_eq!(r.included_files, 1);
+        assert_eq!(r.entries[0].path, "notes.txt");
+        // The kind must match what is on disk.
+        let mut wrong = local_source("Wrong", &src, &d.path().join("dst-w"));
+        wrong.kind = config::SourceMode::File;
+        assert!(save_source(&c, &wrong).unwrap_err().0.contains("is a folder"));
+        let mut wrong = local_source("Wrong", &file, &d.path().join("dst-w"));
+        wrong.kind = config::SourceMode::Folder;
+        assert!(save_source(&c, &wrong).unwrap_err().0.contains("is a file"));
+
+        // A folder source with items unchecked in the tree.
+        let mut input = local_source("Docs", &src, &d.path().join("dst-docs"));
+        let whole = save_source(&c, &input).unwrap();
+        input.id = whole.clone();
+        assert_eq!(
+            snapshot(&c).sources.iter().find(|s| s.id == whole).unwrap().selection,
+            SelectionDto::default(),
+            "whole folder: nothing unchecked, no folder listing"
+        );
+        input.exclude.folders = vec!["/Work".into(), "/Archive/Old".into(), "node_modules".into()];
+        input.exclude.files = vec!["/todo.md".into()];
+        save_source(&c, &input).unwrap();
+        let sel = snapshot(&c)
+            .sources
+            .iter()
+            .find(|s| s.id == whole)
+            .unwrap()
+            .selection
+            .clone();
+        assert_eq!(
+            sel,
+            SelectionDto {
+                unchecked: 3,
+                top_total: Some(4),
+                top_selected: Some(2),
+                nested: true
+            }
+        );
+
+        // Tree unchecks saved in `deselected` (trashed at destinations) count
+        // the same way, merged with the old anchored entries (kept).
+        input.exclude.folders = vec!["/Work".into(), "node_modules".into()];
+        input.exclude.files = vec![];
+        input.deselected = config::Deselected {
+            folders: vec!["/Archive/Old/".into(), "Archive/Old".into(), "  ".into()],
+            files: vec!["todo.md".into()],
+        };
+        save_source(&c, &input).unwrap();
+        let v = snapshot(&c).sources.into_iter().find(|s| s.id == whole).unwrap();
+        assert_eq!(
+            v.deselected,
+            config::Deselected {
+                folders: vec!["Archive/Old".into()],
+                files: vec!["todo.md".into()],
+            },
+            "normalised and de-duplicated"
+        );
+        assert_eq!(v.exclude.folders, ["/Work", "node_modules"]);
+        assert_eq!(v.selection.unchecked, 3);
+        assert_eq!(v.selection.top_selected, Some(2));
+        let text = std::fs::read_to_string(&c.config_path).unwrap();
+        assert!(text.contains("[sources.deselected]"), "{text}");
+        // Cleared again: the table disappears from the file.
+        input.deselected = Default::default();
+        save_source(&c, &input).unwrap();
+        assert!(!std::fs::read_to_string(&c.config_path).unwrap().contains("deselected"));
+        // A file source never stores tree unchecks.
+        let mut f = local_source("Notes2", &file, &d.path().join("dst-n2"));
+        f.kind = config::SourceMode::File;
+        f.deselected.files = vec!["x".into()];
+        let fid = save_source(&c, &f).unwrap();
+        assert!(
+            snapshot(&c)
+                .sources
+                .iter()
+                .find(|s| s.id == fid)
+                .unwrap()
+                .deselected
+                .is_empty()
+        );
+
+        // Settings → Source tree depth: clamped into 1–8.
+        for (v, want) in [(5, 5), (0, 1), (42, 8)] {
+            set_setting(&c, "sourceTreeDepth", &serde_json::json!(v)).unwrap();
+            assert_eq!(snapshot(&c).settings.source_tree_depth, want);
+        }
     }
 
     #[test]

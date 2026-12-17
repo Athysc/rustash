@@ -222,6 +222,16 @@ impl ConfigDocument {
 
     /// Append a source; returns its new id.
     pub fn add_source(&mut self, name: &str, path: &Path) -> Result<String, EditError> {
+        self.add_source_of_kind(name, path, config::SourceMode::Folder)
+    }
+
+    /// Append a folder or single-file source; returns its new id.
+    pub fn add_source_of_kind(
+        &mut self,
+        name: &str,
+        path: &Path,
+        kind: config::SourceMode,
+    ) -> Result<String, EditError> {
         let path = path
             .to_str()
             .ok_or_else(|| EditError::Other("path is not valid UTF-8".into()))?;
@@ -230,6 +240,9 @@ impl ConfigDocument {
         t["id"] = value(id.as_str());
         t["name"] = value(name);
         t["path"] = value(path);
+        if kind == config::SourceMode::File {
+            t["kind"] = value("file");
+        }
         t["include_in_run_all"] = value(true);
         self.sources_mut().push(t);
         Ok(id)
@@ -297,11 +310,25 @@ impl ConfigDocument {
         };
         set_keep_decor(&mut table["name"], src.name.as_str().into());
         set_keep_decor(&mut table["path"], path.as_str().into());
+        // `kind` is written only for file sources: a folder source keeps the
+        // exact shape configs had before file sources existed.
+        if src.is_file() {
+            set_keep_decor(&mut table["kind"], "file".into());
+        } else {
+            table.remove("kind");
+        }
         set_keep_decor(&mut table["include_in_run_all"], src.include_in_run_all.into());
         if exclude.is_empty() {
             table.remove("exclude");
         } else {
             table.insert("exclude", Item::Table(exclude));
+        }
+        // Tree unchecks: only written when there are some, so configs without
+        // them keep their exact shape. A file source has none.
+        if src.is_file() || src.deselected.is_empty() {
+            table.remove("deselected");
+        } else {
+            table.insert("deselected", Item::Table(serialize_table(&src.deselected)?));
         }
         table.insert("targets", Item::ArrayOfTables(targets));
         Ok(src.id)
@@ -373,6 +400,19 @@ impl ConfigDocument {
                 ) =>
             {
                 set_keep_decor(&mut self.doc["settings"][*k], v);
+            }
+            ["settings", "source_tree_depth"] => {
+                let n = v
+                    .as_integer()
+                    .filter(|n| (config::TREE_DEPTH_MIN.into()..=config::TREE_DEPTH_MAX.into()).contains(n))
+                    .ok_or_else(|| {
+                        EditError::Other(format!(
+                            "source_tree_depth must be a whole number from {} to {}",
+                            config::TREE_DEPTH_MIN,
+                            config::TREE_DEPTH_MAX
+                        ))
+                    })?;
+                set_keep_decor(&mut self.doc["settings"]["source_tree_depth"], n.into());
             }
             ["settings", "safety", k]
                 if matches!(
@@ -568,6 +608,7 @@ mod tests {
             id: String::new(),
             name: "Docs".into(),
             path: std::env::temp_dir().join("rustash-put-src"),
+            kind: config::SourceMode::Folder,
             include_in_run_all: true,
             exclude: config::Exclude {
                 folders: vec!["node_modules".into()],
@@ -576,6 +617,7 @@ mod tests {
                 exclude_hidden: Some(true),
                 ..Default::default()
             },
+            deselected: Default::default(),
             targets: vec![config::Target {
                 id: String::new(),
                 kind: TargetKind::Local,
@@ -670,6 +712,38 @@ mod tests {
         d.remove_source(&sid).unwrap();
         assert!(d.to_config().unwrap().sources.is_empty());
         assert!(matches!(d.remove_source("Docs"), Err(EditError::NoSuchSource(_))));
+    }
+
+    #[test]
+    fn file_sources_and_tree_depth_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("report.pdf");
+        let mut d = ConfigDocument::starter();
+        d.add_source_of_kind("Report", &file, config::SourceMode::File).unwrap();
+        d.add_target("Report", TargetKind::Local, dir.path().join("dst").to_str().unwrap())
+            .unwrap();
+        let c = d.to_config().unwrap();
+        assert!(c.sources[0].is_file());
+        assert!(d.text().contains("kind = \"file\""));
+
+        // put_source switches kind both ways; a folder source has no `kind` key.
+        let mut s = c.sources[0].clone();
+        s.kind = config::SourceMode::Folder;
+        s.path = dir.path().join("docs");
+        d.put_source(&s).unwrap();
+        assert!(!d.text().contains("kind = \"file\""), "{}", d.text());
+        assert!(!d.to_config().unwrap().sources[0].is_file());
+        s.kind = config::SourceMode::File;
+        s.path = file;
+        d.put_source(&s).unwrap();
+        assert!(d.to_config().unwrap().sources[0].is_file());
+
+        d.set_key("settings.source_tree_depth", "5").unwrap();
+        assert_eq!(d.to_config().unwrap().settings.source_tree_depth, 5);
+        for bad in ["0", "9", "\"deep\"", "2.5"] {
+            assert!(d.set_key("settings.source_tree_depth", bad).is_err(), "{bad}");
+        }
+        assert_eq!(d.to_config().unwrap().settings.source_tree_depth, 5);
     }
 
     #[test]

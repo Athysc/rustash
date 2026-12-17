@@ -9,9 +9,9 @@ import type {
   AccountsView,
   AppInfo,
   CloudKind,
-  DirEntry,
   JobReport,
   JobStatus,
+  JobPhase,
   Kind,
   PathInfo,
   PlanStats,
@@ -21,8 +21,10 @@ import type {
   RunRow,
   RunSelection,
   Snapshot,
+  SourceMode,
   SourceView,
   TargetDto,
+  TreeEntry,
   TripReason,
   TrippedJob,
   EventRow,
@@ -51,6 +53,8 @@ export interface Draft {
   id: string;
   name: string;
   path: string;
+  /** Folder (with the "What to back up" tree) or a single file. */
+  kind: SourceMode;
   include: boolean;
   /** Local destination folders (existing ids kept). */
   locals: TargetDto[];
@@ -79,6 +83,12 @@ export interface JobView {
   filesDone: number;
   bytesDone: number;
   current: string | null;
+  /** Latest slow step (connecting, listing, preparing, folders) and its size. */
+  phase: JobPhase | null;
+  phaseCount: number | null;
+  foldersDone: number;
+  /** Trash moves running (`trash_started`). */
+  trashing: boolean;
   samples: { copy: string[]; update: string[]; trash: string[] } | null;
   speed: number;
   lastSample: { t: number; b: number } | null;
@@ -110,6 +120,12 @@ export interface RunView {
   report: RunReport | null;
   error: string | null;
   warnings: { source: string; path: string | null; message: string }[];
+  /** When the latest run event arrived (`Date.now()`); the status bar counts silence from it. */
+  lastEvent: number;
+  /** Job worked on most recently. */
+  activeJob: number | null;
+  /** The backend's latest stall report (cleared by any other event). */
+  stall: { job: number | null; detail: string[] } | null;
   /** Start a dry run of these sources once this run ends ("Review in dry run"). */
   thenDry: RunSelection | null;
 }
@@ -136,7 +152,8 @@ export const ui = {
   etab: "general" as "general" | "dests" | "excl",
   pvFilter: "all" as "all" | "inc" | "exc",
   ruleKind: "path" as "path" | "glob",
-  tree: { open: new Set<string>(), children: new Map<string, DirEntry[] | "loading" | string>() },
+  /** "What to back up": open folders, loaded levels (or "loading" / an error), focused item. */
+  tree: { open: new Set<string>(), children: new Map<string, TreeEntry[] | "loading" | string>(), focus: "" },
   preview: { loading: false, report: null as PreviewReport | null, error: null as string | null, seq: 0 },
   hist: { q: "", status: "all", src: "all", open: new Set<number>() },
   auto: { shell: "bash", target: "all", dry: false, quiet: false, output: "human", noProgress: false, verbose: false, yes: false } as AutoOpts,

@@ -7,6 +7,7 @@ import { EXIT_CODES, SCRIPT_NAME, SHELLS, oneLiner, snippet } from "../snippets"
 import { CLOUD, DEST, S, account, included, provOn, sources, ui } from "../state";
 import { destIcon, pill } from "./common";
 import { providerRows } from "./dashboard";
+import { clampDepth } from "../selection";
 
 const keyringName = (): string => (S.info?.platform === "windows" ? "Windows Credential Manager" : S.accounts?.vault.keyringName || "the system keyring");
 
@@ -252,6 +253,8 @@ export function viewSettings(): string {
         <label class="switch"><input type="checkbox" data-change="setting-compare" ${st.compare === "checksum" ? "checked" : ""} aria-label="Compare file contents"><span></span></label></div>
       <div class="set-row"><div class="txt"><div class="t">Parallel transfers</div><div class="d">Files copied at once per destination.</div></div>
         <input type="range" min="1" max="16" value="${st.concurrency}" data-input="setting-range" data-change="setting-num" data-k="concurrency" id="conc" aria-label="Parallel transfers" style="width:160px;accent-color:var(--accent)"><b class="num" id="conc-val" style="width:24px;text-align:right">${st.concurrency}</b></div>
+      <div class="set-row"><div class="txt"><div class="t" id="lbl-depth">Source tree depth</div><div class="d" id="desc-depth">How many folder levels the “What to back up” tree shows when you edit a source (1–8). Deeper folders appear as one item for everything inside them.</div></div>
+        <input class="input w-num" type="number" min="1" max="8" step="1" id="set-depth" data-change="setting-num" data-k="sourceTreeDepth" value="${clampDepth(st.sourceTreeDepth)}" aria-labelledby="lbl-depth" aria-describedby="desc-depth" style="width:70px"><span class="muted small">levels</span></div>
       <div class="set-row"><div class="txt"><div class="t">Symbolic links</div><div class="d">Skip them, recreate them (Linux destinations), or copy what they point to.</div></div>
         <select class="select sm" style="width:170px" data-change="setting-val" data-k="symlinks" aria-label="Symbolic links">${(
           [
