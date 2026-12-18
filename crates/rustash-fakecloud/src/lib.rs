@@ -31,7 +31,8 @@ use rustash_core::backend::HashKind;
 use rustash_core::hash::hash_bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -79,18 +80,45 @@ pub struct Faults {
     /// Google device-code start only accepts this client ID (like Google,
     /// which only allows "TVs and Limited Input devices" clients).
     pub google_device_client: Option<String>,
+    /// Every request waits this long before it is answered (latency, like
+    /// a real service), outside the world lock: concurrent requests overlap.
+    pub delay_ms: u64,
+    /// Next N Drive folder creates are carried out, but the reply is lost
+    /// (the client reads garbage and sees a network error, as on a timeout).
+    pub lose_create_replies: u32,
+    /// `files.generateIds` answers `403` (as if the scope did not allow it).
+    pub refuse_generate_ids: bool,
+    /// Creates that supply an `id` answer `400` (`location: "id"`), as if
+    /// Drive did not accept pre-generated ids.
+    pub reject_supplied_ids: bool,
+    /// Creates of an item with this name answer a plain `400 badRequest`
+    /// (nothing to do with ids), with or without an id.
+    pub bad_request_name: Option<String>,
+    /// Bandwidth of one upload request (bytes/s; 0 = unlimited): the
+    /// request body takes `len / this` to arrive, like one TCP stream.
+    pub upload_stream_bps: u64,
+    /// Bandwidth shared by all upload requests (bytes/s; 0 = unlimited),
+    /// like the user's uplink: bodies queue for it first come, first served.
+    pub upload_link_bps: u64,
 }
 
 /// Counters for assertions.
 #[derive(Debug, Clone, Default)]
 pub struct Stats {
     pub requests: Vec<String>,
+    /// When each request in `requests` was answered (same order).
+    pub request_times: Vec<Instant>,
     pub token_grants: HashMap<String, u32>,
     pub upload_bytes: u64,
     pub sessions_created: u32,
     pub sessions_resumed_queries: u32,
     pub throttled: u32,
     pub unauthorized: u32,
+    /// Most requests being answered at the same time (see `Faults::delay_ms`).
+    pub max_in_flight: u32,
+    /// Most upload requests (`/upload/…`: multipart, session start, chunks)
+    /// in progress at the same time.
+    pub max_uploads_in_flight: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +170,12 @@ pub struct World {
     uploads: HashMap<String, Upload>,
     devices: HashMap<String, Device>,
     next: u64,
+    in_flight: u32,
+    uploads_in_flight: u32,
+    /// When the shared upload link (`Faults::upload_link_bps`) is free again.
+    link_free_at: Option<Instant>,
+    /// Drive ids handed out by `files.generateIds` (usable on create).
+    generated: HashSet<String>,
 }
 
 fn now_rfc3339() -> String {
@@ -162,6 +196,10 @@ impl World {
             uploads: HashMap::new(),
             devices: HashMap::new(),
             next: 1,
+            in_flight: 0,
+            uploads_in_flight: 0,
+            link_free_at: None,
+            generated: HashSet::new(),
         };
         w.items.insert(
             APPROOT.into(),
@@ -231,6 +269,18 @@ impl World {
     /// Create an item directly (tests: simulate another app).
     pub fn create(&mut self, parent: &str, name: &str, folder: bool, data: Vec<u8>, mtime: Option<String>) -> String {
         let id = self.id(if folder { "dir" } else { "file" });
+        self.create_as(id, parent, name, folder, data, mtime)
+    }
+
+    fn create_as(
+        &mut self,
+        id: String,
+        parent: &str,
+        name: &str,
+        folder: bool,
+        data: Vec<u8>,
+        mtime: Option<String>,
+    ) -> String {
         self.items.insert(
             id.clone(),
             Item {
@@ -289,6 +339,15 @@ impl World {
     }
 
     /// Item at a path below a root (exact names), tests.
+    /// Every item below a root: (path, is folder).
+    pub fn items_under(&self, root: &str) -> Vec<(String, bool)> {
+        self.items
+            .values()
+            .filter(|i| i.id != root && self.is_within(&i.id, root))
+            .filter_map(|i| Some((self.path_of(&i.id)?, i.folder)))
+            .collect()
+    }
+
     pub fn find(&self, root: &str, path: &str) -> Option<&Item> {
         let mut cur = root.to_owned();
         for seg in path.split('/').filter(|s| !s.is_empty()) {
@@ -362,7 +421,7 @@ impl FakeCloud {
         let world = Arc::new(Mutex::new(World::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..32 {
             let (server, world, stop, base) = (server.clone(), world.clone(), stop.clone(), base.clone());
             threads.push(std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
@@ -444,6 +503,10 @@ impl Reply {
             headers: Vec::new(),
         }
     }
+    /// Done, but the client gets no valid reply (see `Faults::lose_create_replies`).
+    fn lost() -> Self {
+        Self::empty(0)
+    }
     fn redirect(to: &str) -> Self {
         let mut r = Self::empty(302);
         r.headers.push(("Location".into(), to.into()));
@@ -524,11 +587,51 @@ fn handle(mut req: Request, world: &Arc<Mutex<World>>, base: &str) {
             .collect(),
         body,
     };
+    let upload = r.path.starts_with("/upload/");
+    let wait_until = {
+        let mut w = world.lock().unwrap_or_else(|p| p.into_inner());
+        w.in_flight += 1;
+        w.stats.max_in_flight = w.stats.max_in_flight.max(w.in_flight);
+        let now = Instant::now();
+        let mut until = now + Duration::from_millis(w.faults.delay_ms);
+        if upload {
+            w.uploads_in_flight += 1;
+            w.stats.max_uploads_in_flight = w.stats.max_uploads_in_flight.max(w.uploads_in_flight);
+            let n = r.body.len() as f64;
+            if w.faults.upload_stream_bps > 0 {
+                until += Duration::from_secs_f64(n / w.faults.upload_stream_bps as f64);
+            }
+            if w.faults.upload_link_bps > 0 {
+                // The body crosses the shared link after the bodies before it.
+                let start = w.link_free_at.map_or(now, |t| t.max(now));
+                let done = start + Duration::from_secs_f64(n / w.faults.upload_link_bps as f64);
+                w.link_free_at = Some(done);
+                until = until.max(done);
+            }
+        }
+        until
+    };
+    let now = Instant::now();
+    if wait_until > now {
+        std::thread::sleep(wait_until - now);
+    }
     let reply = {
         let mut w = world.lock().unwrap_or_else(|p| p.into_inner());
+        w.in_flight -= 1;
+        if upload {
+            w.uploads_in_flight -= 1;
+        }
         w.stats.requests.push(format!("{} {}", r.method, r.path));
+        w.stats.request_times.push(Instant::now());
         route(&mut w, &r, base)
     };
+    if reply.status == 0 {
+        // A lost reply: garbage instead of HTTP, then the connection closes.
+        let mut raw = req.into_writer();
+        let _ = raw.write_all(b"\0lost\r\n\r\n");
+        let _ = raw.flush();
+        return;
+    }
     let mut resp = Response::from_data(reply.body).with_status_code(StatusCode(reply.status));
     if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], reply.ctype.as_bytes()) {
         resp.add_header(h);
@@ -1163,46 +1266,70 @@ fn g_file_json(i: &Item) -> Value {
     v
 }
 
-/// Minimal `q` support: `'<id>' in parents`, `name = '<x>'`,
-/// `mimeType = / != '<x>'`, `trashed = false`, joined by `and`.
-fn g_query(w: &World, q: &str) -> Result<Vec<String>, String> {
-    let mut clauses = Vec::new();
+/// Longest `q` the fake accepts. Google documents no limit; this stands
+/// for the URL-length limits of its front ends (a few KB), so a client that
+/// batches too much fails here first.
+pub const MAX_QUERY_LEN: usize = 4000;
+
+/// Split `q` at `sep` outside quoted strings.
+fn split_outside_quotes(q: &str, sep: &str) -> Vec<String> {
+    let mut parts = Vec::new();
     let mut cur = String::new();
     let mut in_q = false;
-    let chars: Vec<char> = q.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' && in_q && i + 1 < chars.len() {
-            cur.push(c);
-            cur.push(chars[i + 1]);
-            i += 2;
+    let mut rest = q;
+    while let Some(c) = rest.chars().next() {
+        if c == '\\' && in_q && rest.len() > 1 {
+            let mut it = rest.chars();
+            cur.push(it.next().unwrap_or_default());
+            if let Some(n) = it.next() {
+                cur.push(n);
+            }
+            rest = it.as_str();
             continue;
         }
         if c == '\'' {
             in_q = !in_q;
         }
-        if !in_q && q[q.char_indices().nth(i).map_or(0, |(b, _)| b)..].starts_with(" and ") {
-            clauses.push(std::mem::take(&mut cur));
-            i += 5;
+        if !in_q && rest.starts_with(sep) {
+            parts.push(std::mem::take(&mut cur));
+            rest = &rest[sep.len()..];
             continue;
         }
         cur.push(c);
-        i += 1;
+        rest = &rest[c.len_utf8()..];
     }
-    clauses.push(cur);
+    parts.push(cur);
+    parts
+}
+
+/// Minimal `q` support: `'<id>' in parents` (or several, as
+/// `('<a>' in parents or '<b>' in parents …)`), `name = '<x>'`,
+/// `mimeType = / != '<x>'`, `trashed = false`, joined by `and`.
+fn g_query(w: &World, q: &str) -> Result<Vec<String>, String> {
+    if q.len() > MAX_QUERY_LEN {
+        return Err(format!("query too long ({} characters)", q.len()));
+    }
     let unq = |s: &str| -> Option<String> {
         let s = s.trim().strip_prefix('\'')?.strip_suffix('\'')?;
         Some(s.replace("\\'", "'").replace("\\\\", "\\"))
     };
-    let mut parent = None;
+    let mut parents: Vec<String> = Vec::new();
     let mut name = None;
     let mut mime_eq = None;
     let mut mime_ne = None;
-    for c in clauses {
+    let mut trashed_false = false;
+    for c in split_outside_quotes(q, " and ") {
         let c = c.trim();
-        if let Some(x) = c.strip_suffix(" in parents") {
-            parent = Some(unq(x).ok_or("bad parents clause")?);
+        if let Some(group) = c.strip_prefix('(').and_then(|g| g.strip_suffix(')')) {
+            for alt in split_outside_quotes(group, " or ") {
+                let x = alt
+                    .trim()
+                    .strip_suffix(" in parents")
+                    .ok_or("only parents may be or-ed")?;
+                parents.push(unq(x).ok_or("bad parents clause")?);
+            }
+        } else if let Some(x) = c.strip_suffix(" in parents") {
+            parents.push(unq(x).ok_or("bad parents clause")?);
         } else if let Some(x) = c.strip_prefix("name = ") {
             name = Some(unq(x).ok_or("bad name clause")?);
         } else if let Some(x) = c.strip_prefix("mimeType = ") {
@@ -1210,11 +1337,17 @@ fn g_query(w: &World, q: &str) -> Result<Vec<String>, String> {
         } else if let Some(x) = c.strip_prefix("mimeType != ") {
             mime_ne = Some(unq(x).ok_or("bad mimeType clause")?);
         } else if c == "trashed = false" {
+            trashed_false = true;
         } else {
             return Err(format!("unsupported clause {c:?}"));
         }
     }
-    let parent = parent.ok_or("queries must name a parent")?;
+    if parents.is_empty() {
+        return Err("queries must name a parent".into());
+    }
+    if !trashed_false {
+        return Err("queries must exclude trashed items".into());
+    }
     let mime = |i: &Item| {
         if i.folder {
             FOLDER_MIME
@@ -1222,8 +1355,9 @@ fn g_query(w: &World, q: &str) -> Result<Vec<String>, String> {
             "application/octet-stream"
         }
     };
-    Ok(w.children(&parent)
-        .into_iter()
+    Ok(parents
+        .iter()
+        .flat_map(|p| w.children(p))
         .filter(|i| name.as_ref().is_none_or(|n| &i.name == n))
         .filter(|i| mime_eq.as_ref().is_none_or(|m| mime(i) == m))
         .filter(|i| mime_ne.as_ref().is_none_or(|m| mime(i) != m))
@@ -1238,6 +1372,18 @@ fn drive(w: &mut World, r: &Req, p: &str) -> Reply {
             json!({"user": {"displayName": FAKE_NAME, "emailAddress": FAKE_EMAIL},
                    "storageQuota": {"limit": w.quota_total.to_string(), "usage": w.used().to_string()}}),
         );
+    }
+    if p == "/files/generateIds" && r.method == Method::Get {
+        if w.faults.refuse_generate_ids {
+            return g_error(403, "insufficientPermissions", "generateIds not allowed");
+        }
+        if r.q("space").unwrap_or("drive") != "drive" || r.q("type").unwrap_or("files") != "files" {
+            return g_error(400, "invalid", "space/type");
+        }
+        let n: usize = r.q("count").and_then(|c| c.parse().ok()).unwrap_or(10).clamp(1, 1000);
+        let ids: Vec<String> = (0..n).map(|_| w.id("gen")).collect();
+        w.generated.extend(ids.iter().cloned());
+        return Reply::json(200, json!({"kind": "drive#generatedIds", "space": "drive", "ids": ids}));
     }
     if p == "/files" {
         return match r.method {
@@ -1275,7 +1421,33 @@ fn drive(w: &mut World, r: &Req, p: &str) -> Reply {
                 }
                 let folder = b["mimeType"].as_str() == Some(FOLDER_MIME);
                 let mtime = b["modifiedTime"].as_str().map(str::to_owned);
-                let id = w.create(&parent, name, folder, Vec::new(), mtime);
+                if w.faults.bad_request_name.as_deref() == Some(name) {
+                    return g_error(400, "badRequest", "Bad Request");
+                }
+                if w.faults.reject_supplied_ids && b["id"].is_string() {
+                    return Reply::json(
+                        400,
+                        json!({"error": {"code": 400, "message": "The provided file ID is not usable.",
+                               "errors": [{"reason": "invalid", "location": "id", "locationType": "other",
+                                           "message": "The provided file ID is not usable."}]}}),
+                    );
+                }
+                let id = match b["id"].as_str() {
+                    Some(given) => {
+                        if w.items.contains_key(given) {
+                            return g_error(409, "duplicate", "A file already exists with the provided ID.");
+                        }
+                        if !w.generated.contains(given) {
+                            return g_error(400, "invalid", "The provided file ID is not usable.");
+                        }
+                        w.create_as(given.to_owned(), &parent, name, folder, Vec::new(), mtime)
+                    }
+                    None => w.create(&parent, name, folder, Vec::new(), mtime),
+                };
+                if folder && w.faults.lose_create_replies > 0 {
+                    w.faults.lose_create_replies -= 1;
+                    return Reply::lost();
+                }
                 Reply::json(200, g_file_json(&w.items[&id]))
             }
             _ => Reply::empty(405),
@@ -1504,14 +1676,43 @@ mod tests {
         assert_eq!(g_query(&w, "'root' in parents and trashed = false").unwrap().len(), 2);
         assert_eq!(
             g_query(&w, "'root' in parents and name = 'it\\'s' and trashed = false").unwrap(),
-            [a]
+            std::slice::from_ref(&a)
         );
         assert_eq!(
-            g_query(&w, &format!("'root' in parents and mimeType != '{FOLDER_MIME}'"))
-                .unwrap()
-                .len(),
+            g_query(
+                &w,
+                &format!("'root' in parents and trashed = false and mimeType != '{FOLDER_MIME}'")
+            )
+            .unwrap()
+            .len(),
             1
         );
         assert!(g_query(&w, "fullText contains 'x'").is_err());
+        // Several parents at once; quotes and " or " inside names are data.
+        let c = w.create(&a, "x or 'y' in parents", false, vec![], None);
+        let both = g_query(
+            &w,
+            &format!("('root' in parents or '{a}' in parents) and trashed = false"),
+        )
+        .unwrap();
+        assert_eq!(both.len(), 3);
+        assert!(both.contains(&c));
+        assert_eq!(
+            g_query(
+                &w,
+                "name = 'x or \\'y\\' in parents' and ('root' in parents or 'nope' in parents) and trashed = false"
+            )
+            .unwrap()
+            .len(),
+            0
+        );
+        assert!(g_query(&w, "'root' in parents").is_err(), "trashed = false is required");
+        assert!(
+            g_query(
+                &w,
+                &format!("({}) and trashed = false", vec!["'root' in parents"; 200].join(" or "))
+            )
+            .is_err()
+        );
     }
 }

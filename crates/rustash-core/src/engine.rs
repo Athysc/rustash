@@ -935,7 +935,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             }
         }
 
-        let concurrency = caps_concurrency(backend, settings.concurrency);
+        let concurrency = caps_concurrency(backend, config.concurrency_for(j.target.kind));
         let res = exec::execute(
             &j.plan,
             &ExecCtx {

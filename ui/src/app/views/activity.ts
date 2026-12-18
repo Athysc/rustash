@@ -28,8 +28,9 @@ export function jobActivity(j: JobView): string {
       return `Preparing ${where}…`;
     case "folders": {
       const total = j.phaseCount ?? 0;
-      // iCloud: uploads made the folders that hold files; these are the empty ones.
+      // iCloud and Google Drive: uploads made the folders that hold files; these are the empty ones.
       if (j.kind === "icloud") return `Creating empty folders on ${destName(j)}: ${fmt(j.foldersDone)} of ${fmt(total)} · iCloud makes them one at a time`;
+      if (j.kind === "gdrive") return `Creating empty folders on ${destName(j)}: ${fmt(j.foldersDone)} of ${fmt(total)}`;
       return `Creating folders on ${destName(j)}: ${fmt(j.foldersDone)} of ${fmt(total)}`;
     }
     default:

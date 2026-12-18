@@ -15,9 +15,14 @@
 //! folders that receive files are not created separately at all, and the
 //! rest (empty folders) are created after the transfers, so files start
 //! arriving at once instead of after minutes of folder creation.
+//! Destinations whose folder creation is safe to run concurrently
+//! ([`Capabilities::parallel_mkdir`], Google Drive) get the same level-by-level
+//! folder creation (and, with `put_creates_parents`, the same deferral of
+//! empty folders) without the slow-metadata trash handling.
 //!
 //! [`Capabilities::slow_metadata`]: crate::backend::Capabilities::slow_metadata
 //! [`Capabilities::put_creates_parents`]: crate::backend::Capabilities::put_creates_parents
+//! [`Capabilities::parallel_mkdir`]: crate::backend::Capabilities::parallel_mkdir
 
 use crate::TargetKind;
 use crate::backend::{Backend, BackendError, Meta};
@@ -202,12 +207,15 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
 
     let caps = b.capabilities();
     let slow = caps.slow_metadata;
+    // Folders created level by level in parallel instead of one at a time.
+    let leveled = slow || caps.parallel_mkdir;
     let workers_for = |n: usize| ctx.concurrency.clamp(1, 64).min(n.max(1));
-    // Slow destinations: folders are created afterwards, level by level.
+    // Slow or parallel-safe destinations: folders are created afterwards,
+    // level by level.
     let mut deferred_dirs: Vec<&str> = Vec::new();
     // Folders an upload will create anyway (they hold a file to transfer),
     // where the destination's uploads create their parents.
-    let implied: HashSet<&str> = if slow && caps.put_creates_parents {
+    let implied: HashSet<&str> = if leveled && caps.put_creates_parents {
         let mut set = HashSet::new();
         for op in &plan.ops {
             if let Op::Copy { path, .. } | Op::Update { path, .. } | Op::Symlink { path } = op {
@@ -221,7 +229,7 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
     } else {
         HashSet::new()
     };
-    let dirs_after = slow && caps.put_creates_parents;
+    let dirs_after = leveled && caps.put_creates_parents;
 
     // 1–3: sequential metadata operations.
     for op in &plan.ops {
@@ -301,7 +309,7 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
                 if implied.contains(path.as_str()) {
                     continue;
                 }
-                if slow {
+                if leveled {
                     deferred_dirs.push(path);
                     continue;
                 }

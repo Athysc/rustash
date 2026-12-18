@@ -35,6 +35,8 @@ enabled = true
 
 [providers.gdrive]
 enabled = true
+# concurrency       = 8             # parallel uploads, 1-12 (advanced; unset: 8, or a lower settings.concurrency)
+# writes_per_second = 3             # 0.5-10; Google throttles sustained writes above about 3/s (advanced)
 
 [providers.onedrive]
 enabled = true

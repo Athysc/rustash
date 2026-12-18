@@ -57,6 +57,13 @@ fn svc(p: Provider) -> Svc {
 
 impl Fx {
     fn new() -> Self {
+        Self::with_tuning(|_| {})
+    }
+
+    /// Like [`Fx::new`], with test tuning adjusted by `f`.
+    fn with_tuning(f: impl FnOnce(&mut Tuning)) -> Self {
+        let mut tuning = Tuning::for_tests();
+        f(&mut tuning);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let src = root.join("src");
@@ -83,7 +90,7 @@ impl Fx {
             gdrive_client_id: None,
             onedrive_client_id: None,
             fake_base: Some(fake.base().to_owned()),
-            tuning: Tuning::for_tests(),
+            tuning,
             prompt: None,
             icloud: rustash_backends::cloud::icloud::ICloudOptions::standard(&root.join("data")),
         });
@@ -761,4 +768,740 @@ fn drive_uploads_need_no_lookup_after_the_listing() {
     // Nothing changed: the next run copies nothing (the listing is complete).
     let r = fx.run(&cfg);
     assert_eq!((r.exit_code, job(&r).copied, job(&r).trashed), (0, 0, 0));
+}
+
+/// Drive requests of a run, by kind (from the fake's request log).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DriveReqs {
+    /// `GET files?q=…`: listings and "does this exist?" lookups.
+    lookups: usize,
+    /// `POST files` (folder creation).
+    mkdirs: usize,
+    /// `POST upload/files` (new files, the marker included).
+    uploads: usize,
+    /// `GET files/generateIds` (folder ids, fetched in batches).
+    generate_ids: usize,
+    total: usize,
+}
+
+fn drive_reqs(reqs: &[String]) -> DriveReqs {
+    DriveReqs {
+        lookups: reqs.iter().filter(|r| *r == "GET /drive/v3/files").count(),
+        mkdirs: reqs.iter().filter(|r| *r == "POST /drive/v3/files").count(),
+        uploads: reqs
+            .iter()
+            .filter(|r| r.starts_with("POST /upload/drive/v3/files"))
+            .count(),
+        generate_ids: reqs.iter().filter(|r| *r == "GET /drive/v3/files/generateIds").count(),
+        total: reqs.len(),
+    }
+}
+
+/// The tree of the request-count baseline: 30 folders (10 × 3 deep) with a
+/// file each, and 10 empty folders. 40 folders, 30 files.
+fn baseline_tree(fx: &Fx) {
+    for i in 0..10 {
+        for d in [format!("d{i}"), format!("d{i}/s"), format!("d{i}/s/t")] {
+            fx.write(&format!("{d}/f.txt"), b"x");
+        }
+        fs::create_dir_all(fx.src.join(format!("empty{i}"))).unwrap();
+    }
+}
+
+/// Records the order of phase and folder events.
+#[derive(Default)]
+struct Phases(std::sync::Mutex<Vec<String>>);
+
+impl RunUi for Phases {
+    fn event(&self, e: &Event) {
+        let line = match e {
+            Event::JobStarted { files, .. } => format!("started {files}"),
+            Event::JobPhase { phase, count, .. } => format!("phase {phase:?} {count:?}"),
+            Event::FileDone { action, .. } => (*action).to_owned(),
+            _ => return,
+        };
+        self.0.lock().unwrap().push(line);
+    }
+    fn confirm_deletions(&self, _: &[TrippedJob]) -> Option<bool> {
+        None
+    }
+}
+
+/// Drive, first run into a destination folder that does not exist yet:
+/// the folder is known to be empty, so no folder or file is looked up
+/// before it is created (baseline before this change: 77 lookups, 152
+/// requests). Uploads make their own folders; only the empty folders are
+/// created separately, after the files; every folder exists once.
+#[test]
+fn drive_first_run_needs_no_lookups_and_creates_empty_folders_last() {
+    let mut fx = Fx::new();
+    fx.sign_in(Provider::Google);
+    baseline_tree(&fx);
+    let cfg = fx.config(TargetKind::Gdrive, "");
+    let before = fx.fake.world().stats.requests.len();
+    let ui = Phases::default();
+    let r = fx.run_with(&cfg, &ui, &Cancel::new());
+    assert_eq!((r.exit_code, job(&r).copied), (0, 30), "{r:?}");
+    let reqs = fx.fake.world().stats.requests[before..].to_vec();
+    let n = drive_reqs(&reqs);
+    eprintln!("first run: {n:?}");
+    // 40 folders + "Rustash" + "Docs"; 30 files + the marker; one batch of
+    // folder ids for all 42.
+    assert_eq!((n.mkdirs, n.uploads, n.generate_ids), (42, 31, 1), "{reqs:#?}");
+    // Only the job root's own path ("Rustash", looked up while planning and
+    // again before creating it): nothing per folder or file.
+    assert!(n.lookups <= 4, "{n:?}: {reqs:#?}");
+    assert!(n.total <= 80, "{n:?} (baseline 152): {reqs:#?}");
+    assert!(
+        fx.fake
+            .world()
+            .find(GROOT, "Rustash/Docs/d3/s/t")
+            .unwrap()
+            .id
+            .starts_with("gen"),
+        "folders are created under generated ids"
+    );
+
+    let w = fx.fake.world();
+    for i in 0..10 {
+        for d in [
+            format!("d{i}"),
+            format!("d{i}/s"),
+            format!("d{i}/s/t"),
+            format!("empty{i}"),
+        ] {
+            assert_eq!(w.folder_count(GROOT, &format!("Rustash/Docs/{d}")), 1, "{d}");
+        }
+    }
+    assert_eq!(w.folder_count(GROOT, "Rustash/Docs"), 1);
+    drop(w);
+    assert_eq!(fx.remote(TargetKind::Gdrive).len(), 30);
+
+    // Files first, then the 10 empty folders.
+    let ev = ui.0.lock().unwrap().clone();
+    let started = ev.iter().position(|e| e == "started 30").expect("job started");
+    let folders = ev
+        .iter()
+        .position(|e| e == "phase Folders Some(10)")
+        .unwrap_or_else(|| panic!("{ev:#?}"));
+    assert!(started < folders, "{ev:#?}");
+    assert_eq!(ev[folders..].iter().filter(|e| *e == "mkdir").count(), 10, "{ev:#?}");
+    assert!(!ev[folders..].iter().any(|e| e == "copy"), "{ev:#?}");
+
+    // Second run: nothing to do; a new tree goes up without lookups either.
+    let r = fx.run(&cfg);
+    assert_eq!((r.exit_code, job(&r).copied), (0, 0), "{r:?}");
+    fx.write("n/s/t/f.txt", b"y");
+    fs::create_dir_all(fx.src.join("n/empty")).unwrap();
+    let before = fx.fake.world().stats.requests.len();
+    let r = fx.run(&cfg);
+    assert_eq!((r.exit_code, job(&r).copied), (0, 1), "{r:?}");
+    let n = drive_reqs(&fx.fake.world().stats.requests[before..]);
+    assert_eq!(n.mkdirs, 4, "n, n/s, n/s/t, n/empty: {n:?}");
+    assert_eq!(fx.fake.world().folder_count(GROOT, "Rustash/Docs/n/empty"), 1);
+}
+
+/// Drive folders are created in parallel (siblings at once), and never
+/// twice, however many workers ask for the same folder at the same time.
+#[test]
+fn drive_parallel_folder_creation_never_duplicates() {
+    let fx = Fx::new();
+    fx.sign_in(Provider::Google);
+    let t = fx.target(TargetKind::Gdrive);
+    let b = Arc::new(open_with(&t, Some(&fx.cloud)).unwrap());
+    b.create_root().unwrap();
+    // Latency, so that requests of different workers overlap.
+    fx.fake.world().faults.delay_ms = 40;
+    fx.fake.world().stats.max_in_flight = 0;
+    let before = fx.fake.world().stats.requests.len();
+    let meta = Meta {
+        mtime_ns: 1_764_736_867_000_000_000,
+        mode: None,
+        readonly: false,
+    };
+    for i in 0..16 {
+        fx.write(
+            &format!("p{}/{}/f{i}.txt", i % 4, if i < 8 { "q" } else { "new" }),
+            b"z",
+        );
+    }
+    // Folders only: four siblings, each asked for by four workers, two deep.
+    std::thread::scope(|s| {
+        for i in 0..16 {
+            let b = b.clone();
+            s.spawn(move || b.mkdir_all(&format!("p{}/q/r{}", i % 4, (i / 4) % 2)).unwrap());
+        }
+    });
+    let mkdir_parallel = fx.fake.world().stats.max_in_flight;
+    // Uploads into new folders (they create them) and existing ones, at once.
+    let src = fx.src.clone();
+    std::thread::scope(|s| {
+        for i in 0..16 {
+            let (b, src) = (b.clone(), &src);
+            s.spawn(move || {
+                let rel = format!("p{}/{}/f{i}.txt", i % 4, if i < 8 { "q" } else { "new" });
+                b.put(&rel, &src.join(&rel), &meta, &mut |_| {}, &Cancel::new())
+                    .unwrap();
+            });
+        }
+    });
+    let w = fx.fake.world();
+    for p in 0..4 {
+        for d in [
+            format!("p{p}"),
+            format!("p{p}/q"),
+            format!("p{p}/q/r0"),
+            format!("p{p}/q/r1"),
+            format!("p{p}/new"),
+        ] {
+            assert_eq!(w.folder_count(GROOT, &format!("Rustash/Docs/{d}")), 1, "{d}");
+        }
+    }
+    assert_eq!(w.files_under(GROOT).len(), 16);
+    let n = drive_reqs(&w.stats.requests[before..]);
+    assert_eq!(n.mkdirs, 20, "4 × (p, q, r0, r1, new), each once: {n:?}");
+    assert_eq!(n.lookups, 0, "a destination made this run needs no lookups: {n:?}");
+    assert!(
+        mkdir_parallel >= 3,
+        "sibling folders were not created in parallel (max {mkdir_parallel} requests at once)"
+    );
+}
+
+/// Cancel during the uploads, and again while the empty folders are being
+/// created: the run stops, nothing is duplicated, and the next run finishes
+/// the job (every file, every empty folder, each folder once).
+#[test]
+fn drive_cancel_mid_run_then_resume() {
+    struct CancelOn(Cancel, &'static str);
+    impl RunUi for CancelOn {
+        fn event(&self, e: &Event) {
+            let hit = match e {
+                Event::FileDone { action, .. } => *action == self.1,
+                Event::JobPhase { phase, .. } => format!("{phase:?}") == self.1,
+                _ => false,
+            };
+            if hit {
+                self.0.cancel();
+            }
+        }
+        fn confirm_deletions(&self, _: &[TrippedJob]) -> Option<bool> {
+            None
+        }
+    }
+    let mut fx = Fx::new();
+    fx.sign_in(Provider::Google);
+    baseline_tree(&fx);
+    let cfg = fx.config(TargetKind::Gdrive, "");
+    fx.fake.world().faults.delay_ms = 15;
+    let check = |fx: &Fx| {
+        let w = fx.fake.world();
+        for i in 0..10 {
+            for d in [
+                format!("d{i}"),
+                format!("d{i}/s"),
+                format!("d{i}/s/t"),
+                format!("empty{i}"),
+            ] {
+                assert!(
+                    w.folder_count(GROOT, &format!("Rustash/Docs/{d}")) <= 1,
+                    "{d} duplicated"
+                );
+            }
+        }
+    };
+
+    // 1. Cancel at the first uploaded file.
+    let cancel = Cancel::new();
+    let r = fx.run_with(&cfg, &CancelOn(cancel.clone(), "copy"), &cancel);
+    assert!(r.cancelled, "{r:?}");
+    assert_eq!(r.exit_code, 130);
+    assert_eq!(job(&r).status, JobStatus::Cancelled, "{r:?}");
+    assert!(job(&r).copied < 30, "{r:?}");
+    check(&fx);
+
+    // 2. Cancel when the empty folders start.
+    let cancel = Cancel::new();
+    let r = fx.run_with(&cfg, &CancelOn(cancel.clone(), "Folders"), &cancel);
+    assert!(r.cancelled, "{r:?}");
+    assert_eq!(job(&r).status, JobStatus::Cancelled, "{r:?}");
+    check(&fx);
+
+    // 3. The next run finishes.
+    fx.fake.world().faults.delay_ms = 0;
+    let r = fx.run(&cfg);
+    assert_eq!(job(&r).status, JobStatus::Ok, "{r:?}");
+    check(&fx);
+    let w = fx.fake.world();
+    for i in 0..10 {
+        for d in [
+            format!("d{i}"),
+            format!("d{i}/s"),
+            format!("d{i}/s/t"),
+            format!("empty{i}"),
+        ] {
+            assert_eq!(w.folder_count(GROOT, &format!("Rustash/Docs/{d}")), 1, "{d}");
+        }
+    }
+    drop(w);
+    assert_eq!(fx.remote(TargetKind::Gdrive).len(), 30);
+}
+
+/// With pacing on (as in production, faster), a Drive run still completes,
+/// and writes are spread out instead of sent all at once.
+#[test]
+fn drive_writes_are_paced() {
+    // Pacing on: 40 writes/s, burst 5.
+    let mut fx = Fx::with_tuning(|t| {
+        t.g_writes_per_s = 40.0;
+        t.g_write_burst = 5;
+    });
+    fx.sign_in(Provider::Google);
+    baseline_tree(&fx);
+    let cfg = fx.config(TargetKind::Gdrive, "");
+    let t0 = std::time::Instant::now();
+    let r = fx.run(&cfg);
+    let took = t0.elapsed();
+    assert_eq!((r.exit_code, job(&r).copied), (0, 30), "{r:?}");
+    // 73 writes (42 folders, 31 uploads) at 40/s after a burst of 5: ≥ 1.7 s.
+    assert!(took >= Duration::from_millis(1500), "{took:?}");
+    assert_eq!(fx.fake.world().folder_count(GROOT, "Rustash/Docs/d3/s/t"), 1);
+}
+
+/// Drive: a folder create that succeeds on the server while the client sees
+/// a network error (lost reply, as on a timeout) is retried under the same
+/// generated id: Drive answers `409`, and no second folder is made.
+#[test]
+fn drive_lost_create_replies_make_no_duplicate_folders() {
+    let mut fx = Fx::new();
+    fx.sign_in(Provider::Google);
+    baseline_tree(&fx);
+    let cfg = fx.config(TargetKind::Gdrive, "");
+    // The root's own folders, then folders made by uploads and empty ones.
+    fx.fake.world().faults.lose_create_replies = 12;
+    let before = fx.fake.world().stats.requests.len();
+    let r = fx.run(&cfg);
+    assert_eq!((r.exit_code, job(&r).copied), (0, 30), "{r:?}");
+    let w = fx.fake.world();
+    assert_eq!(w.faults.lose_create_replies, 0, "every lost reply happened");
+    assert_eq!(w.folder_count(GROOT, "Rustash"), 1);
+    assert_eq!(w.folder_count(GROOT, "Rustash/Docs"), 1);
+    for i in 0..10 {
+        for d in [
+            format!("d{i}"),
+            format!("d{i}/s"),
+            format!("d{i}/s/t"),
+            format!("empty{i}"),
+        ] {
+            assert_eq!(w.folder_count(GROOT, &format!("Rustash/Docs/{d}")), 1, "{d}");
+        }
+    }
+    // Each lost reply costs one retry (answered 409) and one check of the id.
+    let n = drive_reqs(&w.stats.requests[before..]);
+    assert_eq!(n.mkdirs, 42 + 12, "{n:?}");
+    drop(w);
+    assert_eq!(fx.remote(TargetKind::Gdrive).len(), 30);
+}
+
+/// Drive refuses `files.generateIds`: folders are still created, once each
+/// (without ids, one creator per path), and the job succeeds.
+#[test]
+fn drive_without_generated_ids_still_creates_each_folder_once() {
+    let mut fx = Fx::new();
+    fx.sign_in(Provider::Google);
+    baseline_tree(&fx);
+    fx.fake.world().faults.refuse_generate_ids = true;
+    fx.fake.world().faults.delay_ms = 10;
+    let cfg = fx.config(TargetKind::Gdrive, "");
+    let before = fx.fake.world().stats.requests.len();
+    let r = fx.run(&cfg);
+    assert_eq!((r.exit_code, job(&r).copied), (0, 30), "{r:?}");
+    let w = fx.fake.world();
+    for i in 0..10 {
+        for d in [
+            format!("d{i}"),
+            format!("d{i}/s"),
+            format!("d{i}/s/t"),
+            format!("empty{i}"),
+        ] {
+            assert_eq!(w.folder_count(GROOT, &format!("Rustash/Docs/{d}")), 1, "{d}");
+        }
+    }
+    let n = drive_reqs(&w.stats.requests[before..]);
+    assert_eq!((n.mkdirs, n.generate_ids), (42, 1), "asked once, then not again: {n:?}");
+}
+
+/// Everything under the job root as the fake holds it: (path, is folder),
+/// the marker and Rustash's internal folder left out.
+fn fake_tree(fx: &Fx) -> Vec<(String, bool)> {
+    let w = fx.fake.world();
+    let mut out: Vec<(String, bool)> = w
+        .items_under(GROOT)
+        .into_iter()
+        .filter_map(|(p, folder)| Some((p.strip_prefix("Rustash/Docs/")?.to_owned(), folder)))
+        .filter(|(p, _)| p != ".rustash-target" && !p.starts_with(INTERNAL_DIR))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Drive's listing of an existing destination: many folders per request
+/// (`'a' in parents or 'b' in parents …`), the same entries as the fake
+/// holds (nested tree, empty folders, names with quotes and " or "), with
+/// paging, and far fewer requests than one per folder.
+#[test]
+fn drive_listing_batches_folders_and_matches_the_tree() {
+    // Production page size: one page per request where it fits.
+    let mut fx = Fx::with_tuning(|t| t.page_size = 1000);
+    fx.sign_in(Provider::Google);
+    baseline_tree(&fx);
+    fx.write("it's or 'x' in parents/a b/c.txt", b"q");
+    fs::create_dir_all(fx.src.join("deep/1/2/3/4/5/6")).unwrap();
+    let cfg = fx.config(TargetKind::Gdrive, "");
+    assert_eq!(fx.run(&cfg).exit_code, 0);
+
+    let expected = fake_tree(&fx);
+    assert_eq!(expected.iter().filter(|(_, f)| *f).count(), 49, "{expected:#?}");
+    // A fresh backend (no cached ids), as at the start of the next run.
+    let list = |fx: &Fx| -> (Vec<(String, bool)>, DriveReqs) {
+        let b = open_with(&fx.target(TargetKind::Gdrive), Some(&fx.cloud)).unwrap();
+        let before = fx.fake.world().stats.requests.len();
+        let l = b.list(&Cancel::new()).unwrap();
+        assert!(l.errors.is_empty(), "{:?}", l.errors);
+        let reqs = fx.fake.world().stats.requests[before..].to_vec();
+        let mut got: Vec<(String, bool)> = l
+            .entries
+            .iter()
+            .map(|e| (e.rel.clone(), e.kind == rustash_core::backend::EntryKind::Dir))
+            .collect();
+        got.sort();
+        (got, drive_reqs(&reqs))
+    };
+    let (got, n) = list(&fx);
+    assert_eq!(got, expected);
+    eprintln!("listing 49 folders: {n:?}");
+    // The root and 7 levels below it; each level fits one request (≤ 50
+    // folders). One request per folder before: 50.
+    assert_eq!(n.lookups, 8, "{n:?}");
+    // Cancel stops the listing.
+    let cancelled = Cancel::new();
+    cancelled.cancel();
+    let b = open_with(&fx.target(TargetKind::Gdrive), Some(&fx.cloud)).unwrap();
+    assert!(matches!(b.list(&cancelled), Err(BackendError::Cancelled)));
+
+    // Small pages: same result, more requests (paging across folders).
+    let mut fx2 = Fx::with_tuning(|t| t.page_size = 3);
+    std::mem::swap(&mut fx2.src, &mut fx.src);
+    fx2.sign_in(Provider::Google);
+    let cfg2 = fx2.config(TargetKind::Gdrive, "");
+    assert_eq!(fx2.run(&cfg2).exit_code, 0);
+    let (got2, n2) = list(&fx2);
+    assert_eq!(got2, fake_tree(&fx2));
+    assert_eq!(got2, expected);
+    assert!(n2.lookups > n.lookups, "{n2:?}");
+    std::mem::swap(&mut fx2.src, &mut fx.src);
+}
+
+/// Drive rejects folder creates that supply a pre-generated id (`400` about
+/// the id): the first such folder is created again without the id, and the
+/// rest of the run creates folders without ids. Parallel workers, latency:
+/// still every folder once, and the job succeeds.
+#[test]
+fn drive_rejected_folder_ids_switch_the_run_to_plain_creates() {
+    let mut fx = Fx::new();
+    fx.sign_in(Provider::Google);
+    baseline_tree(&fx);
+    {
+        let mut w = fx.fake.world();
+        w.faults.reject_supplied_ids = true;
+        w.faults.delay_ms = 10;
+    }
+    let cfg = fx.config(TargetKind::Gdrive, "");
+    let before = fx.fake.world().stats.requests.len();
+    let r = fx.run(&cfg);
+    assert_eq!((r.exit_code, job(&r).copied), (0, 30), "{r:?}");
+    let w = fx.fake.world();
+    assert_eq!(w.folder_count(GROOT, "Rustash"), 1);
+    assert_eq!(w.folder_count(GROOT, "Rustash/Docs"), 1);
+    for i in 0..10 {
+        for d in [
+            format!("d{i}"),
+            format!("d{i}/s"),
+            format!("d{i}/s/t"),
+            format!("empty{i}"),
+        ] {
+            assert_eq!(w.folder_count(GROOT, &format!("Rustash/Docs/{d}")), 1, "{d}");
+        }
+    }
+    assert!(!w.find(GROOT, "Rustash/Docs/d0").unwrap().id.starts_with("gen"));
+    // 42 folders. Rejected tries: the first one (the switch), plus at most
+    // one per worker that had already sent its id (4 upload workers).
+    let n = drive_reqs(&w.stats.requests[before..]);
+    assert!(n.mkdirs >= 43 && n.mkdirs <= 42 + 5, "{n:?}");
+    assert_eq!(n.generate_ids, 1, "no more ids after the switch: {n:?}");
+}
+
+/// A 400 on a folder create that has nothing to do with the id does not
+/// switch ids off: that folder fails (reported), the others keep their
+/// generated ids.
+#[test]
+fn drive_unrelated_bad_request_keeps_folder_ids() {
+    let mut fx = Fx::new();
+    fx.sign_in(Provider::Google);
+    baseline_tree(&fx);
+    fx.fake.world().faults.bad_request_name = Some("empty3".into());
+    let cfg = fx.config(TargetKind::Gdrive, "");
+    let r = fx.run(&cfg);
+    assert_ne!(r.exit_code, 0, "{r:?}");
+    assert_eq!(job(&r).copied, 30, "{r:?}");
+    assert!(
+        job(&r).issues.iter().any(|i| i.path.as_deref() == Some("empty3")),
+        "{:?}",
+        job(&r).issues
+    );
+    assert_eq!(fx.fake.world().folder_count(GROOT, "Rustash/Docs/empty3"), 0);
+
+    // In order: the bad request first, then a new folder still gets an id.
+    let b = open_with(&fx.target(TargetKind::Gdrive), Some(&fx.cloud)).unwrap();
+    assert!(b.mkdir_all("x/empty3").is_err());
+    b.mkdir_all("x/fine").unwrap();
+    let w = fx.fake.world();
+    let id = &w.find(GROOT, "Rustash/Docs/x/fine").unwrap().id;
+    assert!(id.starts_with("gen"), "ids still on: {id}");
+}
+
+/// The switch to plain creates while many workers create folders at once
+/// (each already holding a generated id): every folder once.
+#[test]
+fn drive_id_rejection_mid_flight_in_parallel_makes_no_duplicates() {
+    let fx = Fx::new();
+    fx.sign_in(Provider::Google);
+    let b = Arc::new(open_with(&fx.target(TargetKind::Gdrive), Some(&fx.cloud)).unwrap());
+    b.create_root().unwrap(); // under a generated id
+    {
+        let mut w = fx.fake.world();
+        w.faults.reject_supplied_ids = true;
+        w.faults.delay_ms = 30;
+        w.stats.max_in_flight = 0;
+    }
+    std::thread::scope(|s| {
+        for i in 0..16 {
+            let b = b.clone();
+            s.spawn(move || b.mkdir_all(&format!("p{}/q/r{}", i % 4, (i / 4) % 2)).unwrap());
+        }
+    });
+    let w = fx.fake.world();
+    assert!(w.stats.max_in_flight >= 3, "parallel: {}", w.stats.max_in_flight);
+    for p in 0..4 {
+        for d in [
+            format!("p{p}"),
+            format!("p{p}/q"),
+            format!("p{p}/q/r0"),
+            format!("p{p}/q/r1"),
+        ] {
+            let n = w.folder_count(GROOT, &format!("Rustash/Docs/{d}"));
+            assert_eq!(n, 1, "{d}");
+            assert!(
+                !w.find(GROOT, &format!("Rustash/Docs/{d}"))
+                    .unwrap()
+                    .id
+                    .starts_with("gen")
+            );
+        }
+    }
+}
+
+/// A level wider than one listing batch: split over several requests (sent
+/// in parallel), same result.
+#[test]
+fn drive_listing_splits_wide_levels() {
+    let mut fx = Fx::with_tuning(|t| t.page_size = 1000);
+    fx.sign_in(Provider::Google);
+    for i in 0..120 {
+        fx.write(&format!("w{i:03}/f.txt"), b"w");
+    }
+    let cfg = fx.config(TargetKind::Gdrive, "");
+    assert_eq!(fx.run(&cfg).exit_code, 0);
+    let b = open_with(&fx.target(TargetKind::Gdrive), Some(&fx.cloud)).unwrap();
+    let before = fx.fake.world().stats.requests.len();
+    let l = b.list(&Cancel::new()).unwrap();
+    let n = drive_reqs(&fx.fake.world().stats.requests[before..]);
+    let mut got: Vec<(String, bool)> = l
+        .entries
+        .iter()
+        .map(|e| (e.rel.clone(), e.kind == rustash_core::backend::EntryKind::Dir))
+        .collect();
+    got.sort();
+    assert_eq!(got, fake_tree(&fx));
+    assert_eq!(got.len(), 240);
+    // The root, then 120 folders in batches of 50, 50 and 20.
+    assert_eq!(n.lookups, 4, "{n:?}");
+}
+
+/// One Drive upload scenario for the concurrency measurement.
+struct UploadLoad {
+    files: usize,
+    /// Size of each file; large loads vary it (×0.5 to ×1.5) so that files
+    /// do not finish in lockstep waves.
+    size: usize,
+    vary: bool,
+    stream_bps: u64,
+    link_bps: u64,
+}
+
+/// Run a first backup of `load` at `concurrency` parallel uploads, with
+/// 50 ms latency per request and the write pacer at 30/s (Google's ~3/s,
+/// with time compressed 10×). Returns (seconds, most uploads in flight).
+fn timed_drive_upload(load: &UploadLoad, concurrency: u32) -> (f64, u32) {
+    let mut fx = Fx::with_tuning(|t| {
+        t.g_writes_per_s = 30.0;
+        t.g_write_burst = 10;
+    });
+    fx.sign_in(Provider::Google);
+    for i in 0..load.files {
+        let size = if load.vary {
+            load.size / 2 + load.size * (i * 37 % 11) / 10
+        } else {
+            load.size
+        };
+        fx.write(&format!("f{i:03}.bin"), &pattern(size, i as u8));
+    }
+    let cfg = fx.config(
+        TargetKind::Gdrive,
+        &format!("[providers.gdrive]\nconcurrency = {concurrency}\n"),
+    );
+    {
+        let mut w = fx.fake.world();
+        w.faults.delay_ms = 50;
+        w.faults.upload_stream_bps = load.stream_bps;
+        w.faults.upload_link_bps = load.link_bps;
+    }
+    let t0 = std::time::Instant::now();
+    let r = fx.run(&cfg);
+    let secs = t0.elapsed().as_secs_f64();
+    assert_eq!((r.exit_code, job(&r).copied as usize), (0, load.files), "{r:?}");
+    (secs, fx.fake.world().stats.max_uploads_in_flight)
+}
+
+/// Measurement (not run by default): `cargo test -p rustash-backends --test
+/// cloud measure_drive_upload_concurrency -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement, about 2 minutes"]
+fn measure_drive_upload_concurrency() {
+    const MIB: u64 = 1024 * 1024;
+    let loads = [
+        (
+            "small: 90 × 8 KiB",
+            UploadLoad {
+                files: 90,
+                size: 8 * 1024,
+                vary: false,
+                stream_bps: 2 * MIB,
+                link_bps: 24 * MIB,
+            },
+        ),
+        (
+            "large, per-stream bound: 24 × ~2 MiB, 1 MiB/s per stream, 24 MiB/s link",
+            UploadLoad {
+                files: 24,
+                size: 2 * MIB as usize,
+                vary: true,
+                stream_bps: MIB,
+                link_bps: 24 * MIB,
+            },
+        ),
+        (
+            "large, fast link: 24 × ~2 MiB, 2 MiB/s per stream, 24 MiB/s link",
+            UploadLoad {
+                files: 24,
+                size: 2 * MIB as usize,
+                vary: true,
+                stream_bps: 2 * MIB,
+                link_bps: 24 * MIB,
+            },
+        ),
+        (
+            "large, home uplink: 24 × ~2 MiB, 2 MiB/s per stream, 6 MiB/s link",
+            UploadLoad {
+                files: 24,
+                size: 2 * MIB as usize,
+                vary: true,
+                stream_bps: 2 * MIB,
+                link_bps: 6 * MIB,
+            },
+        ),
+    ];
+    for (name, load) in &loads {
+        for c in [4, 6, 8, 12] {
+            let (secs, peak) = timed_drive_upload(load, c);
+            eprintln!("MEASURE | {name} | concurrency {c:>2} | {secs:>6.2} s | peak uploads in flight {peak}");
+        }
+    }
+}
+
+/// Drive uploads run as many at once as configured, never more: the
+/// default (8), `[providers.gdrive] concurrency`, and a value clamped to 12.
+#[test]
+fn drive_upload_concurrency_follows_the_config() {
+    for (extra, want) in [
+        ("", 8),
+        ("[providers.gdrive]\nconcurrency = 6\n", 6),
+        ("[providers.gdrive]\nconcurrency = 40\n", 12),
+        ("[settings]\nconcurrency = 2\n", 2),
+    ] {
+        let mut fx = Fx::new();
+        fx.sign_in(Provider::Google);
+        for i in 0..30 {
+            fx.write(&format!("f{i:02}.bin"), &pattern(200 * 1024, i as u8));
+        }
+        let cfg = fx.config(TargetKind::Gdrive, extra);
+        fx.fake.world().faults.delay_ms = 40;
+        let r = fx.run(&cfg);
+        assert_eq!((r.exit_code, job(&r).copied), (0, 30), "{extra}: {r:?}");
+        let peak = fx.fake.world().stats.max_uploads_in_flight;
+        assert_eq!(peak, want, "{extra:?}: peak uploads in flight");
+    }
+}
+
+/// At the highest concurrency, Drive writes still keep to the limiter:
+/// no one-second window holds more than the rate plus the burst.
+#[test]
+fn drive_write_limiter_holds_at_high_concurrency() {
+    let mut fx = Fx::with_tuning(|t| {
+        t.g_writes_per_s = 20.0;
+        t.g_write_burst = 5;
+    });
+    fx.sign_in(Provider::Google);
+    for i in 0..60 {
+        fx.write(&format!("d{}/f{i:02}.txt", i % 6), b"s");
+    }
+    // A resumable upload too: its chunks are not writes.
+    fx.write("big.bin", &pattern(1_500_000, 3));
+    let cfg = fx.config(TargetKind::Gdrive, "[providers.gdrive]\nconcurrency = 12\n");
+    fx.fake.world().faults.delay_ms = 10;
+    let before = fx.fake.world().stats.requests.len();
+    let r = fx.run(&cfg);
+    assert_eq!((r.exit_code, job(&r).copied), (0, 61), "{r:?}");
+    let w = fx.fake.world();
+    let writes: Vec<std::time::Instant> = w.stats.requests[before..]
+        .iter()
+        .zip(&w.stats.request_times[before..])
+        .filter(|(r, _)| !r.starts_with("GET ") && !r.contains("/upload/google/"))
+        .map(|(_, t)| *t)
+        .collect();
+    assert!(writes.len() >= 60 + 6 + 2, "{}", writes.len());
+    let worst = writes
+        .iter()
+        .map(|t0| {
+            writes
+                .iter()
+                .filter(|t| **t >= *t0 && t.duration_since(*t0) < Duration::from_secs(1))
+                .count()
+        })
+        .max()
+        .unwrap();
+    // 20/s plus a burst of 5, and one for timing slack at the window edges.
+    assert!(worst <= 26, "{worst} writes within one second");
+    // Paced: 68+ writes at 20/s after a burst of 5 take about 3 s or more.
+    let span = writes.last().unwrap().duration_since(writes[0]);
+    assert!(span >= Duration::from_millis(2800), "{span:?}");
 }

@@ -65,6 +65,20 @@ pub const TREE_DEPTH_MAX: u8 = 8;
 /// Default [`Settings::source_tree_depth`].
 pub const TREE_DEPTH_DEFAULT: u8 = 2;
 
+/// Google Drive parallel uploads (`[providers.gdrive] concurrency`):
+/// default, smallest and largest. See [`Config::concurrency_for`]. Each
+/// large upload in flight holds one resumable chunk (32 MiB) in memory, so
+/// 8 means up to 256 MiB, 12 up to 384 MiB.
+pub const GDRIVE_CONCURRENCY_DEFAULT: u32 = 8;
+pub const GDRIVE_CONCURRENCY_MIN: u32 = 1;
+pub const GDRIVE_CONCURRENCY_MAX: u32 = 12;
+/// Google Drive write requests per second (`[providers.gdrive]
+/// writes_per_second`): default, smallest and largest. Google throttles
+/// sustained writes beyond about 3/s per user.
+pub const GDRIVE_WRITES_PER_S_DEFAULT: f64 = 3.0;
+pub const GDRIVE_WRITES_PER_S_MIN: f64 = 0.5;
+pub const GDRIVE_WRITES_PER_S_MAX: f64 = 10.0;
+
 /// Clamp a requested tree depth into `TREE_DEPTH_MIN..=TREE_DEPTH_MAX`.
 pub fn clamp_tree_depth(depth: i64) -> u8 {
     depth.clamp(TREE_DEPTH_MIN.into(), TREE_DEPTH_MAX.into()) as u8
@@ -187,6 +201,25 @@ pub struct ProviderSettings {
     /// Advanced: override the shipped OAuth client ID (Google Drive / OneDrive only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// Advanced, Google Drive only: parallel uploads, 1–12 (out-of-range
+    /// values are clamped). Unset: see [`Config::concurrency_for`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<u32>,
+    /// Advanced, Google Drive only: write requests per second for all
+    /// Drive destinations together, 0.5–10 (clamped; default 3). Read it
+    /// through [`ProviderSettings::gdrive_writes_per_second`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writes_per_second: Option<f64>,
+}
+
+impl ProviderSettings {
+    /// `writes_per_second`, clamped into range (default if unset or not a number).
+    pub fn gdrive_writes_per_second(&self) -> f64 {
+        match self.writes_per_second {
+            Some(v) if !v.is_nan() => v.clamp(GDRIVE_WRITES_PER_S_MIN, GDRIVE_WRITES_PER_S_MAX),
+            _ => GDRIVE_WRITES_PER_S_DEFAULT,
+        }
+    }
 }
 
 impl Default for ProviderSettings {
@@ -196,6 +229,8 @@ impl Default for ProviderSettings {
         Self {
             enabled: true,
             client_id: None,
+            concurrency: None,
+            writes_per_second: None,
         }
     }
 }
@@ -618,6 +653,30 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 }
 
 impl Config {
+    /// Parallel transfers per target of this kind.
+    ///
+    /// Google Drive has its own value: its uploads are paced by the write
+    /// limiter and wait on latency more than on bandwidth, so a few more of
+    /// them in flight pay off. `[providers.gdrive] concurrency` if set
+    /// (clamped to 1–12); otherwise at least [`GDRIVE_CONCURRENCY_DEFAULT`],
+    /// or `settings.concurrency` where that is higher (up to 12) or was
+    /// turned down below its default (a lower setting is respected).
+    /// Every other kind: `settings.concurrency`.
+    pub fn concurrency_for(&self, kind: TargetKind) -> u32 {
+        let global = self.settings.concurrency.max(1);
+        if kind != TargetKind::Gdrive {
+            return global;
+        }
+        if let Some(c) = self.providers.gdrive.concurrency {
+            return c.clamp(GDRIVE_CONCURRENCY_MIN, GDRIVE_CONCURRENCY_MAX);
+        }
+        if global < Settings::default().concurrency {
+            global
+        } else {
+            global.clamp(GDRIVE_CONCURRENCY_DEFAULT, GDRIVE_CONCURRENCY_MAX)
+        }
+    }
+
     /// Check the rules from plan §7.3. Returns every problem found.
     ///
     /// Path containment is checked lexically (paths may not exist yet, e.g.
@@ -967,6 +1026,49 @@ mod tests {
             c.validate()
                 .iter()
                 .any(|i| matches!(i, ConfigIssue::NotAFilePath { .. }))
+        );
+    }
+
+    #[test]
+    fn drive_concurrency_and_write_rate_are_clamped() {
+        let mut c = parse_str("version = 1\n").unwrap();
+        // Default: Drive gets its own default, every other kind the setting.
+        assert_eq!(c.settings.concurrency, 4);
+        assert_eq!(c.concurrency_for(TargetKind::Gdrive), GDRIVE_CONCURRENCY_DEFAULT);
+        assert_eq!(c.concurrency_for(TargetKind::Onedrive), 4);
+        assert_eq!(c.concurrency_for(TargetKind::Local), 4);
+        assert_eq!(c.concurrency_for(TargetKind::Icloud), 4);
+        // A global setting turned down is respected; turned up, followed up to 12.
+        for (global, drive) in [(1, 1), (3, 3), (4, 8), (8, 8), (10, 10), (16, 12)] {
+            c.settings.concurrency = global;
+            assert_eq!(c.concurrency_for(TargetKind::Gdrive), drive, "global {global}");
+            assert_eq!(c.concurrency_for(TargetKind::Onedrive), global);
+        }
+        // The provider setting wins, clamped to 1–12.
+        c.settings.concurrency = 2;
+        for (set, drive) in [(0, 1), (1, 1), (6, 6), (12, 12), (50, 12)] {
+            c.providers.gdrive.concurrency = Some(set);
+            assert_eq!(c.concurrency_for(TargetKind::Gdrive), drive, "set {set}");
+        }
+        c.providers.onedrive.concurrency = Some(9);
+        assert_eq!(c.concurrency_for(TargetKind::Onedrive), 2, "Google Drive only");
+
+        let mut p = ProviderSettings::default();
+        assert_eq!(p.gdrive_writes_per_second(), 3.0);
+        for (set, got) in [(0.0, 0.5), (-1.0, 0.5), (2.5, 2.5), (99.0, 10.0), (f64::NAN, 3.0)] {
+            p.writes_per_second = Some(set);
+            assert_eq!(p.gdrive_writes_per_second(), got, "set {set}");
+        }
+
+        // From TOML; unset keys are not written back.
+        let c = parse_str("version = 1\n[providers.gdrive]\nconcurrency = 99\nwrites_per_second = 2.5\n").unwrap();
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+        assert_eq!(c.concurrency_for(TargetKind::Gdrive), 12);
+        assert_eq!(c.providers.gdrive.gdrive_writes_per_second(), 2.5);
+        let text = toml::to_string(&parse_str("version = 1\n").unwrap()).unwrap();
+        assert!(
+            !text.contains("writes_per_second") && !text.contains("concurrency = 8"),
+            "{text}"
         );
     }
 

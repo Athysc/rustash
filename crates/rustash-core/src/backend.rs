@@ -76,6 +76,11 @@ pub struct Capabilities {
     /// An upload creates its missing parent folders itself (rclone on
     /// iCloud), so folders that receive files need no separate creation.
     pub put_creates_parents: bool,
+    /// [`Backend::mkdir_all`] may run concurrently for different paths
+    /// without ever creating a folder twice (Google Drive: per-path locks),
+    /// so the executor creates folders level by level in parallel, as for
+    /// [`Self::slow_metadata`] destinations.
+    pub parallel_mkdir: bool,
 }
 
 impl Capabilities {
@@ -96,6 +101,7 @@ impl Capabilities {
             unix_permissions: false,
             max_concurrency: Some(4),
             put_creates_parents: true,
+            parallel_mkdir: false,
         }
     }
 

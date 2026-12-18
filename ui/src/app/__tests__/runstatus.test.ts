@@ -101,6 +101,13 @@ describe("run status bar", () => {
     expect(statusLine(r, T0).text).toBe("Reading what is already in Google Drive/x…");
   });
 
+  it("calls Google Drive's folder step after the uploads the empty folders", () => {
+    const r = withJobs(run({ activeJob: 3 }), job(3, { kind: "gdrive", location: "Google Drive/x", phase: "folders", phaseCount: 10, foldersDone: 4, started: true }));
+    expect(statusLine(r, T0).text).toBe("Creating empty folders on Google Drive: 4 of 10");
+    r.jobs.get(3)!.kind = "onedrive";
+    expect(statusLine(r, T0).text).toBe("Creating folders on OneDrive: 4 of 10");
+  });
+
   it("warns after a silence, with the backend's latest detail", () => {
     const r = withJobs(run({ activeJob: 2 }), job(2, { kind: "icloud", location: "iCloud Drive/x", phase: "folders", phaseCount: 5 }));
     expect(statusLine(r, T0 + (STALL_SECS - 1) * 1000).tone).toBe("");

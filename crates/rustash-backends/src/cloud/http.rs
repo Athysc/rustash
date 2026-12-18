@@ -53,6 +53,65 @@ impl RetryPolicy {
     }
 }
 
+/// Client-side pacing of write requests (a token bucket): Google Drive
+/// answers `403 rateLimitExceeded` / `userRateLimitExceeded` to sustained
+/// writes beyond about 3 per second per user, and a burst of those costs
+/// long backoffs. Shared by every Drive destination of a run (one account).
+#[derive(Debug)]
+pub struct WritePacer {
+    per_s: f64,
+    burst: f64,
+    /// (tokens, last refill). Tokens go negative: each caller reserves its
+    /// slot, then waits for it outside the lock (first come, first served).
+    state: std::sync::Mutex<(f64, std::time::Instant)>,
+}
+
+impl WritePacer {
+    /// `per_s` writes per second on average, `burst` at once after a pause.
+    /// `None` (no pacing) if `per_s` is not positive.
+    pub fn new(per_s: f64, burst: u32) -> Option<Arc<Self>> {
+        if per_s.is_nan() || per_s <= 0.0 {
+            return None;
+        }
+        let burst = f64::from(burst.max(1));
+        Some(Arc::new(Self {
+            per_s,
+            burst,
+            state: std::sync::Mutex::new((burst, std::time::Instant::now())),
+        }))
+    }
+
+    /// Reserve one write; the time to wait before sending it.
+    fn reserve(&self) -> Duration {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = std::time::Instant::now();
+        let refill = now.saturating_duration_since(g.1).as_secs_f64() * self.per_s;
+        g.0 = (g.0 + refill).min(self.burst) - 1.0;
+        g.1 = now;
+        if g.0 >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(-g.0 / self.per_s)
+        }
+    }
+
+    /// Wait for a write slot (stops on Cancel).
+    pub fn acquire(&self, cancel: &Cancel) -> Result<(), BackendError> {
+        let wait = self.reserve();
+        if wait.is_zero() {
+            return Ok(());
+        }
+        sleep_cancellable(wait, cancel)
+    }
+}
+
+/// Requests that count against Google's write quota: authenticated calls
+/// that change something. Upload chunks to a session URL (no bearer token)
+/// carry data of a write already counted when the session was opened.
+fn is_write(c: &Call<'_>) -> bool {
+    c.auth && !matches!(c.method, "GET" | "HEAD")
+}
+
 /// A finished HTTP exchange.
 pub struct Resp {
     pub status: u16,
@@ -61,6 +120,16 @@ pub struct Resp {
 }
 
 impl Resp {
+    /// A response with this status and JSON body (unit tests).
+    #[cfg(test)]
+    pub fn for_tests(status: u16, body: &str) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
     pub fn ok(&self) -> bool {
         (200..300).contains(&self.status)
     }
@@ -161,6 +230,8 @@ pub struct Api {
     on_expired: OnExpired,
     /// Google signals throttling with 403 + reason.
     google: bool,
+    /// Paces write requests ([`WritePacer`]); `None` = no pacing.
+    pacer: Option<Arc<WritePacer>>,
 }
 
 /// Map an [`AuthError`] to a backend error (sign-in problems are exit 3).
@@ -237,7 +308,14 @@ impl Api {
             retry,
             on_expired,
             google,
+            pacer: None,
         }
+    }
+
+    /// Pace this client's write requests (Google Drive).
+    pub fn with_pacer(mut self, pacer: Option<Arc<WritePacer>>) -> Self {
+        self.pacer = pacer;
+        self
     }
 
     fn provider_label(&self) -> &'static str {
@@ -315,6 +393,12 @@ impl Api {
             }
             attempt += 1;
             let last = !c.retry || attempt >= self.retry.attempts;
+            // Every attempt counts against the quota, retries included.
+            if let Some(p) = &self.pacer
+                && is_write(c)
+            {
+                p.acquire(cancel)?;
+            }
             match self.once(c, token.as_deref()) {
                 Err(e) => {
                     if last {
@@ -444,5 +528,54 @@ mod tests {
         );
         let p = RetryPolicy::default();
         assert!(p.backoff(20) <= p.max_delay);
+    }
+
+    #[test]
+    fn write_pacer_allows_a_burst_then_paces() {
+        assert!(WritePacer::new(0.0, 10).is_none());
+        let p = WritePacer::new(50.0, 3).unwrap();
+        let cancel = Cancel::new();
+        let t0 = std::time::Instant::now();
+        // 3 at once (the burst), then 10 more at 50/s: about 200 ms.
+        for _ in 0..13 {
+            p.acquire(&cancel).unwrap();
+        }
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(180), "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn write_pacer_is_shared_and_cancellable() {
+        let p = WritePacer::new(20.0, 1).unwrap();
+        let cancel = Cancel::new();
+        let t0 = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..3 {
+                        p.acquire(&cancel).unwrap();
+                    }
+                });
+            }
+        });
+        // 12 writes from 4 threads at 20/s (burst 1): at least 11 × 50 ms.
+        assert!(t0.elapsed() >= Duration::from_millis(500), "{:?}", t0.elapsed());
+        // A long queue: Cancel stops the wait at once.
+        let slow = WritePacer::new(0.1, 1).unwrap();
+        slow.acquire(&cancel).unwrap();
+        cancel.cancel();
+        let t1 = std::time::Instant::now();
+        assert!(matches!(slow.acquire(&cancel), Err(BackendError::Cancelled)));
+        assert!(t1.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn only_authenticated_changes_are_paced_writes() {
+        assert!(is_write(&Call::new("POST", "x")));
+        assert!(is_write(&Call::new("PATCH", "x")));
+        assert!(is_write(&Call::new("DELETE", "x")));
+        assert!(!is_write(&Call::new("GET", "x")));
+        assert!(!is_write(&Call::new("PUT", "x").no_auth()));
     }
 }

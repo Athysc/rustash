@@ -506,28 +506,80 @@ mod tests {
         assert_eq!(m.client_id, clients::MICROSOFT_CLIENT_ID);
     }
 
-    #[test]
-    fn authorize_url_has_pkce_and_offline_access() {
-        let c = OAuthClient::new(
-            Provider::Google,
-            "cid".into(),
-            Some(SecretString::from("s".to_owned())),
-            Endpoints::production(Provider::Google),
-        );
-        let p = Pkce::new();
-        let u = c.authorize_url("http://127.0.0.1:5555/", &p, "st");
-        assert!(u.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
+    /// The authorize URL carries exactly the expected parameters, correctly
+    /// encoded, and never the client secret (it is only sent to the token
+    /// endpoint). Checked by parameter, not by substring: the secret used to
+    /// be `"s"` and the check `!contains("s&")`, which failed whenever the
+    /// random PKCE challenge ended in `s` (1 run in 64).
+    fn check_authorize_url(c: &OAuthClient, p: &Pkce, secret: &str) -> String {
+        let u = c.authorize_url("http://127.0.0.1:5555/", p, "st");
+        assert!(u.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"), "{u}");
+        // Encoded as expected on the wire.
         for needle in [
+            "redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2F",
             "code_challenge_method=S256",
             "access_type=offline",
-            "state=st",
-            "redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2F",
-            "drive.file",
         ] {
             assert!(u.contains(needle), "{needle} missing in {u}");
         }
-        assert!(!u.contains("s&"), "no secret in the URL");
+        let parsed = url::Url::parse(&u).unwrap();
+        let mut params: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+        params.sort();
+        let scope = c.scopes();
+        let mut want: Vec<(String, String)> = [
+            ("access_type", "offline"),
+            ("client_id", "cid"),
+            ("code_challenge", p.challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("prompt", "consent"),
+            ("redirect_uri", "http://127.0.0.1:5555/"),
+            ("response_type", "code"),
+            ("scope", scope.as_str()),
+            ("state", "st"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        want.sort();
+        assert_eq!(params, want, "{u}");
+        assert!(scope.contains("drive.file"), "{scope}");
+        // No secret: no such parameter, no parameter carrying it, nowhere in
+        // the URL (the secret is distinctive enough for a substring check).
+        assert!(!params.iter().any(|(k, _)| k.contains("secret")), "{u}");
+        assert!(!params.iter().any(|(_, v)| v.contains(secret)), "{u}");
+        assert!(!u.contains(secret), "{u}");
+        u
+    }
+
+    #[test]
+    fn authorize_url_has_pkce_and_offline_access() {
+        const SECRET: &str = "GOCSPX-test-secret-9f3c";
+        let c = OAuthClient::new(
+            Provider::Google,
+            "cid".into(),
+            Some(SecretString::from(SECRET.to_owned())),
+            Endpoints::production(Provider::Google),
+        );
         assert!(format!("{c:?}").contains("[redacted]"));
+        assert!(!format!("{c:?}").contains(SECRET));
+        // Many random challenges (every final character turns up).
+        for _ in 0..2000 {
+            check_authorize_url(&c, &Pkce::new(), SECRET);
+        }
+        // The case that made the old check flaky: a challenge ending in `s`,
+        // so the URL holds `…s&code_challenge_method=…`.
+        let p = (0..)
+            .map(|i| {
+                let verifier = format!("verifier-{i}");
+                Pkce {
+                    challenge: challenge_s256(&verifier),
+                    verifier: SecretString::from(verifier),
+                }
+            })
+            .find(|p| p.challenge.ends_with('s'))
+            .unwrap();
+        let u = check_authorize_url(&c, &p, SECRET);
+        assert!(u.contains("s&"), "the old `!contains(\"s&\")` check fails here: {u}");
     }
 
     #[test]

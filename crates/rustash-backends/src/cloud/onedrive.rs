@@ -571,6 +571,7 @@ impl Backend for OneDriveBackend {
             name_rules: NameRules::Windows,
             slow_metadata: false,
             put_creates_parents: false,
+            parallel_mkdir: false,
             symlinks: false,
             unix_permissions: false,
             max_concurrency: Some(4),

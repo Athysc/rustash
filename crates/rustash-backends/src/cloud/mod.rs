@@ -12,7 +12,7 @@ pub mod http;
 pub mod icloud;
 pub mod onedrive;
 
-use http::{Api, RetryPolicy};
+use http::{Api, RetryPolicy, WritePacer};
 use rustash_auth::{AuthError, Endpoints, OAuthClient, Provider, TokenSource, session};
 use rustash_core::model::TargetKind;
 use rustash_core::state::StateDb;
@@ -52,6 +52,12 @@ pub struct Tuning {
     pub g_chunk: usize,
     pub retry: RetryPolicy,
     pub page_size: u32,
+    /// Google Drive: write requests per second, on average, for all Drive
+    /// destinations together (Google throttles sustained writes beyond
+    /// about 3/s per user). 0 = no pacing.
+    pub g_writes_per_s: f64,
+    /// Google Drive: writes sent at once after a pause.
+    pub g_write_burst: u32,
 }
 
 impl Default for Tuning {
@@ -63,11 +69,22 @@ impl Default for Tuning {
             g_chunk: 128 * 256 * 1024,
             retry: RetryPolicy::default(),
             page_size: 1000,
+            g_writes_per_s: rustash_core::config::GDRIVE_WRITES_PER_S_DEFAULT,
+            g_write_burst: 10,
         }
     }
 }
 
 impl Tuning {
+    /// Defaults, with the values the config may change
+    /// (`[providers.gdrive] writes_per_second`).
+    pub fn for_config(config: &rustash_core::Config) -> Self {
+        Self {
+            g_writes_per_s: config.providers.gdrive.gdrive_writes_per_second(),
+            ..Self::default()
+        }
+    }
+
     /// Small chunks and fast retries for tests.
     pub fn for_tests() -> Self {
         Self {
@@ -77,6 +94,9 @@ impl Tuning {
             g_chunk: 256 * 1024,
             retry: RetryPolicy::fast(),
             page_size: 3,
+            // No pacing: the fake does not throttle (tests that check pacing set it).
+            g_writes_per_s: 0.0,
+            g_write_burst: 10,
         }
     }
 }
@@ -120,7 +140,7 @@ impl CloudOptions {
             gdrive_client_id: config.providers.gdrive.client_id.clone(),
             onedrive_client_id: config.providers.onedrive.client_id.clone(),
             fake_base: None,
-            tuning: Tuning::default(),
+            tuning: Tuning::for_config(config),
             prompt: None,
         })
     }
@@ -135,6 +155,8 @@ pub struct Cloud {
     tokens: Mutex<HashMap<Provider, Arc<TokenSource>>>,
     /// The shared rclone sidecar for iCloud targets.
     icloud: icloud::Runtime,
+    /// Paces Google Drive writes across all Drive destinations.
+    g_pacer: Option<Arc<WritePacer>>,
 }
 
 impl std::fmt::Debug for Cloud {
@@ -147,7 +169,9 @@ impl std::fmt::Debug for Cloud {
 
 impl Cloud {
     pub fn new(opts: CloudOptions) -> Arc<Self> {
+        let g_pacer = WritePacer::new(opts.tuning.g_writes_per_s, opts.tuning.g_write_burst);
         Arc::new(Self {
+            g_pacer,
             opts,
             vault: Mutex::new(None),
             given: Mutex::new(None),
@@ -301,6 +325,11 @@ impl Cloud {
             on_expired,
             p == Provider::Google,
             production,
-        ))
+        )
+        .with_pacer(if p == Provider::Google {
+            self.g_pacer.clone()
+        } else {
+            None
+        }))
     }
 }

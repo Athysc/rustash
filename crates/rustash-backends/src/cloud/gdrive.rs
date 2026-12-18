@@ -6,7 +6,14 @@
 //!   `remote_dirs`; every id is refreshed by the listing at the start of a
 //!   job). Duplicates are reported and left alone, never guessed.
 //! - The job root is the target's `path` under "My Drive" (e.g.
-//!   `Rustash/Documents`), created on the first run.
+//!   `Rustash/Documents`), created on the first run. A root made by this
+//!   run is known to be empty, so nothing below it is looked up first.
+//! - Folders are created under ids from `files.generateIds`, given to
+//!   their path first: a create retried after a timeout answers `409`
+//!   instead of making a second folder. One creator per path at a time;
+//!   different folders are created in parallel. Uploads create their parent
+//!   folders; only empty folders are created separately, after the files.
+//!   Writes are paced (about 3/s, `Tuning::g_writes_per_s`).
 //! - Small files: one multipart upload (metadata + content). Larger files:
 //!   **resumable sessions** (chunks of a multiple of 256 KiB), resumed from
 //!   SQLite (`upload_sessions`) after an interruption if the source is
@@ -39,8 +46,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const FIELDS: &str = "id,name,mimeType,size,modifiedTime,md5Checksum,parents";
-/// Folders listed at once at the start of a job.
+/// Listing requests sent at once at the start of a job.
 const LIST_WORKERS: usize = 6;
+/// Folders whose children one listing request asks for
+/// (`'a' in parents or 'b' in parents …`). Google documents no limit on the
+/// query; its front ends refuse URLs of several KB, and rclone's Drive
+/// backend has grouped 50 parents per query for years. 50 Drive ids (about
+/// 33 characters) make a query of about 2.5 KB, 3 KB URL-encoded.
+const LIST_BATCH: usize = 50;
+/// Upper bound for the parents part of one query, in characters, should
+/// ids ever be longer than today.
+const LIST_QUERY_BUDGET: usize = 3000;
 /// Drive resumable sessions live about a week.
 const SESSION_TTL_S: i64 = 6 * 24 * 3600;
 
@@ -48,6 +64,26 @@ const SESSION_TTL_S: i64 = 6 * 24 * 3600;
 struct Node {
     id: String,
     folder: bool,
+}
+
+/// The id given to a folder path before it is created, and the
+/// [`GDriveBackend::id_generation`] it was given in.
+type Slot = Option<(String, u64)>;
+
+/// Folder ids fetched per `files.generateIds` call.
+const ID_BATCH: usize = 100;
+
+/// A `400` on a folder create that carried an id: could the id be the
+/// reason? Google documents no error reason for a rejected supplied id, so
+/// any 400 qualifies unless the error names another field or parameter as
+/// its `location` (e.g. `name`, `parents`, `fields`). The caller then
+/// confirms by sending the same create without the id.
+fn may_be_about_the_id(r: &Resp) -> bool {
+    let v = r.json();
+    match v["error"]["errors"][0]["location"].as_str() {
+        Some(loc) => loc.eq_ignore_ascii_case("id"),
+        None => true,
+    }
 }
 
 /// A job root in Google Drive.
@@ -60,9 +96,24 @@ pub struct GDriveBackend {
     state: Mutex<Option<StateDb>>,
     /// rel (job-root relative, `""` = root) → node.
     ids: Mutex<HashMap<String, Node>>,
-    /// Serialises folder creation: Drive allows duplicate names, so two
-    /// workers creating the same folder would otherwise make two.
-    mkdir: Mutex<()>,
+    /// One slot per folder path being created (`""` = the job root, `/a/b` =
+    /// a segment of the root's own path under My Drive): the folder id given
+    /// to that path before it is created ([`Slot`]). Drive allows duplicate
+    /// names, but not duplicate ids: a create retried after a lost reply, or
+    /// sent again by another worker, answers `409` instead of making a
+    /// second folder. Holding the slot also keeps the other workers from
+    /// sending that same create in vain (each one would cost a write).
+    /// Different folders (siblings) are created at the same time.
+    folder_slots: Mutex<HashMap<String, Arc<Mutex<Slot>>>>,
+    /// Unused ids from `files.generateIds`.
+    id_pool: Mutex<Vec<String>>,
+    /// `files.generateIds` was refused, or Drive rejected a supplied folder
+    /// id ([`Self::create_folder`]): for the rest of the run, folders are
+    /// created without ids (still one creator per path, through the slots).
+    no_generated_ids: std::sync::atomic::AtomicBool,
+    /// Bumped whenever cached paths are dropped ([`Self::forget`],
+    /// [`Self::invalidate_all`]): ids given out before no longer apply.
+    id_generation: AtomicU64,
     /// After a complete listing of the job root ([`Backend::list`]): the
     /// paths it could not vouch for (names shared by several items, folders
     /// not descended into). Any other path missing from `ids` does not
@@ -129,6 +180,27 @@ fn par_map<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R + 
         .collect()
 }
 
+/// Split a level's folders into listing batches: at most [`LIST_BATCH`]
+/// folders, and at most [`LIST_QUERY_BUDGET`] characters of query, each.
+fn list_batches(level: &[(String, String)]) -> Vec<&[(String, String)]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut len = 0;
+    for (i, (id, _)) in level.iter().enumerate() {
+        let clause = id.len() + " in parents or ''".len();
+        if i > start && (i - start == LIST_BATCH || len + clause > LIST_QUERY_BUDGET) {
+            out.push(&level[start..i]);
+            start = i;
+            len = 0;
+        }
+        len += clause;
+    }
+    if start < level.len() {
+        out.push(&level[start..]);
+    }
+    out
+}
+
 fn multipart_body(meta: &Value, data: &[u8], boundary: &str) -> Vec<u8> {
     let mut b = Vec::with_capacity(data.len() + 512);
     b.extend_from_slice(format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n").as_bytes());
@@ -162,7 +234,10 @@ impl GDriveBackend {
             api: OnceLock::new(),
             state: Mutex::new(None),
             ids: Mutex::new(HashMap::new()),
-            mkdir: Mutex::new(()),
+            folder_slots: Mutex::new(HashMap::new()),
+            id_pool: Mutex::new(Vec::new()),
+            no_generated_ids: std::sync::atomic::AtomicBool::new(false),
+            id_generation: AtomicU64::new(0),
             listed: Mutex::new(None),
             run_cancel: OnceLock::new(),
         }
@@ -211,6 +286,8 @@ impl GDriveBackend {
             .unwrap_or_else(|p| p.into_inner())
             .retain(|k, _| !names::is_within(k, rel));
         self.with_state(|s| s.forget_remote_dirs(&self.target_id, rel));
+        // A path created again (after a move or delete) needs a new id.
+        self.id_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// After a 404 on a cached id: drop every cached id (they are re-read).
@@ -218,17 +295,59 @@ impl GDriveBackend {
         self.ids.lock().unwrap_or_else(|p| p.into_inner()).clear();
         *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.with_state(|s| s.forget_remote_dirs(&self.target_id, ""));
+        self.id_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Children of a folder (all pages).
     fn list_children(&self, folder_id: &str, extra: &str, cancel: &Cancel) -> BResult<Vec<Value>> {
+        self.list_query(
+            &format!("'{}' in parents", q_escape(folder_id)),
+            folder_id,
+            extra,
+            cancel,
+        )
+    }
+
+    /// Children of several folders in one query (all pages), by parent id.
+    /// Under `drive.file` each item has one parent; an item whose parent is
+    /// not among `folder_ids` is ignored.
+    fn list_children_of(&self, folder_ids: &[&str], cancel: &Cancel) -> BResult<HashMap<String, Vec<Value>>> {
+        let parents = folder_ids
+            .iter()
+            .map(|id| format!("'{}' in parents", q_escape(id)))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let parents = if folder_ids.len() > 1 {
+            format!("({parents})")
+        } else {
+            parents
+        };
+        let first = folder_ids.first().copied().unwrap_or_default();
+        let mut by_parent: HashMap<String, Vec<Value>> = HashMap::new();
+        for v in self.list_query(&parents, first, "", cancel)? {
+            let parent = v["parents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .find(|p| folder_ids.contains(p));
+            if let Some(p) = parent {
+                by_parent.entry(p.to_owned()).or_default().push(v);
+            }
+        }
+        Ok(by_parent)
+    }
+
+    /// Items matching `parents` (a `… in parents` clause), not trashed, all pages.
+    /// `folder_id` names the folder (or first folder) in errors.
+    fn list_query(&self, parents: &str, folder_id: &str, extra: &str, cancel: &Cancel) -> BResult<Vec<Value>> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
             if cancel.is_cancelled() {
                 return Err(BackendError::Cancelled);
             }
-            let q = format!("'{}' in parents and trashed = false{extra}", q_escape(folder_id));
+            let q = format!("{parents} and trashed = false{extra}");
             let mut url =
                 url::Url::parse(&format!("{}/files", self.ep().api)).map_err(|e| BackendError::Other(e.to_string()))?;
             url.query_pairs_mut()
@@ -275,15 +394,121 @@ impl GDriveBackend {
         }
     }
 
-    fn create_folder(&self, parent_id: &str, name: &str, cancel: &Cancel) -> BResult<String> {
-        let r = self.send(
-            &Call::new("POST", format!("{}/files?fields=id", self.ep().api)).json(json!({
-                "name": name,
-                "mimeType": FOLDER_MIME,
-                "parents": [parent_id],
-            })),
-            cancel,
-        )?;
+    /// An unused id from `files.generateIds` (fetched [`ID_BATCH`] at a
+    /// time), or `None` where Drive refuses to generate ids.
+    fn take_id(&self, cancel: &Cancel) -> BResult<Option<String>> {
+        if self.no_generated_ids.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let mut pool = self.id_pool.lock().unwrap_or_else(|p| p.into_inner());
+        if pool.is_empty() {
+            let url = format!(
+                "{}/files/generateIds?count={ID_BATCH}&space=drive&type=files",
+                self.ep().api
+            );
+            let r = self.send(&Call::new("GET", url), cancel)?;
+            if !r.ok() {
+                if (400..500).contains(&r.status) && r.status != 401 {
+                    // Not throttling (retried by `send`): Drive will not give ids.
+                    tracing::warn!(
+                        "Google Drive did not generate ids (HTTP {}); creating folders without",
+                        r.status
+                    );
+                    self.no_generated_ids.store(true, Ordering::SeqCst);
+                    return Ok(None);
+                }
+                return Err(http_error("mkdir", "generated ids", &r));
+            }
+            pool.extend(
+                r.json()["ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned)),
+            );
+        }
+        Ok(pool.pop())
+    }
+
+    /// The slot of a folder path (see `folder_slots`).
+    fn folder_slot(&self, key: &str) -> Arc<Mutex<Slot>> {
+        self.folder_slots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(key.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// Create folder `name` in `parent_id` under the id its path was given
+    /// (`slot`, held locked by the caller; an id is given first if there is
+    /// none). Idempotent: retried after a timeout or a `5xx`, the same id is
+    /// sent again, and `409` (the first try did create it) counts as done
+    /// once the folder is confirmed to be that one.
+    fn create_folder(&self, parent_id: &str, name: &str, slot: &mut Slot, cancel: &Cancel) -> BResult<String> {
+        let generation = self.id_generation.load(Ordering::SeqCst);
+        if self.no_generated_ids.load(Ordering::SeqCst) {
+            // Ids were switched off (possibly while this path held one).
+            *slot = None;
+        } else if slot.as_ref().is_none_or(|(_, g)| *g != generation) {
+            *slot = self.take_id(cancel)?.map(|id| (id, generation));
+        }
+        let body = json!({
+            "name": name,
+            "mimeType": FOLDER_MIME,
+            "parents": [parent_id],
+        });
+        let post = |id: Option<&str>| {
+            let mut b = body.clone();
+            if let Some(id) = id {
+                b["id"] = json!(id);
+            }
+            self.send(
+                &Call::new("POST", format!("{}/files?fields=id", self.ep().api)).json(b),
+                cancel,
+            )
+        };
+        let mut r = post(slot.as_ref().map(|(id, _)| id.as_str()))?;
+        if r.status == 400 && slot.is_some() && may_be_about_the_id(&r) {
+            // Maybe Drive does not accept this supplied id. Only a 400 can
+            // mean that (a used id is a 409), and the same create without
+            // the id tells for sure: if it succeeds, the id was the problem;
+            // if it fails too, the 400 was about something else and ids stay
+            // on. Nothing was created by the rejected request, and this path
+            // is still held (slot lock), so this cannot make a duplicate.
+            let plain = post(None)?;
+            if plain.ok() {
+                *slot = None;
+                if !self.no_generated_ids.swap(true, Ordering::SeqCst) {
+                    let (reason, msg) = r.error_reason();
+                    tracing::warn!(
+                        "Google Drive rejected a pre-generated folder id (HTTP 400 {reason}: {msg}); \
+                         creating folders without ids for the rest of this run"
+                    );
+                }
+                self.id_pool.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            }
+            r = plain;
+        }
+        if r.status == 409
+            && let Some((id, _)) = slot.clone()
+        {
+            let v = self.get_meta(&id, cancel)?.unwrap_or_default();
+            let ours = is_folder(&v)
+                && v["trashed"].as_bool() != Some(true)
+                && v["name"].as_str() == Some(name)
+                && v["parents"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|x| x == parent_id));
+            if ours {
+                return Ok(id);
+            }
+            // The id is taken by something else: the next try gets a new one.
+            *slot = None;
+            return Err(BackendError::Other(format!(
+                "mkdir {name}: Google Drive already uses the folder id given to it; retried next run"
+            )));
+        }
         if !r.ok() {
             return Err(http_error("mkdir", name, &r));
         }
@@ -291,6 +516,13 @@ impl GDriveBackend {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| BackendError::Other("mkdir: no id returned".into()))
+    }
+
+    /// Create a segment of the job root's own path (`prefix` under My Drive).
+    fn create_root_segment(&self, parent_id: &str, prefix: &str, seg: &str, cancel: &Cancel) -> BResult<String> {
+        let slot = self.folder_slot(&format!("/{prefix}"));
+        let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+        self.create_folder(parent_id, seg, &mut slot, cancel)
     }
 
     /// Id of the job root; created along with missing parents if `create`.
@@ -324,7 +556,15 @@ impl GDriveBackend {
             self.invalidate_all();
         }
         let mut cur = "root".to_owned();
+        let mut prefix = String::new();
+        let mut created = false;
         for seg in self.root.split('/').filter(|s| !s.is_empty()) {
+            prefix = names::join(&prefix, seg);
+            if created {
+                // Inside a folder made just now: nothing to look up.
+                cur = self.create_root_segment(&cur, &prefix, seg, cancel)?;
+                continue;
+            }
             cur = match self.find_child(&cur, seg, cancel)? {
                 Some(v) if is_folder(&v) => v["id"].as_str().unwrap_or_default().to_owned(),
                 Some(_) => {
@@ -334,9 +574,21 @@ impl GDriveBackend {
                         std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file has this name"),
                     ));
                 }
-                None if create => self.create_folder(&cur, seg, cancel)?,
+                None if create => {
+                    created = true;
+                    self.create_root_segment(&cur, &prefix, seg, cancel)?
+                }
                 None => return Ok(None),
             };
+        }
+        if created {
+            // This run made the job root, so it is empty: like after a complete
+            // listing, any path not cached does not exist, and new folders and
+            // files need no lookup first. (A root found existing, made by
+            // another run or machine, is listed or looked up as before.)
+            self.ids.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            self.with_state(|s| s.forget_remote_dirs(&self.target_id, ""));
+            *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = Some(HashSet::new());
         }
         self.remember(
             "",
@@ -418,15 +670,36 @@ impl GDriveBackend {
         }
     }
 
+    /// Id of the job root, created if missing (one caller at a time).
+    fn ensure_root(&self, cancel: &Cancel) -> BResult<String> {
+        if let Some(n) = self.cached("") {
+            return Ok(n.id);
+        }
+        let slot = self.folder_slot("");
+        let _one_at_a_time = slot.lock().unwrap_or_else(|p| p.into_inner());
+        self.root_id(true, cancel)?
+            .ok_or_else(|| BackendError::Other("cannot create the destination folder".into()))
+    }
+
+    /// Id of the folder `rel`, created along with missing parents. Safe to
+    /// call from several threads: each folder is created under the id given
+    /// to its path (see `folder_slots`), so it is made once even when a
+    /// reply is lost, while different folders are made in parallel. Folders
+    /// already known take no lock at all.
     fn mkdir_rel(&self, rel: &str, cancel: &Cancel) -> BResult<String> {
-        let _one_at_a_time = self.mkdir.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(root) = self.root_id(true, cancel)? else {
-            return Err(BackendError::Other("cannot create the destination folder".into()));
-        };
-        let mut cur_id = root;
+        if let Some(n) = self.cached(rel).filter(|n| n.folder) {
+            return Ok(n.id);
+        }
+        let mut cur_id = self.ensure_root(cancel)?;
         let mut cur = String::new();
         for seg in rel.split('/').filter(|s| !s.is_empty()) {
             cur = names::join(&cur, seg);
+            if let Some(n) = self.cached(&cur).filter(|n| n.folder) {
+                cur_id = n.id;
+                continue;
+            }
+            let slot = self.folder_slot(&cur);
+            let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
             cur_id = match self.resolve(&cur, cancel)? {
                 Some(n) if n.folder => n.id,
                 Some(_) => {
@@ -437,7 +710,7 @@ impl GDriveBackend {
                     ));
                 }
                 None => {
-                    let id = self.create_folder(&cur_id, seg, cancel)?;
+                    let id = self.create_folder(&cur_id, seg, &mut slot, cancel)?;
                     self.remember(
                         &cur,
                         Node {
@@ -718,10 +991,16 @@ impl Backend for GDriveBackend {
             max_file_size: Some(5 * 1024 * 1024 * 1024 * 1024),
             name_rules: NameRules::Posix,
             slow_metadata: false,
-            put_creates_parents: false,
+            // `put` creates the parent folders (`mkdir_rel`), and folders can
+            // be created in parallel (per-path locks): files start uploading
+            // at once, and only empty folders are created separately.
+            put_creates_parents: true,
+            parallel_mkdir: true,
             symlinks: false,
             unix_permissions: false,
-            max_concurrency: Some(4),
+            // The upper bound; the number used comes from the config
+            // (`Config::concurrency_for`, default 8).
+            max_concurrency: Some(rustash_core::config::GDRIVE_CONCURRENCY_MAX),
         }
     }
 
@@ -752,8 +1031,7 @@ impl Backend for GDriveBackend {
     }
 
     fn create_root(&self) -> BResult<()> {
-        let _one_at_a_time = self.mkdir.lock().unwrap_or_else(|p| p.into_inner());
-        self.root_id(true, &self.run_cancel()).map(|_| ())
+        self.ensure_root(&self.run_cancel()).map(|_| ())
     }
 
     fn read_marker(&self) -> BResult<Option<String>> {
@@ -766,9 +1044,7 @@ impl Backend for GDriveBackend {
 
     fn write_marker(&self, contents: &str) -> BResult<()> {
         let c = self.run_cancel();
-        let root = self
-            .root_id(true, &c)?
-            .ok_or_else(|| BackendError::Other("no destination folder".into()))?;
+        let root = self.ensure_root(&c)?;
         let existing = self.resolve(MARKER_FILE, &c)?.filter(|n| !n.folder);
         let meta = Meta {
             mtime_ns: rustash_core::scan::system_time_ns(std::time::SystemTime::now()),
@@ -814,15 +1090,23 @@ impl Backend for GDriveBackend {
         }
         // Paths this listing cannot vouch for (see `listed`).
         let mut unsure: HashSet<String> = HashSet::new();
-        // Level by level, the folders of a level listed in parallel (one
-        // request per folder; a deep tree used to take one round trip per
-        // folder, in a row, on every run).
+        // Level by level: the folders of a level are listed in batches of up
+        // to LIST_BATCH folders per request, the batches in parallel (it used
+        // to take one request per folder on every run).
         let mut level = vec![(root, String::new())];
         while !level.is_empty() {
-            let listed = par_map(&level, LIST_WORKERS, |(id, _)| self.list_children(id, "", cancel));
+            let batches = list_batches(&level);
+            let listed = par_map(&batches, LIST_WORKERS, |b| {
+                let ids: Vec<&str> = b.iter().map(|(id, _)| id.as_str()).collect();
+                self.list_children_of(&ids, cancel)
+            });
+            let mut kids_of: HashMap<String, Vec<Value>> = HashMap::new();
+            for batch in listed {
+                kids_of.extend(batch?);
+            }
             let mut next = Vec::new();
-            for ((_, rel), kids) in level.iter().zip(listed) {
-                let kids = kids?;
+            for (id, rel) in &level {
+                let kids = kids_of.remove(id).unwrap_or_default();
                 let mut counts: HashMap<&str, usize> = HashMap::new();
                 for v in &kids {
                     if let Some(n) = v["name"].as_str() {
@@ -1038,5 +1322,45 @@ impl Backend for GDriveBackend {
             return Ok(None);
         };
         Ok(self.get_meta(&n.id, &c)?.map(|v| Self::entry(rel.to_owned(), &v)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_batches_respect_count_and_query_budget() {
+        let level = |n: usize, id_len: usize| -> Vec<(String, String)> {
+            (0..n).map(|i| (format!("{i:0>id_len$}"), String::new())).collect()
+        };
+        let sizes = |l: &[(String, String)]| list_batches(l).iter().map(|b| b.len()).collect::<Vec<_>>();
+        assert_eq!(sizes(&level(0, 33)), Vec::<usize>::new());
+        assert_eq!(sizes(&level(1, 33)), [1]);
+        assert_eq!(sizes(&level(120, 33)), [50, 50, 20]);
+        // Unusually long ids: the query budget splits sooner.
+        let long = level(30, 200);
+        let b = sizes(&long);
+        assert!(b.iter().all(|&n| n * (200 + 17) <= LIST_QUERY_BUDGET + 217), "{b:?}");
+        assert_eq!(b.iter().sum::<usize>(), 30);
+        // One huge id still gets its own batch.
+        assert_eq!(sizes(&level(2, 5000)), [1, 1]);
+    }
+
+    #[test]
+    fn only_400s_not_placed_elsewhere_may_be_about_the_id() {
+        let resp = |body: &str| Resp::for_tests(400, body);
+        assert!(may_be_about_the_id(&resp(
+            r#"{"error":{"errors":[{"reason":"invalid","location":"id"}]}}"#
+        )));
+        assert!(may_be_about_the_id(&resp(
+            r#"{"error":{"errors":[{"reason":"badRequest"}]}}"#
+        )));
+        assert!(!may_be_about_the_id(&resp(
+            r#"{"error":{"errors":[{"reason":"invalid","location":"parents"}]}}"#
+        )));
+        assert!(!may_be_about_the_id(&resp(
+            r#"{"error":{"errors":[{"reason":"badRequest","location":"fields"}]}}"#
+        )));
     }
 }

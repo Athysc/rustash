@@ -45,7 +45,7 @@ pub fn cloud_for(ctx: &Ctx, config: Option<&Config>) -> Arc<Cloud> {
         gdrive_client_id: config.and_then(|c| c.providers.gdrive.client_id.clone()),
         onedrive_client_id: config.and_then(|c| c.providers.onedrive.client_id.clone()),
         fake_base: None,
-        tuning: Tuning::default(),
+        tuning: config.map_or_else(Tuning::default, Tuning::for_config),
         prompt: None,
         icloud: ICloudOptions::standard(&ctx.data_dir()),
     })

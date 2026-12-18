@@ -250,7 +250,9 @@ pub enum JobPhase {
     Listing,
     /// Creating the job folder and marker, cleaning up leftovers, pruning the trash.
     Preparing,
-    /// Creating the folder tree (before any file is copied).
+    /// Creating the folder tree before any file is copied; where uploads
+    /// create their own parent folders (iCloud, Google Drive), only the
+    /// empty folders, after the files.
     Folders,
 }
 
