@@ -263,6 +263,43 @@ describe("Run controls", () => {
   });
 });
 
+describe("Destination buttons on source cards", () => {
+  it("run that source to that kind of destination only", async () => {
+    const { viewDashboard } = await import("../views/dashboard");
+    const { live } = await import("../state");
+    const src = (id: string, kinds: string[]) => ({
+      id,
+      name: id,
+      path: `/x/${id}`,
+      paths: [`/x/${id}`],
+      kind: "folder",
+      includeInRunAll: true,
+      targets: kinds.map((k) => ({ id: `${id}-${k}`, kind: k, path: k === "local" ? `/b/${id}` : id })),
+      selection: { unchecked: 0, nested: false, topTotal: null, topSelected: null },
+      lastJobs: [],
+      stats: null,
+    });
+    setup("folder");
+    S.snap = { ...S.snap!, exists: true, providers: { icloud: true, gdrive: true, onedrive: true }, sources: [src("A", ["local", "icloud"])] } as unknown as Snapshot;
+    ui.view = "dashboard";
+    ui.dryRun = false;
+    let html = viewDashboard();
+    // Used kinds are buttons; unused ones stay plain, greyed icons.
+    expect(html).toMatch(/<button class="dest-ic dest-btn"[^>]*data-action="run-dest" data-id="A" data-to="local"/);
+    expect(html).toMatch(/data-action="run-dest" data-id="A" data-to="icloud"[\s\S]*?aria-label="Back up A to iCloud Drive only"/);
+    expect(html).not.toContain('data-action="run-dest" data-id="A" data-to="gdrive"');
+    expect(html).toMatch(/<span class="dest-ic\s+off/);
+    ui.dryRun = true;
+    expect(viewDashboard()).toContain('aria-label="Dry run A to its local folder only"');
+    ui.dryRun = false;
+    // Disabled while a run is in progress.
+    live.run = { finished: null, selection: { kind: "sources", ids: ["other"] }, jobs: new Map(), sources: [], warnings: [] } as unknown as typeof live.run;
+    html = viewDashboard();
+    expect(html).toMatch(/data-to="icloud"[^>]*disabled/);
+    live.run = null;
+  });
+});
+
 describe("Deletion limit off", () => {
   it("drops the 'asks you once first' notes", () => {
     const d = setup("folder");

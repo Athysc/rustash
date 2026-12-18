@@ -126,6 +126,10 @@ trash, and changes nothing. The tick lasts until you untick it or close the app.
 all* always goes to every destination. From a terminal: `rustash run --target icloud`,
 `rustash run --dry-run`.
 
+The destination icons on a card are buttons too: click one to back up just that source to that
+kind of destination (the local icon covers all of the source's local folders). With **Dry run**
+ticked, it does a dry run. From a terminal: `rustash run --source Photos --target icloud`.
+
 **Arrange the sources** in any order: drag a card by its handle (⠿, at its left edge). Or focus
 the handle with *Tab* and press ↑ / ↓ to move the card one place, *Home* / *End* to move it to the
 top or bottom. The order is saved in `config.toml`, so `rustash list` and *Run all* use it too.

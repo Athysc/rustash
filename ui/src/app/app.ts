@@ -85,6 +85,7 @@ export function render(): void {
   const active = document.activeElement && !MODAL ? document.activeElement.id : null;
   applySidebar();
   $("#sidebar")!.innerHTML = renderSidebar();
+  delete $("#sidebar")!.dataset.html;
   const main = $("#main")!;
   const st = main.scrollTop;
   if (ui.view === "editor" && !ui.draft) ui.view = "dashboard";
@@ -104,6 +105,7 @@ function toggleSidebar(): void {
   saveCollapsed(ui.sidebarCollapsed);
   applySidebar();
   $("#sidebar")!.innerHTML = renderSidebar();
+  delete $("#sidebar")!.dataset.html;
 }
 
 let raf = 0;
@@ -113,8 +115,21 @@ function renderSoon(): void {
   raf = requestAnimationFrame(() => {
     raf = 0;
     if (ui.view === "activity" || MODAL?.id === "dry" || ui.view === "dashboard") render();
-    else $("#sidebar")!.innerHTML = renderSidebar();
+    else renderSidebarOnly();
   });
+}
+
+/** Only the sidebar (its run badge), on views that show no run progress.
+ *  Held during a press like `render`: swapping the buttons between press
+ *  and release would swallow the click (the Activity button stopped
+ *  working during runs). Unchanged markup is left alone. */
+function renderSidebarOnly(): void {
+  if (drag || press.defer(renderSidebarOnly)) return;
+  const html = renderSidebar();
+  const side = $("#sidebar")!;
+  if (side.dataset.html === html) return;
+  side.innerHTML = html;
+  side.dataset.html = html;
 }
 
 export function go(view: View): void {
@@ -469,7 +484,7 @@ async function poll(): Promise<void> {
         void loadHistory();
       }
       if (ui.view !== "editor") render();
-      else $("#sidebar")!.innerHTML = renderSidebar();
+      else renderSidebarOnly();
     }
   } catch {
     /* transient (DB busy); try again next tick */
@@ -1262,6 +1277,8 @@ const A: Record<string, Act> = {
   "run-again": (el) => void startReal(runSel(el.dataset.ids!.split(","))),
   // "Run all", or with data-to one kind of destination only; a dry run when
   // the "Dry run" checkbox is checked.
+  // A destination icon on a source card: that source, that kind of destination only.
+  "run-dest": (el) => void (ui.dryRun ? startDry : startReal)(runSel([el.dataset.id!]), [el.dataset.to!]),
   "run-all": (el) => {
     const targets = el.dataset.to ? [el.dataset.to] : [];
     void (ui.dryRun ? startDry : startReal)({ kind: "runAll" }, targets);

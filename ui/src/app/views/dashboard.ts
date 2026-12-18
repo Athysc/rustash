@@ -157,6 +157,8 @@ export function viewDashboard(): string {
 
 function sourceRow(s: SourceView, sortable: boolean): string {
   const h = health(s);
+  const holder = lockHolder(s.id);
+  const busy = runActive() || !!holder;
   const dIcons = visibleKeys()
     .map((k) => {
       const ts = s.targets.filter((t) => t.kind === k);
@@ -172,11 +174,18 @@ function sourceRow(s: SourceView, sortable: boolean): string {
                 : ": sign in again"
               : ""
           : "";
-      return destIcon(k, { off: !on, tip: `${DEST[k].short}${extra}${!on ? ": off" : later}` });
+      const tip = `${DEST[k].short}${extra}${!on ? ": off" : later}`;
+      if (!on || !provOn(k)) return destIcon(k, { off: !on, tip });
+      // A button: back up this source to this kind of destination only
+      // (a dry run while the "Dry run" box is checked).
+      const where = k === "local" ? (ts.length === 1 ? "its local folder" : "its local folders") : DEST[k].label;
+      const what = `${ui.dryRun ? "Dry run" : "Back up"} ${s.name} to ${where} only`;
+      const hint = holder ? "running from the terminal" : runActive() ? "a run is in progress" : `click to ${ui.dryRun ? "dry run" : "back up"} to ${where} only`;
+      return `<button class="dest-ic dest-btn" style="--c:${DEST[k].c}" data-action="run-dest" data-id="${esc(s.id)}" data-to="${k}"
+        data-tip="${esc(`${tip} · ${hint}`)}" aria-label="${esc(what)}" ${busy ? "disabled" : ""}>${icon(DEST[k].icon, 15)}</button>`;
     })
     .join("");
   const notes: string[] = [];
-  const holder = lockHolder(s.id);
   if (holder) notes.push(`<div class="warnline note">${icon("terminal", 14)} Being backed up from the terminal (${esc(holder)}). Running it here is paused until it finishes.</div>`);
   const problems = latestJobs(s).filter((j) => j.error && j.status !== "ok");
   if (problems.length) {
@@ -193,7 +202,6 @@ function sourceRow(s: SourceView, sortable: boolean): string {
       `<div class="warnline">${icon("key", 14)} ${needSignIn.map((k) => DEST[k].label).join(" and ")}: ${needSignIn.some((k) => account(k)?.state === "needs_reauth") ? (needSignIn.length === 1 && needSignIn[0] === "icloud" ? "re-verify needed" : "sign in again") : "not signed in"}. <button class="link-btn" data-action="go" data-view="accounts">Open Accounts</button></div>`,
     );
   const last = lastRunOf(s);
-  const busy = runActive() || !!holder;
   const runTip = holder ? ' data-tip="Running from the terminal"' : runActive() ? ' data-tip="A run is in progress"' : "";
   const shown = s.targets.filter((t) => provOn(t.kind)).length;
   const grip = sortable
