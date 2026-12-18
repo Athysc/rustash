@@ -1050,7 +1050,7 @@ function onRunEvent(r: RunView, ev: GuiEvent): void {
         case "job_phase": {
           srcRun(r, e.source);
           const j = job(r, e.job);
-          Object.assign(j, { source: e.source, kind: e.kind, location: e.location, phase: e.phase, phaseCount: e.count ?? null });
+          Object.assign(j, { source: e.source, kind: e.kind, location: e.location, phase: e.phase, phaseCount: e.count ?? null, started: true });
           r.activeJob = e.job;
           break;
         }
@@ -1058,6 +1058,7 @@ function onRunEvent(r: RunView, ev: GuiEvent): void {
           const j = job(r, e.job);
           j.filesTotal = e.files;
           j.bytesTotal = e.bytes;
+          j.started = true;
           j.phase = null;
           j.current = null;
           r.activeJob = e.job;
@@ -1066,6 +1067,7 @@ function onRunEvent(r: RunView, ev: GuiEvent): void {
         case "trash_started": {
           const j = job(r, e.job);
           j.trashing = true;
+          j.started = true;
           r.activeJob = e.job;
           j.current = `Moving ${fmt(e.items)} item${e.items === 1 ? "" : "s"} (${fmt(e.files)} files) to the trash folder…`;
           break;

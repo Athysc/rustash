@@ -96,6 +96,13 @@ struct Activity {
     /// Waiting for the deletion question: silence is expected.
     confirming: bool,
     last_stall: Option<Instant>,
+    /// Jobs at work and their latest activity. Destination types run side
+    /// by side, so one stuck destination is reported even while another
+    /// keeps the run busy. Only executing jobs (from "preparing" on) count;
+    /// a job leaves when done.
+    busy: HashMap<usize, Instant>,
+    /// When each busy job's stall was last reported.
+    job_stalls: HashMap<usize, Instant>,
     /// rclone's log/error mark at the latest activity (iCloud details).
     icloud_mark: Option<rustash_backends::cloud::icloud::IcloudMark>,
     marked: Option<Instant>,
@@ -129,6 +136,8 @@ impl GuiUi {
                 kind: None,
                 confirming: false,
                 last_stall: None,
+                busy: HashMap::new(),
+                job_stalls: HashMap::new(),
                 icloud_mark: None,
                 marked: None,
             }),
@@ -159,15 +168,23 @@ impl GuiUi {
         (self.sink)(msg);
     }
 
-    /// Something happened (for `job`, if known).
-    fn touch(&self, job: Option<usize>) {
+    /// Something happened (for `job`, if known; `at_work`: the job is
+    /// working, not just planned or finished).
+    fn touch(&self, job: Option<usize>, at_work: bool) {
         let kind = job.and_then(|j| self.kinds.lock().unwrap_or_else(|p| p.into_inner()).get(&j).copied());
         let mut a = self.activity.lock().unwrap_or_else(|p| p.into_inner());
-        a.last = Instant::now();
+        let now = Instant::now();
+        a.last = now;
         a.last_stall = None;
-        if job.is_some() {
+        if let Some(j) = job {
             a.job = job;
             a.kind = kind;
+            a.job_stalls.remove(&j);
+            if at_work {
+                a.busy.insert(j, now);
+            } else {
+                a.busy.remove(&j);
+            }
         }
     }
 
@@ -187,19 +204,38 @@ impl GuiUi {
         }
 
         let mut a = self.activity.lock().unwrap_or_else(|p| p.into_inner());
-        let icloud = a.kind == Some(TargetKind::Icloud);
+        // The job quiet the longest; with none at work, the run as a whole.
+        let quietest = a.busy.iter().min_by_key(|(_, t)| **t).map(|(j, t)| (*j, *t));
+        let (job, since, kind) = match quietest {
+            Some((j, t)) => (
+                Some(j),
+                t,
+                self.kinds.lock().unwrap_or_else(|p| p.into_inner()).get(&j).copied(),
+            ),
+            None => (a.job, a.last, a.kind),
+        };
+        let icloud = kind == Some(TargetKind::Icloud);
         // Remember where rclone's log stood at the latest activity, so a
         // stall shows only what rclone said since.
-        if icloud && a.marked != Some(a.last) {
-            a.marked = Some(a.last);
+        if icloud && a.marked != Some(since) {
+            a.marked = Some(since);
             a.icloud_mark = cloud.map(|c| c.icloud_mark());
         }
-        let idle = a.last.elapsed();
-        if a.confirming || idle < self.stall_after || a.last_stall.is_some_and(|t| t.elapsed() < STALL_REPEAT) {
+        let idle = since.elapsed();
+        let reported = match quietest {
+            Some((j, _)) => a.job_stalls.get(&j).copied(),
+            None => a.last_stall,
+        };
+        if a.confirming || idle < self.stall_after || reported.is_some_and(|t| t.elapsed() < STALL_REPEAT) {
             return;
         }
-        a.last_stall = Some(Instant::now());
-        let (job, since, mark) = (a.job, a.last, a.icloud_mark);
+        match quietest {
+            Some((j, _)) => {
+                a.job_stalls.insert(j, Instant::now());
+            }
+            None => a.last_stall = Some(Instant::now()),
+        }
+        let mark = a.icloud_mark;
         drop(a);
         let mut detail = Vec::new();
         if let Some(n) = rustash_core::activity::latest_since(since) {
@@ -218,21 +254,29 @@ impl GuiUi {
 
 impl RunUi for GuiUi {
     fn event(&self, e: &Event) {
-        let job = match e {
-            Event::JobPhase { job, kind, .. }
-            | Event::JobPlanned { job, kind, .. }
-            | Event::JobSkipped { job, kind, .. } => {
+        let (job, at_work) = match e {
+            Event::JobPhase { job, kind, phase, .. } => {
                 self.kinds.lock().unwrap_or_else(|p| p.into_inner()).insert(*job, *kind);
-                Some(*job)
+                // Connecting and listing belong to planning, one job after
+                // another: the run-wide silence covers those.
+                let executing = !matches!(
+                    phase,
+                    rustash_core::report::JobPhase::Connecting | rustash_core::report::JobPhase::Listing
+                );
+                (Some(*job), executing)
+            }
+            Event::JobPlanned { job, kind, .. } | Event::JobSkipped { job, kind, .. } => {
+                self.kinds.lock().unwrap_or_else(|p| p.into_inner()).insert(*job, *kind);
+                (Some(*job), false)
             }
             Event::JobStarted { job, .. }
             | Event::Progress { job, .. }
             | Event::FileDone { job, .. }
-            | Event::TrashStarted { job, .. } => Some(*job),
-            Event::TargetDone(r) => Some(r.job),
-            _ => None,
+            | Event::TrashStarted { job, .. } => (Some(*job), true),
+            Event::TargetDone(r) => (Some(r.job), false),
+            _ => (None, false),
         };
-        self.touch(job);
+        self.touch(job, at_work);
         match e {
             Event::ConfirmationRequired { .. } => {
                 self.activity.lock().unwrap_or_else(|p| p.into_inner()).confirming = true;
@@ -787,7 +831,7 @@ mod tests {
         ui.tick(None);
         assert_eq!(log.lock().unwrap().len(), n);
         ui.event(&Event::ConfirmationRequired { jobs: Vec::new() });
-        ui.activity.lock().unwrap().last_stall = None;
+        ui.activity.lock().unwrap().job_stalls.clear();
         let n = log.lock().unwrap().len();
         ui.tick(None);
         assert_eq!(log.lock().unwrap().len(), n);
@@ -798,6 +842,55 @@ mod tests {
         });
         ui.tick(None);
         assert!(matches!(log.lock().unwrap().last(), Some(GuiEvent::Stalled { .. })));
+    }
+
+    /// Destinations run side by side: a stuck one is reported even while
+    /// another keeps sending events; a planned job waiting its turn is not.
+    #[test]
+    fn one_stuck_destination_is_reported_while_another_works() {
+        let (s, log) = sink();
+        let (_tx, rx) = sync_channel(1);
+        let mut ui = GuiUi::new(s, rx, Cancel::new(), Arc::default());
+        ui.stall_after = Duration::from_millis(300);
+        let phase = |job, kind| Event::JobPhase {
+            job,
+            source: "Docs".into(),
+            kind,
+            location: "x".into(),
+            phase: rustash_core::report::JobPhase::Preparing,
+            count: None,
+        };
+        ui.event(&phase(1, TargetKind::Icloud));
+        ui.event(&phase(2, TargetKind::Gdrive));
+        // Planned and waiting behind job 2 in its lane: not at work.
+        ui.event(&Event::JobPlanned {
+            job: 3,
+            source: "Docs".into(),
+            target: "t3".into(),
+            kind: TargetKind::Gdrive,
+            location: "y".into(),
+            stats: Default::default(),
+            tripped: None,
+        });
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(80));
+            ui.event(&Event::Progress {
+                job: 2,
+                files_done: 1,
+                bytes_done: 1,
+            });
+        }
+        ui.tick(None);
+        let stalls: Vec<Option<usize>> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                GuiEvent::Stalled { job, .. } => Some(*job),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stalls, [Some(1)]);
     }
 
     #[test]

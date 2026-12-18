@@ -233,6 +233,13 @@ From a terminal: `rustash preview --source Documents --excluded-only`.
 
 ## Running backups
 
+- **Destinations run side by side.** Local folders, iCloud, Google Drive and OneDrive each get
+  their own lane, and the lanes run at the same time, so a run takes about as long as its slowest
+  destination. Within a lane, destinations still go one after another (two iCloud folders never
+  upload at once, and local copies do not compete for the same disk). The status bar names the
+  destinations working alongside (*also:*) and those waiting their turn (*next:*).
+- **Skipped symbolic links** are reported as one warning with a count. They are skipped on
+  purpose (`symlinks = "skip"`, the default); `rustash preview <source>` lists them.
 - **Deletion limit.** If a run would move more than 1000 files, or more than 25 % of a
   destination's files, to the trash, Rustash stops before deleting anything and asks **once** for
   the whole run: *Move to trash* (all deletions in this run go ahead) or *Skip deletions this run*

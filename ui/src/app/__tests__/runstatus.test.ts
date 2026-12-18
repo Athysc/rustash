@@ -65,12 +65,28 @@ describe("run status bar", () => {
     const r = withJobs(
       run({ activeJob: 2 }),
       job(0, { location: "/mnt/a", done: { status: "ok" } as JobView["done"] }),
-      job(2, { kind: "icloud", location: "iCloud Drive/Rustash/notes", phase: "folders", phaseCount: 283, foldersDone: 12 }),
-      job(3, { kind: "gdrive", location: "Google Drive/Rustash/notes" }),
+      job(2, { kind: "icloud", location: "iCloud Drive/Rustash/notes", phase: "folders", phaseCount: 283, foldersDone: 12, started: true }),
+      job(3, { kind: "icloud", location: "iCloud Drive/Rustash/pics" }),
     );
     const st = statusLine(r, T0 + 5_000);
     expect(st.tone).toBe("");
-    expect(st.text).toBe("Creating folders on iCloud Drive: 12 of 283 · iCloud takes about 10 s per folder · next: Google Drive");
+    expect(st.text).toBe("Creating empty folders on iCloud Drive: 12 of 283 · iCloud makes them one at a time · next: iCloud Drive");
+  });
+
+  it("names the destinations running side by side", () => {
+    const r = withJobs(
+      // The latest event came from Google Drive; the line still leads with the first job.
+      run({ activeJob: 3 }),
+      job(1, { location: "/mnt/a", filesDone: 10, started: true }),
+      job(2, { kind: "icloud", location: "iCloud Drive/x", filesDone: 3, started: true }),
+      job(3, { kind: "gdrive", location: "Google Drive/x", filesDone: 7, started: true }),
+      job(4, { kind: "gdrive", location: "Google Drive/y" }),
+    );
+    expect(statusLine(r, T0).text).toBe("Copying to /mnt/a: 10/340 files · also: iCloud Drive, Google Drive · next: Google Drive");
+    r.jobs.get(1)!.done = { status: "ok" } as JobView["done"];
+    expect(statusLine(r, T0).text).toBe("Uploading to iCloud Drive: 3/340 files · also: Google Drive · next: Google Drive");
+    r.stall = { job: 3, detail: [] };
+    expect(statusLine(r, T0 + 45_000).text.startsWith("Waiting for Google Drive — no progress")).toBe(true);
   });
 
   it("shows upload counts and speed once files move", () => {
@@ -90,7 +106,7 @@ describe("run status bar", () => {
     expect(statusLine(r, T0 + (STALL_SECS - 1) * 1000).tone).toBe("");
     const quiet = statusLine(r, T0 + 45_000);
     expect(quiet.tone).toBe("warn");
-    expect(quiet.text.startsWith("Waiting for iCloud Drive — no progress for 45s · Creating folders")).toBe(true);
+    expect(quiet.text.startsWith("Waiting for iCloud Drive — no progress for 45s · Creating empty folders")).toBe(true);
     r.stall = { job: 2, detail: ["rclone error: 503 Service Unavailable"] };
     const st = statusLine(r, T0 + 50_000);
     expect(st.text.endsWith("· rclone error: 503 Service Unavailable")).toBe(true);

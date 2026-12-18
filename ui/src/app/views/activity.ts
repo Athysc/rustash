@@ -28,8 +28,9 @@ export function jobActivity(j: JobView): string {
       return `Preparing ${where}…`;
     case "folders": {
       const total = j.phaseCount ?? 0;
-      const slow = j.kind === "icloud" ? " · iCloud takes about 10 s per folder" : "";
-      return `Creating folders on ${destName(j)}: ${fmt(j.foldersDone)} of ${fmt(total)}${slow}`;
+      // iCloud: uploads made the folders that hold files; these are the empty ones.
+      if (j.kind === "icloud") return `Creating empty folders on ${destName(j)}: ${fmt(j.foldersDone)} of ${fmt(total)} · iCloud makes them one at a time`;
+      return `Creating folders on ${destName(j)}: ${fmt(j.foldersDone)} of ${fmt(total)}`;
     }
     default:
       break;
@@ -63,7 +64,12 @@ export function statusLine(r: RunView, now = Date.now()): { text: string; tone: 
   const confirming = !!r.confirm && r.answered === null;
   if (confirming && !r.dry) return { text: "Waiting for you to confirm deletions…", tone: "warn", title: "" };
 
-  const active = r.activeJob !== null ? r.jobs.get(r.activeJob) : undefined;
+  // Destination types run side by side: lead with the first one still at
+  // work (steady, unlike the latest event's), and name the others.
+  const working = (j: JobView) => !!j.started && !j.done && !j.skipped;
+  const running = jobs.filter(working).sort((a, b) => a.job - b.job);
+  const latest = r.activeJob !== null ? r.jobs.get(r.activeJob) : undefined;
+  const active = running[0] ?? latest;
   const scanning = r.sources.find((s) => s.scanning);
   let text: string;
   if (r.cancelling) text = "Stopping… nothing new is started; files already copied are kept.";
@@ -73,15 +79,18 @@ export function statusLine(r: RunView, now = Date.now()): { text: string; tone: 
   else if (r.sources.some((s) => s.scanned)) text = "Planning…";
   else text = "Starting…";
 
-  // Destinations run one after another: say who is waiting for whom.
   if (active && !active.done && !r.cancelling) {
-    const queued = jobs.filter((j) => j.job > active.job && !j.done && !j.skipped && j.stats);
+    const others = running.filter((j) => j !== active && destName(j) !== destName(active));
+    if (others.length) text += ` · also: ${[...new Set(others.map(destName))].join(", ")}`;
+    // Same type as a running one: waits for it.
+    const queued = jobs.filter((j) => j !== active && !j.started && !j.done && !j.skipped && j.stats);
     if (queued.length) text += ` · next: ${[...new Set(queued.map(destName))].join(", ")}`;
   }
 
   const idle = Math.floor((now - r.lastEvent) / 1000);
   if (r.stall || idle >= STALL_SECS) {
-    const who = active && !active.done ? destName(active) : "the run";
+    const stalled = r.stall?.job != null ? r.jobs.get(r.stall.job) : undefined;
+    const who = stalled && !stalled.done ? destName(stalled) : active && !active.done ? destName(active) : "the run";
     const detail = r.stall?.detail ?? [];
     const head = `Waiting for ${who} — no progress for ${dur(idle * 1000)}`;
     return {

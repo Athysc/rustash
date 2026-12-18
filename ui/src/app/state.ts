@@ -96,6 +96,8 @@ export interface JobView {
   foldersDone: number;
   /** Trash moves running (`trash_started`). */
   trashing: boolean;
+  /** Work on this destination has begun (destination types run side by side). */
+  started?: boolean;
   samples: { copy: string[]; update: string[]; trash: string[] } | null;
   speed: number;
   lastSample: { t: number; b: number } | null;

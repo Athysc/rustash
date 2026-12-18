@@ -1740,3 +1740,149 @@ fn skipped_symlinks_are_one_counted_warning() {
         "{warnings:?}"
     );
 }
+
+/// Local backend posing as another destination type, recording which types
+/// are uploading at the same moment.
+struct Lane {
+    inner: LocalBackend,
+    kind: TargetKind,
+    busy: Arc<Mutex<std::collections::HashMap<TargetKind, usize>>>,
+    overlap: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Backend for Lane {
+    fn kind(&self) -> TargetKind {
+        self.kind
+    }
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+    fn probe(&self) -> Health {
+        self.inner.probe()
+    }
+    fn root_exists(&self) -> BResult<bool> {
+        self.inner.root_exists()
+    }
+    fn create_root(&self) -> BResult<()> {
+        self.inner.create_root()
+    }
+    fn read_marker(&self) -> BResult<Option<String>> {
+        self.inner.read_marker()
+    }
+    fn write_marker(&self, c: &str) -> BResult<()> {
+        self.inner.write_marker(c)
+    }
+    fn list(&self, c: &Cancel) -> BResult<Listing> {
+        self.inner.list(c)
+    }
+    fn list_dir_names(&self, r: &str) -> BResult<Vec<String>> {
+        self.inner.list_dir_names(r)
+    }
+    fn mkdir_all(&self, r: &str) -> BResult<()> {
+        self.inner.mkdir_all(r)
+    }
+    fn put(&self, r: &str, s: &Path, m: &Meta, p: &mut dyn FnMut(u64), c: &Cancel) -> BResult<()> {
+        {
+            let mut b = self.busy.lock().unwrap();
+            *b.entry(self.kind).or_default() += 1;
+            if b.iter().any(|(k, n)| *k != self.kind && *n > 0) {
+                self.overlap.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let out = self.inner.put(r, s, m, p, c);
+        *self.busy.lock().unwrap().get_mut(&self.kind).unwrap() -= 1;
+        out
+    }
+    fn set_meta(&self, r: &str, m: &Meta) -> BResult<()> {
+        self.inner.set_meta(r, m)
+    }
+    fn rename(&self, a: &str, b: &str) -> BResult<()> {
+        self.inner.rename(a, b)
+    }
+    fn remove_all(&self, r: &str) -> BResult<()> {
+        self.inner.remove_all(r)
+    }
+    fn hash(&self, r: &str, c: &Cancel) -> BResult<Option<String>> {
+        self.inner.hash(r, c)
+    }
+    fn stat(&self, r: &str) -> BResult<Option<RemoteEntry>> {
+        self.inner.stat(r)
+    }
+}
+
+/// Destinations of different types run side by side (one lane per type);
+/// the report keeps the configured order.
+#[test]
+fn destination_types_run_side_by_side() {
+    let mut f = Fixture::new();
+    for i in 0..3 {
+        f.write(&format!("f{i}.txt"), "x");
+    }
+    let cloud = f.root.join("cloud");
+    let text = format!(
+        r#"
+version = 1
+[[sources]]
+id = "src_a"
+name = "Docs"
+path = '{}'
+[[sources.targets]]
+id = "tgt_local"
+kind = "local"
+path = '{}'
+[[sources.targets]]
+id = "tgt_drive"
+kind = "gdrive"
+path = "Docs"
+"#,
+        f.src.display(),
+        f.dst.display(),
+    );
+    let cfg = config::parse_str(&text).unwrap();
+    assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+    let busy = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let overlap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (b2, o2, c2) = (busy.clone(), overlap.clone(), cloud.clone());
+    let open = move |t: &Target| -> Result<Box<dyn Backend>, String> {
+        let path = if t.kind == TargetKind::Local {
+            t.path.clone().into()
+        } else {
+            c2.clone()
+        };
+        Ok(Box::new(Lane {
+            inner: LocalBackend::new(&path),
+            kind: t.kind,
+            busy: b2.clone(),
+            overlap: o2.clone(),
+        }))
+    };
+    let cancel = Cancel::new();
+    let mut cfg_one = cfg.clone();
+    cfg_one.settings.concurrency = 1;
+    let r = engine::run(
+        RunEnv {
+            config: &cfg_one,
+            state: &mut f.db,
+            locks: &f.locks,
+            open: &open,
+            ui: &NullUi,
+            cancel: &cancel,
+            now: SystemTime::now(),
+        },
+        &req(false),
+    )
+    .unwrap();
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    let ids: Vec<&str> = r.targets.iter().map(|t| t.target_id.as_str()).collect();
+    assert_eq!(ids, ["tgt_local", "tgt_drive"]);
+    assert!(r.targets.iter().all(|t| t.copied == 3), "{r:#?}");
+    assert!(
+        overlap.load(std::sync::atomic::Ordering::SeqCst),
+        "the two destinations never overlapped"
+    );
+    assert!(cloud.join("f2.txt").is_file() && f.dst.join("f2.txt").is_file());
+}

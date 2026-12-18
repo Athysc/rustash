@@ -61,6 +61,9 @@ struct State {
     sources: HashMap<String, (String, Option<String>)>,
     guards: HashMap<String, String>,
     printed_sources: HashSet<String>,
+    /// The source whose heading was printed last: destinations run side by
+    /// side, so another source's lines may come in between.
+    last_heading: Option<String>,
     results: Vec<JobReport>,
     tripped_non_interactive: Vec<TrippedJob>,
     dry_run: bool,
@@ -107,10 +110,16 @@ impl HumanUi {
     }
 
     fn ensure_source_header(&self, st: &mut State, source: &str) {
-        if self.d.quiet || !st.printed_sources.insert(source.to_owned()) {
+        if self.d.quiet || st.last_heading.as_deref() == Some(source) {
             return;
         }
+        st.last_heading = Some(source.to_owned());
         let s = self.d.style;
+        if !st.printed_sources.insert(source.to_owned()) {
+            // Back to a source after another one's lines: its name again.
+            self.println(&s.bold(&format!("▸ {source}")));
+            return;
+        }
         let (path, scanned) = st.sources.get(source).cloned().unwrap_or_default();
         self.println("");
         self.println(&format!("{}  {}", s.bold(&format!("▸ {source}")), s.dim(&tilde(&path))));
@@ -405,7 +414,7 @@ impl RunUi for HumanUi {
                         let n = count.unwrap_or(0);
                         let what = if n == 1 { "folder" } else { "folders" };
                         self.println(&s.dim(&format!(
-                            "    {} {}: creating {n} {what} first…",
+                            "    {} {}: creating {n} {what}…",
                             kind_label(*kind),
                             tilde(location)
                         )));

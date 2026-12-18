@@ -30,6 +30,7 @@ use crate::scan::{self, RootState, ScanOptions, ScanResult, SkipKind};
 use crate::state::{EventRow, IndexEntry, JobRow, StateDb, now_rfc3339};
 use crate::trash;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime};
 
 /// The percentage rule only applies once more than this many files would be
@@ -170,6 +171,9 @@ pub fn deletion_limit_trip(trash_files: u64, target_files: u64, max_count: u64, 
             && target_files > 0
             && trash_files * 100 > u64::from(max_percent) * target_files)
 }
+
+/// A finished job's index rows for its target (written by the run's thread).
+type IndexUpdate = (String, Vec<IndexEntry>);
 
 struct Prepared<'a> {
     job: usize,
@@ -788,8 +792,14 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
 
     // ---- Execute ----
     let batch = trash::batch_name(now, run_id);
-    let mut reports: Vec<JobReport> = Vec::new();
-    for j in &mut jobs {
+    // One lane per destination type, side by side: local folders, iCloud,
+    // Google Drive and OneDrive mostly wait on different things (disk, each
+    // service), so a run takes about as long as its slowest destination
+    // instead of all of them added up. Within a lane jobs still run one after
+    // another: one service never gets two jobs' worth of requests at once,
+    // and local copies do not compete for the same disk.
+    let run_cancelled = AtomicBool::new(cancelled);
+    let exec_job = |j: &mut Prepared<'_>| -> (JobReport, Option<IndexUpdate>) {
         let ps = &psources[j.source_idx];
         let src = ps.source;
         let t0 = Instant::now();
@@ -821,17 +831,15 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             rep.message = Some(msg.clone());
             finish_job(&mut rep, t0);
             ui.event(&Event::TargetDone(Box::new(rep.clone())));
-            reports.push(rep);
-            continue;
+            return (rep, None);
         }
-        if cancelled || cancel.is_cancelled() {
-            cancelled = true;
+        if run_cancelled.load(Ordering::SeqCst) || cancel.is_cancelled() {
+            run_cancelled.store(true, Ordering::SeqCst);
             rep.status = JobStatus::Cancelled;
             rep.message = Some("interrupted".into());
             finish_job(&mut rep, t0);
             ui.event(&Event::TargetDone(Box::new(rep.clone())));
-            reports.push(rep);
-            continue;
+            return (rep, None);
         }
         let tripped_job = j.trip.is_some();
         let allow_deletes = !tripped_job || confirmed == Some(true);
@@ -850,8 +858,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             }
             finish_job(&mut rep, t0);
             ui.event(&Event::TargetDone(Box::new(rep.clone())));
-            reports.push(rep);
-            continue;
+            return (rep, None);
         }
         if foreign && !allow_deletes {
             rep.status = JobStatus::Guarded;
@@ -861,8 +868,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             ));
             finish_job(&mut rep, t0);
             ui.event(&Event::TargetDone(Box::new(rep.clone())));
-            reports.push(rep);
-            continue;
+            return (rep, None);
         }
 
         let backend = j.backend.as_deref().expect("runnable job has a backend");
@@ -884,21 +890,19 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
         // Cancelled during the setup (its requests may have been aborted):
         // stop before cleaning up or pruning anything.
         if cancel.is_cancelled() {
-            cancelled = true;
+            run_cancelled.store(true, Ordering::SeqCst);
             rep.status = JobStatus::Cancelled;
             rep.message = Some("interrupted".into());
             finish_job(&mut rep, t0);
             ui.event(&Event::TargetDone(Box::new(rep.clone())));
-            reports.push(rep);
-            continue;
+            return (rep, None);
         }
         if let Err(e) = setup {
             rep.status = JobStatus::Failed;
             rep.message = Some(e);
             finish_job(&mut rep, t0);
             ui.event(&Event::TargetDone(Box::new(rep.clone())));
-            reports.push(rep);
-            continue;
+            return (rep, None);
         }
         for part in &j.partials {
             if let Err(e) = backend.remove_all(part) {
@@ -955,7 +959,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
         rep.skipped += res.skipped;
         rep.issues.extend(res.issues.iter().cloned());
         rep.status = if res.cancelled {
-            cancelled = true;
+            run_cancelled.store(true, Ordering::SeqCst);
             JobStatus::Cancelled
         } else if let Some(f) = &res.fatal {
             rep.message = Some(f.clone());
@@ -977,7 +981,9 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             JobStatus::Ok
         };
 
-        // Index: every planned source file that is now known to be in sync.
+        // Index: every planned source file that is now known to be in sync
+        // (written by the caller: the state database stays on its thread).
+        let mut index = None;
         if let Some(scan) = &ps.scan {
             let skipped: HashSet<&str> = j.plan.skipped.iter().map(|(r, _)| r.as_str()).collect();
             let entries: Vec<IndexEntry> = scan
@@ -992,15 +998,47 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                     mtime_ns: e.mtime_ns,
                 })
                 .collect();
-            if !res.cancelled
-                && let Err(e) = state.index_replace(&j.target.id, &entries)
-            {
-                tracing::warn!("index update failed: {e}");
+            if !res.cancelled {
+                index = Some((j.target.id.clone(), entries));
             }
         }
         finish_job(&mut rep, t0);
         ui.event(&Event::TargetDone(Box::new(rep.clone())));
+        (rep, index)
+    };
+    let mut lanes: Vec<(TargetKind, Vec<&mut Prepared<'_>>)> = Vec::new();
+    for j in &mut jobs {
+        match lanes.iter_mut().find(|(k, _)| *k == j.target.kind) {
+            Some((_, lane)) => lane.push(j),
+            None => lanes.push((j.target.kind, vec![j])),
+        }
+    }
+    let mut done: Vec<(JobReport, Option<IndexUpdate>)> = if lanes.len() <= 1 {
+        lanes.into_iter().flat_map(|(_, lane)| lane).map(exec_job).collect()
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = lanes
+                .into_iter()
+                .map(|(_, lane)| s.spawn(|| lane.into_iter().map(exec_job).collect::<Vec<_>>()))
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect()
+        })
+    };
+    done.sort_by_key(|(r, _)| r.job);
+    let mut reports: Vec<JobReport> = Vec::with_capacity(done.len());
+    for (rep, index) in done {
+        if let Some((target, entries)) = index
+            && let Err(e) = state.index_replace(&target, &entries)
+        {
+            tracing::warn!("index update failed: {e}");
+        }
         reports.push(rep);
+    }
+    if run_cancelled.load(Ordering::SeqCst) {
+        cancelled = true;
     }
 
     // ---- Record ----
