@@ -23,6 +23,7 @@ concurrency        = 4              # parallel file operations per target
 symlinks           = "skip"         # skip | copy-link | follow
 
 [settings.safety]
+deletion_limit       = true         # false: never ask, however many files a run deletes
 max_delete_percent   = 25           # deletion limit: ask once per run when exceeded
 max_delete_count     = 1000
 trash_retention_days = 30           # deleted files wait in <target>/.rustash/trash
@@ -248,6 +249,26 @@ impl ConfigDocument {
         Ok(id)
     }
 
+    /// Append a source of several folders and/or files (`paths`); with one
+    /// path this is [`ConfigDocument::add_source`]. Returns its new id.
+    pub fn add_source_items(&mut self, name: &str, paths: &[PathBuf]) -> Result<String, EditError> {
+        if let [one] = paths {
+            return self.add_source(name, one);
+        }
+        let mut arr = toml_edit::Array::new();
+        for p in paths {
+            arr.push(utf8(p)?);
+        }
+        let id = new_id("src");
+        let mut t = Table::new();
+        t["id"] = value(id.as_str());
+        t["name"] = value(name);
+        t["paths"] = value(arr);
+        t["include_in_run_all"] = value(true);
+        self.sources_mut().push(t);
+        Ok(id)
+    }
+
     /// Append a target to a source; returns its new id.
     pub fn add_target(&mut self, source: &str, kind: TargetKind, path: &str) -> Result<String, EditError> {
         let id = new_id("tgt");
@@ -280,11 +301,13 @@ impl ConfigDocument {
                 t.id = new_id("tgt");
             }
         }
-        let path = src
-            .path
-            .to_str()
-            .ok_or_else(|| EditError::Other("path is not valid UTF-8".into()))?
-            .to_owned();
+        // One item is written as `path` (the shape every config had before
+        // multi-item sources), several as `paths`.
+        let items: Vec<String> = src
+            .items()
+            .iter()
+            .map(|p| utf8(p).map(str::to_owned))
+            .collect::<Result<_, _>>()?;
         let mut exclude = serialize_table(&src.exclude)?;
         if let Some(b) = src.exclude.max_file_size {
             // ByteSize's own serialisation rounds ("1.9 MiB"); write it exactly.
@@ -309,7 +332,17 @@ impl ConfigDocument {
             }
         };
         set_keep_decor(&mut table["name"], src.name.as_str().into());
-        set_keep_decor(&mut table["path"], path.as_str().into());
+        if let [one] = &items[..] {
+            set_keep_decor(&mut table["path"], one.as_str().into());
+            table.remove("paths");
+        } else {
+            let mut arr = toml_edit::Array::new();
+            for p in &items {
+                arr.push(p.as_str());
+            }
+            set_keep_decor(&mut table["paths"], arr.into());
+            table.remove("path");
+        }
         // `kind` is written only for file sources: a folder source keeps the
         // exact shape configs had before file sources existed.
         if src.is_file() {
@@ -417,7 +450,11 @@ impl ConfigDocument {
             ["settings", "safety", k]
                 if matches!(
                     *k,
-                    "max_delete_percent" | "max_delete_count" | "trash_retention_days" | "deletion_mode"
+                    "deletion_limit"
+                        | "max_delete_percent"
+                        | "max_delete_count"
+                        | "trash_retention_days"
+                        | "deletion_mode"
                 ) =>
             {
                 set_keep_decor(&mut self.doc["settings"]["safety"][*k], v);
@@ -447,6 +484,11 @@ impl ConfigDocument {
 }
 
 /// A size as the largest binary unit that represents it exactly, e.g. `2 GiB`.
+fn utf8(p: &Path) -> Result<&str, EditError> {
+    p.to_str()
+        .ok_or_else(|| EditError::Other(format!("path {} is not valid UTF-8", p.display())))
+}
+
 fn exact_size(b: u64) -> String {
     for (unit, n) in [
         ("TiB", 1u64 << 40),
@@ -608,6 +650,7 @@ mod tests {
             id: String::new(),
             name: "Docs".into(),
             path: std::env::temp_dir().join("rustash-put-src"),
+            paths: Vec::new(),
             kind: config::SourceMode::Folder,
             include_in_run_all: true,
             exclude: config::Exclude {
@@ -756,6 +799,9 @@ mod tests {
         ));
         d.set_key("settings.compare", "checksum").unwrap();
         d.set_key("providers.gdrive.enabled", "false").unwrap();
+        assert!(d.set_key("settings.safety.deletion_limit", "\"off\"").is_err());
+        d.set_key("settings.safety.deletion_limit", "false").unwrap();
+        assert!(!d.to_config().unwrap().settings.safety.deletion_limit);
         let c = d.to_config().unwrap();
         assert!(!c.providers.gdrive.enabled);
         assert_eq!(c.settings.compare, config::CompareMode::Checksum);
@@ -766,5 +812,37 @@ mod tests {
         let a = new_id("src");
         assert!(a.starts_with("src_") && a.len() == 16, "{a}");
         assert_ne!(new_id("tgt"), new_id("tgt"));
+    }
+
+    #[test]
+    fn multi_item_sources_are_written_as_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("A"), dir.path().join("B"));
+        let mut d = ConfigDocument::starter();
+        d.add_source_items("Both", &[a.clone(), b.clone()]).unwrap();
+        d.add_target("Both", TargetKind::Local, dir.path().join("dst").to_str().unwrap())
+            .unwrap();
+        let c = d.to_config().unwrap();
+        assert!(c.sources[0].is_multi());
+        assert!(d.text().contains("paths = ["), "{}", d.text());
+
+        // Back to one item: written as `path` again.
+        let mut s = c.sources[0].clone();
+        s.paths = vec![a.clone()];
+        d.put_source(&s).unwrap();
+        let text = d.text();
+        assert!(!text.contains("paths = ["), "{text}");
+        let c = d.to_config().unwrap();
+        assert_eq!(c.sources[0].path, a);
+        assert!(!c.sources[0].is_multi());
+
+        // And to two again.
+        let mut s = c.sources[0].clone();
+        s.path = PathBuf::new();
+        s.paths = vec![a, b];
+        d.put_source(&s).unwrap();
+        let c = d.to_config().unwrap();
+        assert!(c.sources[0].is_multi());
+        assert!(c.sources[0].path.as_os_str().is_empty(), "{}", d.text());
     }
 }

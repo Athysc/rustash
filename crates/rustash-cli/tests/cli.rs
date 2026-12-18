@@ -597,3 +597,45 @@ fn file_sources_from_the_command_line() {
     assert_eq!(st[0]["source_kind"], "file");
     assert_eq!(st[0]["source_present"], false);
 }
+
+#[test]
+fn multi_item_sources_from_the_command_line() {
+    let e = Env::new();
+    fs::create_dir_all(e.p("Pictures")).unwrap();
+    fs::write(e.p("Pictures/p.jpg"), "jpg").unwrap();
+    fs::write(e.p("todo.txt"), "todo").unwrap();
+    e.cmd().args(["config", "init"]).assert().success();
+    e.cmd()
+        .args(["config", "add-source", "Personal"])
+        .arg(e.p("Documents"))
+        .arg(e.p("Pictures"))
+        .arg(e.p("todo.txt"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("with 3 items"));
+    e.cmd()
+        .args(["config", "add-source", "Bad", "--file"])
+        .arg(e.p("Documents"))
+        .arg(e.p("Pictures"))
+        .assert()
+        .code(2);
+    e.cmd()
+        .args(["config", "add-target", "Personal"])
+        .arg(e.p("Backup/Personal"))
+        .assert()
+        .success();
+    let cfg = fs::read_to_string(e.p("config.toml")).unwrap();
+    assert!(cfg.contains("paths = ["), "{cfg}");
+    let (_, list) = e.json(&["list", "sources", "--output", "json"]);
+    assert_eq!(list[0]["kind"], "items");
+
+    let (code, v) = e.json(&["run", "--source", "Personal", "--output", "json"]);
+    assert_eq!(code, 0, "{v:#}");
+    assert!(exists(&e.p("Backup/Personal/Documents/sub/b.txt")));
+    assert!(exists(&e.p("Backup/Personal/Pictures/p.jpg")));
+    assert!(exists(&e.p("Backup/Personal/todo.txt")));
+    e.cmd()
+        .arg("doctor")
+        .assert()
+        .stdout(predicate::str::contains("todo.txt readable (file)"));
+}

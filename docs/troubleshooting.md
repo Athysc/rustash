@@ -32,7 +32,8 @@ so you can attach them to a bug report.
 | **Exit 1**, some files failed | `rustash history --run <id>` (or *History* → the run) lists each file and why: permission denied, file in use (Windows), name not allowed on the destination, … |
 | Files "changed during backup" | A program was writing to the file while it was copied; it is copied again next run |
 | Two files differing only in case (`Photo.jpg`, `photo.jpg`) | Case-insensitive destinations (Windows drives, iCloud, OneDrive) cannot hold both. One is reported as a *case conflict* and skipped; rename one of them |
-| A run looks stuck at "creating folders" on iCloud | iCloud creates folders slowly (several seconds each). The first backup of a large tree takes a while; later runs only touch changes |
+| "N symbolic links skipped" warning | Links are skipped on purpose with the default `symlinks = "skip"`; the warning only counts them. `rustash preview <source>` lists each one. Set `symlinks = "copy-link"` (local destinations) or `"follow"` to back them up |
+| A run looks stuck at "creating folders" on iCloud | iCloud creates folders slowly (about a second each, one at a time). Folders that hold files are created by the uploads themselves, so files start arriving right away; only empty folders are created in a separate step at the end. The first backup of a large tree still takes a while; later runs only touch changes |
 | Every run re-copies everything on a FAT/exFAT drive | Normal for the first run after a timezone or DST change on FAT. `mtime_tolerance_s` (default 2) covers FAT's 2-second timestamps |
 
 ## Cloud accounts

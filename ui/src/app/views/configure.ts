@@ -189,7 +189,11 @@ export function viewAutomation(): string {
         <div class="row small muted">One-liner: <code class="grow ellipsis" style="display:block">${esc(oneLiner(a, prog))}</code>
           <button class="btn sm ghost" data-action="copy-oneliner">${icon("copy", 12)} Copy</button>
           <button class="btn sm" data-action="auto-try" ${a.target === "all" && !nInc ? "disabled" : ""}>${icon("flask", 12)} Preview with a dry run</button></div>
-        <p class="muted small" style="margin:0">${icon("info", 12)} Over the deletion limit (${fmt(S.snap!.settings.maxDeleteCount)} files or ${S.snap!.settings.maxDeletePercent}%), a terminal asks once: <code>[y/N]</code>. With no terminal to ask (scheduled or piped), deletions are skipped for those sources (copies still run) and the exit code is 5, unless you pass <code>--yes</code>.</p>
+        <p class="muted small" style="margin:0">${icon("info", 12)} ${
+          S.snap!.settings.deletionLimit
+            ? `Over the deletion limit (${fmt(S.snap!.settings.maxDeleteCount)} files or ${S.snap!.settings.maxDeletePercent}%), a terminal asks once: <code>[y/N]</code>. With no terminal to ask (scheduled or piped), deletions are skipped for those sources (copies still run) and the exit code is 5, unless you pass <code>--yes</code>.`
+            : "The deletion limit is off (Settings → Mirror behaviour): runs never stop to ask before deleting, in a terminal or not."
+        }</p>
       </div>
     </div>
 
@@ -229,9 +233,14 @@ export function viewSettings(): string {
 
     <div class="section-title"><h2>Mirror behaviour</h2><button class="help" data-tip="A one-way mirror makes each destination identical to the source. These settings decide how careful Rustash is when that means removing files." aria-label="About mirror behaviour">?</button></div>
     <div class="card">
-      <div class="set-row"><div class="txt"><div class="t">${icon("shield", 14)} Deletion limit</div><div class="d">If a run would delete more files than this from a destination, or more than this share of it, Rustash asks once. After you confirm, the rest of that run's deletions go ahead.</div></div>
-        <input class="input w-num" type="number" min="0" step="50" id="set-count" data-change="setting-num" data-k="maxDeleteCount" value="${st.maxDeleteCount}" aria-label="Deletion limit (files)"><span class="muted small">files or</span>
-        <input class="input w-num" type="number" min="0" max="100" id="set-pct" data-change="setting-num" data-k="maxDeletePercent" value="${st.maxDeletePercent}" aria-label="Deletion limit (percent)" style="width:70px"><span class="muted small">%</span></div>
+      <div class="set-row"><div class="txt"><div class="t" id="lbl-limit">${icon("shield", 14)} Deletion limit</div><div class="d" id="desc-limit">${
+        st.deletionLimit
+          ? "If a run would delete more files than this from a destination, or more than this share of it, Rustash asks once. After you confirm, the rest of that run's deletions go ahead."
+          : `<span style="color:var(--warn)">Off: runs never stop to ask, however many files they would delete${st.deletionMode === "trash" ? " (removed files still go to the trash folder)" : ""}.</span> A missing or empty source still stops a run.`
+      }</div></div>
+        <input class="input w-num" type="number" min="0" step="50" id="set-count" data-change="setting-num" data-k="maxDeleteCount" value="${st.maxDeleteCount}" aria-label="Deletion limit (files)" ${st.deletionLimit ? "" : "disabled"}><span class="muted small">files or</span>
+        <input class="input w-num" type="number" min="0" max="100" id="set-pct" data-change="setting-num" data-k="maxDeletePercent" value="${st.maxDeletePercent}" aria-label="Deletion limit (percent)" style="width:70px" ${st.deletionLimit ? "" : "disabled"}><span class="muted small">%</span>
+        <label class="switch"><input type="checkbox" id="set-limit" data-change="setting-bool" data-k="deletionLimit" ${st.deletionLimit ? "checked" : ""} aria-labelledby="lbl-limit" aria-describedby="desc-limit"><span></span></label></div>
       <div class="set-row" style="align-items:flex-start"><div class="txt"><div class="t">When a file is removed from the source</div><div class="d">What happens to its copy on each destination.</div>
         <div class="radio-cards" role="radiogroup" style="margin-top:10px;grid-template-columns:1fr 1fr">
           ${(

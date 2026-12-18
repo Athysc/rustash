@@ -52,8 +52,13 @@ export type View = "dashboard" | "editor" | "activity" | "history" | "accounts" 
 export interface Draft {
   id: string;
   name: string;
+  /** The first (or only) item. */
   path: string;
-  /** Folder (with the "What to back up" tree) or a single file. */
+  /** Further items: with any, the source backs up several folders and/or
+   *  files, each under its own name at the destinations. */
+  more: string[];
+  /** Folder (with the "What to back up" tree) or a single file; a
+   *  multi-item source is "folder" (each item is what is on disk). */
   kind: SourceMode;
   include: boolean;
   /** Local destination folders (existing ids kept). */
@@ -65,6 +70,8 @@ export interface Draft {
   clouds: Record<NativeCloud, { on: boolean; id: string; path: string }>;
   ex: ExclDraft;
   pathInfo: PathInfo | null;
+  /** Path info of the further items. */
+  moreInfo: Record<string, PathInfo>;
   localInfo: Record<string, PathInfo>;
   saving: boolean;
 }
@@ -108,6 +115,8 @@ export interface SourceRun {
 export interface RunView {
   dry: boolean;
   selection: RunSelection;
+  /** Only these destinations (a kind such as "icloud"); empty = all. */
+  targets: string[];
   label: string;
   started: number;
   finished: number | null;
@@ -142,8 +151,31 @@ export const S = {
   reminders: [] as Reminder[],
 };
 
+const SIDEBAR_KEY = "rustash.sidebarCollapsed";
+
+/** The sidebar's collapsed state, remembered on this computer. */
+function storedCollapsed(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(SIDEBAR_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function saveCollapsed(v: boolean): void {
+  try {
+    globalThis.localStorage?.setItem(SIDEBAR_KEY, v ? "1" : "0");
+  } catch {
+    /* storage unavailable: the choice lasts for this session only */
+  }
+}
+
 export const ui = {
   view: "dashboard" as View,
+  /** Sidebar shows icons only. */
+  sidebarCollapsed: storedCollapsed(),
+  /** The run buttons do a dry run (the "Dry run" checkbox; this session only). */
+  dryRun: false,
   menu: null as string | null,
   onbStep: 0,
   onbProviders: { icloud: false, gdrive: false, onedrive: false },
@@ -211,6 +243,14 @@ export function folderNameError(name: string): string | null {
 }
 /** Default name for a new destination folder: the source folder's own name
  *  (the source's name for a bare drive such as `D:\` or `/`), made safe for any OS. */
+/** Every chosen item of a draft, trimmed, without empties. */
+export function draftItems(d: Pick<Draft, "path" | "more">): string[] {
+  return [d.path, ...d.more].map((p) => p.trim()).filter(Boolean);
+}
+
+/** The draft backs up several items (each under its own name). */
+export const isMulti = (d: Pick<Draft, "path" | "more">): boolean => draftItems(d).length > 1;
+
 export function defaultFolderName(d: { name: string; path: string }): string {
   const clean = (v: string) => v.trim().replace(/[\\/:*?"<>|]+/g, "-").replace(/^-+|[-. ]+$/g, "");
   const base = d.path.trim() ? baseName(d.path.trim()) : "";
@@ -227,6 +267,12 @@ export const disabledUsed = (s: { targets: TargetDto[] }): CloudKind[] =>
   CLOUD.filter((k) => s.targets.some((t) => t.kind === k) && !provOn(k));
 export const included = (): SourceView[] => sources().filter((s) => s.includeInRunAll && runnableTargets(s).length);
 export const lockHolder = (id: string): string | undefined => S.poll?.locks[id];
+
+/** "Run all" sources that have a destination of `kind` ("" = any). */
+export const includedTo = (kind: "" | Kind): SourceView[] => included().filter((s) => !kind || runnableTargets(s).some((t) => t.kind === kind));
+
+/** Name of a kind of destination in "Run all to …". */
+export const runToLabel = (k: Kind): string => (k === "local" ? "Local folders" : DEST[k].label);
 
 export function runningHere(id: string): boolean {
   const r = live.run;

@@ -570,6 +570,7 @@ impl Backend for OneDriveBackend {
             max_file_size: Some(250 * 1024 * 1024 * 1024),
             name_rules: NameRules::Windows,
             slow_metadata: false,
+            put_creates_parents: false,
             symlinks: false,
             unix_permissions: false,
             max_concurrency: Some(4),

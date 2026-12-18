@@ -2,26 +2,32 @@
 // by IPC), run event handling and polling.
 import { baseName, esc, fmt } from "../lib/format";
 import { api, errText, inApp } from "../services/ipc";
-import type { CloudKind, GuiEvent, ICloudResult, ICloudStep, RunSelection, SourceInput, SourceView, Theme } from "../services/types";
+import type { CloudKind, GuiEvent, Kind, ICloudResult, ICloudStep, RunSelection, SourceInput, SourceView, Theme } from "../services/types";
 import { icon } from "../ui/icons";
 import { pressHold } from "./presshold";
 import { MODAL, closeModal, confirmModal, copyText, dismissModal, openModal, renderModal, toast } from "../ui/overlay";
-import { fromDto, newSourceDraft, normExt, normRel, toDeselected, toDto } from "./exclusions";
+import { fromDto, newSourceDraft, normExt, normRel, rebase, toDeselected, toDto } from "./exclusions";
 import { clampDepth, joinRel, parentOf, setChecked, triState } from "./selection";
 import { oneLiner, snippet } from "./snippets";
 import {
+  runToLabel,
+  includedTo,
+  DEST_KEYS,
   DEST,
   NATIVE,
   S,
   account,
   defaultFolderName,
+  draftItems,
   folderNameError,
   getSource,
   included,
+  isMulti,
   joinCloudPath,
   joinLocalPath,
   live,
   runActive,
+  saveCollapsed,
   runnableTargets,
   sources,
   ui,
@@ -66,7 +72,7 @@ function restoreFocus(id: string | null | undefined): void {
 
 /** A dashboard source being dragged by its grip (manual order). Renders wait
  *  until it is dropped (the drop always renders), so a poll can't break it. */
-let drag: { id: string; card: HTMLElement; list: HTMLElement; pointer: number } | null = null;
+let drag: { id: string; kind: string; card: HTMLElement; list: HTMLElement; pointer: number } | null = null;
 
 /** While a button is pressed, re-renders wait for the release, so the click
  *  lands on the element that was pressed (see presshold.ts). */
@@ -77,6 +83,7 @@ export function render(): void {
   if (drag) return;
   if (press.defer(render)) return;
   const active = document.activeElement && !MODAL ? document.activeElement.id : null;
+  applySidebar();
   $("#sidebar")!.innerHTML = renderSidebar();
   const main = $("#main")!;
   const st = main.scrollTop;
@@ -85,6 +92,18 @@ export function render(): void {
   main.scrollTop = st;
   restoreFocus(active);
   if (MODAL?.id === "dry" || MODAL?.id === "confirm") renderModal();
+}
+
+/** Collapsed sidebar: an icon rail (class on the app grid). */
+function applySidebar(): void {
+  $(".app")?.classList.toggle("side-collapsed", ui.sidebarCollapsed);
+}
+
+function toggleSidebar(): void {
+  ui.sidebarCollapsed = !ui.sidebarCollapsed;
+  saveCollapsed(ui.sidebarCollapsed);
+  applySidebar();
+  $("#sidebar")!.innerHTML = renderSidebar();
 }
 
 let raf = 0;
@@ -465,7 +484,8 @@ function draftFrom(s: SourceView | null, path = ""): Draft {
   return {
     id: s?.id ?? "",
     name: s?.name ?? (path ? baseName(path) : ""),
-    path: s?.path ?? path,
+    path: s?.paths[0] ?? s?.path ?? path,
+    more: s ? s.paths.slice(1) : [],
     kind: s?.kind ?? "folder",
     include: s?.includeInRunAll ?? true,
     locals: locals.map((t) => ({ ...t })),
@@ -477,6 +497,7 @@ function draftFrom(s: SourceView | null, path = ""): Draft {
     },
     ex: s ? fromDto(s.exclude, s.deselected) : newSourceDraft(),
     pathInfo: null,
+    moreInfo: {},
     localInfo: {},
     newLocal: null,
     saving: false,
@@ -495,11 +516,14 @@ export function defaultCloudPath(k: NativeCloud, d: Pick<Draft, "name" | "path">
 }
 
 function draftInput(d: Draft): SourceInput {
+  const items = draftItems(d);
+  const multi = items.length > 1;
   return {
     id: d.id,
     name: d.name.trim(),
-    path: d.path.trim(),
-    kind: d.kind,
+    path: items[0] ?? "",
+    paths: multi ? items : [],
+    kind: multi ? "folder" : d.kind,
     includeInRunAll: d.include,
     exclude: toDto(d.ex),
     deselected: toDeselected(d.ex),
@@ -539,22 +563,34 @@ function resetTree(): void {
   ui.tree = { open: new Set(), children: new Map(), focus: "" };
 }
 
+/** The "What to back up" tree can be shown: an existing folder, or several items. */
+export function treeReady(d: Draft): boolean {
+  return isMulti(d) || (d.kind === "folder" && !!d.pathInfo?.exists && d.pathInfo.isDir);
+}
+
 let pathTimer = 0;
 async function refreshPathInfo(): Promise<void> {
   const d = ui.draft;
   if (!d) return;
   const p = d.path.trim();
   d.pathInfo = p ? await api.pathInfo(p).catch(() => null) : null;
+  const more = await Promise.all(d.more.map((m) => api.pathInfo(m.trim()).catch(() => null)));
   if (ui.draft !== d) return;
+  d.moreInfo = {};
+  d.more.forEach((m, i) => {
+    const info = more[i];
+    if (info) d.moreInfo[m.trim()] = info;
+  });
+  if (isMulti(d)) d.kind = "folder";
   // A path that exists decides the kind (typed paths, edited sources).
-  if (d.pathInfo?.exists && d.pathInfo.absolute) {
+  else if (d.pathInfo?.exists && d.pathInfo.absolute) {
     const kind = d.pathInfo.isDir ? "folder" : "file";
     if (kind !== d.kind) {
       d.kind = kind;
       resetTree();
     }
   }
-  if (d.kind === "folder" && d.pathInfo?.exists && d.pathInfo.isDir) void loadTree("");
+  if (treeReady(d)) void loadTree("");
   if (ui.view === "editor" && ui.etab === "general") {
     const active = document.activeElement?.id;
     render();
@@ -582,7 +618,7 @@ function schedulePreview(delay = 300): void {
 async function runPreview(): Promise<void> {
   const d = ui.draft;
   if (!d || ui.view !== "editor" || ui.etab !== "excl") return;
-  if (!d.path.trim()) {
+  if (!draftItems(d).length) {
     ui.preview = { loading: false, report: null, error: null, seq: ui.preview.seq };
     updatePreview();
     return;
@@ -613,10 +649,10 @@ function updatePreview(): void {
 
 async function loadTree(rel: string): Promise<void> {
   const d = ui.draft;
-  if (!d || !d.path.trim() || ui.tree.children.has(rel)) return;
+  if (!d || !draftItems(d).length || ui.tree.children.has(rel)) return;
   ui.tree.children.set(rel, "loading");
   try {
-    const kids = await api.listEntries(d.path.trim(), rel, treeDepth());
+    const kids = await api.listEntries(draftItems(d), rel, treeDepth());
     if (ui.draft === d) ui.tree.children.set(rel, kids);
   } catch (e) {
     if (ui.draft === d) ui.tree.children.set(rel, errText(e));
@@ -650,6 +686,64 @@ function clearSelection(d: Draft): void {
   d.ex.unchecked = [];
   d.ex.uncheckedFiles = [];
   d.ex.kept = [];
+}
+
+const sameItem = (a: string, b: string): boolean => {
+  const n = (p: string) => p.trim().replace(/[\\/]+$/, "");
+  return S.info?.platform === "windows" ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b);
+};
+
+/** Add a folder or file to the source. The first one is the source's path;
+ *  going from one folder to several items moves the tree's unchecks and the
+ *  path rules under that folder's name, as the destination layout does. */
+function addItem(d: Draft, p: string, kind: "folder" | "file"): void {
+  const items = draftItems(d);
+  if (!items.length) {
+    clearSelection(d);
+    d.path = p;
+    d.kind = kind;
+  } else if (items.some((x) => sameItem(x, p))) {
+    toast("That is already part of this source", "warn");
+    return;
+  } else {
+    if (items.length === 1) {
+      if (d.kind === "file") clearSelection(d);
+      else {
+        const top = baseName(items[0]!);
+        rebase(d.ex, (rel) => joinRel(top, rel));
+      }
+    }
+    d.path = items[0]!;
+    d.more = [...items.slice(1), p];
+    d.kind = "folder";
+  }
+  if (!d.name.trim()) d.name = baseName(p);
+  resetTree();
+  ui.preview.report = null;
+  render();
+  void refreshPathInfo();
+}
+
+/** Remove the item at `i` (0 = the first). Its unchecks and path rules go
+ *  with it; back to one folder, the rest lose that folder's name again. */
+function removeItem(d: Draft, i: number): void {
+  const items = draftItems(d);
+  const gone = items[i];
+  if (gone === undefined) return;
+  const name = baseName(gone);
+  const rest = items.filter((_, j) => j !== i);
+  const under = (rel: string, top: string) => rel === top || rel.startsWith(top + "/");
+  rebase(d.ex, (rel) => (under(rel, name) ? null : rel));
+  if (rest.length === 1) {
+    const top = baseName(rest[0]!);
+    rebase(d.ex, (rel) => (under(rel, top) && rel !== top ? rel.slice(top.length + 1) : null));
+  }
+  d.path = rest[0] ?? "";
+  d.more = rest.slice(1);
+  resetTree();
+  ui.preview.report = null;
+  render();
+  void refreshPathInfo();
 }
 
 /** After a tree check change: re-render, keep focus, refresh the preview. */
@@ -796,10 +890,11 @@ async function saveSource(): Promise<void> {
 }
 
 /* ---------- runs ---------- */
-function newRun(selection: RunSelection, dry: boolean, label: string): RunView {
+function newRun(selection: RunSelection, dry: boolean, label: string, targets: string[] = []): RunView {
   return {
     dry,
     selection,
+    targets,
     label,
     started: Date.now(),
     finished: null,
@@ -819,8 +914,9 @@ function newRun(selection: RunSelection, dry: boolean, label: string): RunView {
   };
 }
 
-function selectionLabel(sel: RunSelection): string {
-  if (sel.kind === "runAll") return `Run all (${included().length})`;
+function selectionLabel(sel: RunSelection, targets: string[] = []): string {
+  const to = targets.length === 1 && (DEST_KEYS as string[]).includes(targets[0]!) ? (targets[0] as Kind) : "";
+  if (sel.kind === "runAll") return to ? `Run all to ${runToLabel(to)} (${includedTo(to).length})` : `Run all (${included().length})`;
   if (sel.kind === "allSources") return "All sources";
   const names = sel.ids.map((id) => getSource(id)?.name ?? id);
   return names.length === 1 ? names[0]! : `${names.length} sources`;
@@ -1015,21 +1111,21 @@ function runEnded(r: RunView): void {
   if (r.thenDry) {
     const sel = r.thenDry;
     r.thenDry = null;
-    void startDry(sel);
+    void startDry(sel, r.targets);
   }
 }
 
-async function startReal(sel: RunSelection): Promise<void> {
+async function startReal(sel: RunSelection, targets: string[] = []): Promise<void> {
   if (runActive()) {
     toast("A run is already in progress", "warn");
     go("activity");
     return;
   }
-  const r = newRun(sel, false, selectionLabel(sel));
+  const r = newRun(sel, false, selectionLabel(sel, targets), targets);
   live.run = r;
   go("activity");
   try {
-    await api.startRun(sel, false, (e) => onRunEvent(r, e));
+    await api.startRun(sel, false, (e) => onRunEvent(r, e), targets);
   } catch (e) {
     r.error = errText(e);
     r.finished = Date.now();
@@ -1037,12 +1133,12 @@ async function startReal(sel: RunSelection): Promise<void> {
   }
 }
 
-async function startDry(sel: RunSelection): Promise<void> {
+async function startDry(sel: RunSelection, targets: string[] = []): Promise<void> {
   if (runActive()) {
     toast("A run is already in progress", "warn");
     return;
   }
-  const r = newRun(sel, true, selectionLabel(sel));
+  const r = newRun(sel, true, selectionLabel(sel, targets), targets);
   live.dryModal = r;
   openModal({
     id: "dry",
@@ -1056,7 +1152,7 @@ async function startDry(sel: RunSelection): Promise<void> {
     },
   });
   try {
-    await api.startRun(sel, true, (e) => onRunEvent(r, e));
+    await api.startRun(sel, true, (e) => onRunEvent(r, e), targets);
   } catch (e) {
     r.error = errText(e);
     r.finished = Date.now();
@@ -1138,6 +1234,10 @@ function dirOf(p: string): string {
 type Act = (el: HTMLElement, e: Event) => void;
 const A: Record<string, Act> = {
   go: (el) => go(el.dataset.view as View),
+  "toggle-sidebar": () => {
+    toggleSidebar();
+    restoreFocus("side-toggle");
+  },
   "modal-backdrop": (el, e) => {
     if (e.target === el) dismissModal();
   },
@@ -1158,7 +1258,12 @@ const A: Record<string, Act> = {
   run: (el) => void startReal(runSel([el.dataset.id!])),
   dry: (el) => void startDry(runSel([el.dataset.id!])),
   "run-again": (el) => void startReal(runSel(el.dataset.ids!.split(","))),
-  "run-all": () => void startReal({ kind: "runAll" }),
+  // "Run all", or with data-to one kind of destination only; a dry run when
+  // the "Dry run" checkbox is checked.
+  "run-all": (el) => {
+    const targets = el.dataset.to ? [el.dataset.to] : [];
+    void (ui.dryRun ? startDry : startReal)({ kind: "runAll" }, targets);
+  },
   "dry-all": () => void startDry({ kind: "runAll" }),
   menu: (el) => {
     ui.menu = ui.menu === el.dataset.id ? null : el.dataset.id!;
@@ -1190,7 +1295,7 @@ const A: Record<string, Act> = {
       title: `Delete “${s.name}”?`,
       danger: true,
       ok: "Delete source",
-      text: `Rustash will stop mirroring <code>${esc(s.path)}</code>. <b>Files already on the destinations are kept</b>; delete them yourself if you no longer need them. History for this source is kept.`,
+      text: `Rustash will stop mirroring <code>${esc(s.paths.join(", "))}</code>. <b>Files already on the destinations are kept</b>; delete them yourself if you no longer need them. History for this source is kept.`,
       onOk: () => void mutate(api.deleteSource(s.id), `Deleted “${s.name}”`),
     });
   },
@@ -1403,7 +1508,7 @@ const A: Record<string, Act> = {
     ui.etab = el.dataset.tab as typeof ui.etab;
     render();
     restoreFocus("tab-" + ui.etab);
-    if (ui.etab === "general" && ui.draft?.kind === "folder" && ui.draft.pathInfo?.isDir) void loadTree("");
+    if (ui.etab === "general" && ui.draft && treeReady(ui.draft)) void loadTree("");
     if (ui.etab === "excl" && ui.draft?.kind === "folder" && !ui.preview.report) schedulePreview(0);
   },
   "cancel-edit": () => {
@@ -1470,18 +1575,40 @@ const A: Record<string, Act> = {
       $<HTMLInputElement>("#new-local-name")?.select();
     } else if (current) changeLocal(at, p);
     else {
-      const root = d.path.replace(/[\\/]+$/, "");
       const np = p.replace(/\\/g, "/");
-      const nr = root.replace(/\\/g, "/");
-      if (!np.startsWith(nr + "/")) {
-        toast("Pick a folder inside the source folder", "warn");
+      const multi = isMulti(d);
+      const root = draftItems(d)
+        .map((x) => x.replace(/[\\/]+$/, "").replace(/\\/g, "/"))
+        .find((nr) => np.startsWith(nr + "/"));
+      if (root === undefined) {
+        toast(multi ? "Pick a folder inside one of the source's folders" : "Pick a folder inside the source folder", "warn");
         return;
       }
-      const rel = normRel(np.slice(nr.length));
+      const rel = normRel((multi ? baseName(root) + "/" : "") + np.slice(root.length + 1));
       ui.ruleKind = "path";
       if (!d.ex.rules.some((r) => r.v === rel)) d.ex.rules.push({ kind: "path", v: rel });
       exclChanged();
     }
+  },
+  "add-item": async (el) => {
+    const d = ui.draft;
+    if (!d) return;
+    const kind = el.dataset.kind === "file" ? "file" : "folder";
+    const last = draftItems(d).at(-1) ?? "";
+    const from = last ? dirOf(last) : "";
+    const p = await (kind === "file" ? api.pickFile("Add a file to back up", from) : api.pickFolder("Add a folder to back up", from)).catch((e) => {
+      toast(errText(e), "err");
+      return null;
+    });
+    if (!p || ui.draft !== d) return;
+    addItem(d, p, kind);
+    restoreFocus(kind === "file" ? "add-item-file" : "add-item-folder");
+  },
+  "rm-item": (el) => {
+    const d = ui.draft;
+    if (!d) return;
+    removeItem(d, +el.dataset.i!);
+    restoreFocus("add-item-folder");
   },
   "pick-file": async () => {
     const d = ui.draft;
@@ -1610,7 +1737,7 @@ const A: Record<string, Act> = {
   "dry-to-run": () => {
     const r = live.dryModal;
     closeModal();
-    if (r) void startReal(r.selection);
+    if (r) void startReal(r.selection, r.targets);
   },
 
   /* history */
@@ -1735,6 +1862,11 @@ const C: Record<string, (el: HTMLInputElement) => void> = {
     (ui.auto as unknown as Record<string, boolean>)[el.dataset.k!] = el.checked;
     render();
   },
+  "dry-toggle": (el) => {
+    ui.dryRun = el.checked;
+    render();
+    restoreFocus("dry-toggle");
+  },
   "auto-target": (el) => {
     ui.autoTarget = el.value;
     const s = getSource(el.value);
@@ -1749,7 +1881,7 @@ const C: Record<string, (el: HTMLInputElement) => void> = {
       resetTree();
       void mutate(api.setSetting(k, v)).then(() => {
         restoreFocus(el.id);
-        if (ui.draft?.kind === "folder" && ui.draft.pathInfo?.isDir) void loadTree("");
+        if (ui.draft && treeReady(ui.draft)) void loadTree("");
       });
       return;
     }
@@ -1758,9 +1890,9 @@ const C: Record<string, (el: HTMLInputElement) => void> = {
   },
   "setting-val": (el) => void mutate(api.setSetting("symlinks", el.value as "skip")),
   "setting-bool": (el) => {
-    const k = el.dataset.k as "notifications" | "tray" | "closeToTray";
+    const k = el.dataset.k as "notifications" | "tray" | "closeToTray" | "deletionLimit";
     void mutate(api.setSetting(k, el.checked)).then(() => {
-      void api.applyDesktopSettings();
+      if (k !== "deletionLimit") void api.applyDesktopSettings();
       restoreFocus(el.id);
     });
   },
@@ -1834,7 +1966,36 @@ const I: Record<string, (el: HTMLInputElement) => void> = {
 };
 
 /* ---------- dashboard: manual source order ---------- */
-const cardsOf = (list: HTMLElement): HTMLElement[] => [...list.querySelectorAll<HTMLElement>(":scope > .source")];
+const cardsOf = (list: HTMLElement): HTMLElement[] => [...list.querySelectorAll<HTMLElement>(":scope > .source, :scope > .sort-row")];
+
+/** Editor lists in a manual order (the draft is saved with the source):
+ *  the folders and files of a source, and its local destination folders.
+ *  `order` lists the old positions in their new order. */
+function reorderDraft(kind: string, order: number[], focusAt: number): void {
+  const d = ui.draft;
+  if (!d) return;
+  if (kind === "items") {
+    const items = draftItems(d);
+    const next = order.map((i) => items[i]).filter((p): p is string => p !== undefined);
+    if (next.length === items.length && next.some((p, i) => p !== items[i])) {
+      const firstChanged = next[0] !== items[0];
+      d.path = next[0]!;
+      d.more = next.slice(1);
+      // The tree's top level lists the items in this order too.
+      const top = ui.tree.children.get("");
+      if (Array.isArray(top)) {
+        const pos = new Map(next.map((p, i) => [baseName(p), i]));
+        ui.tree.children.set("", [...top].sort((a, b) => (pos.get(a.name) ?? 0) - (pos.get(b.name) ?? 0)));
+      }
+      if (firstChanged) void refreshPathInfo();
+    }
+  } else if (kind === "locals") {
+    const next = order.map((i) => d.locals[i]).filter((t) => t !== undefined);
+    if (next.length === d.locals.length) d.locals = next;
+  }
+  render();
+  restoreFocus(`grip-${kind}-${focusAt}`);
+}
 
 /** Save a new source order: shown at once, then written to config.toml. */
 async function saveOrder(ids: string[], focusId?: string): Promise<void> {
@@ -1854,6 +2015,19 @@ async function saveOrder(ids: string[], focusId?: string): Promise<void> {
 
 /** Keyboard reorder on a focused grip: ↑ ↓ move one place, Home / End to the ends. */
 function moveByKey(grip: HTMLElement, key: string): boolean {
+  const kind = grip.dataset.gripList;
+  if (kind) {
+    const n = cardsOf(grip.closest<HTMLElement>(".sort-row")!.parentElement!).length;
+    const from = +grip.dataset.grip!;
+    const to = key === "ArrowUp" ? from - 1 : key === "ArrowDown" ? from + 1 : key === "Home" ? 0 : key === "End" ? n - 1 : -2;
+    if (to === -2) return false;
+    if (to < 0 || to >= n || to === from) return true;
+    const order = [...Array(n).keys()];
+    order.splice(from, 1);
+    order.splice(to, 0, from);
+    reorderDraft(kind, order, to);
+    return true;
+  }
   const ids = sources().map((s) => s.id);
   const id = grip.dataset.grip!;
   const from = ids.indexOf(id);
@@ -1869,7 +2043,7 @@ function moveByKey(grip: HTMLElement, key: string): boolean {
 function wireSourceDrag(): void {
   document.addEventListener("pointerdown", (e) => {
     const grip = (e.target as HTMLElement).closest<HTMLElement>("[data-grip]");
-    const card = grip?.closest<HTMLElement>(".source");
+    const card = grip?.closest<HTMLElement>(".source, .sort-row");
     const list = card?.parentElement;
     if (!grip || !card || !list || e.button !== 0 || drag) return;
     e.preventDefault();
@@ -1879,7 +2053,7 @@ function wireSourceDrag(): void {
       /* not an active pointer (e.g. synthetic): document listeners still see the moves */
     }
     grip.focus({ preventScroll: true });
-    drag = { id: card.dataset.id!, card, list, pointer: e.pointerId };
+    drag = { id: card.dataset.id!, kind: grip.dataset.gripList ?? "sources", card, list, pointer: e.pointerId };
     card.classList.add("dragging");
     list.classList.add("sorting");
   });
@@ -1911,10 +2085,16 @@ function wireSourceDrag(): void {
       render();
       return;
     }
-    void saveOrder(
-      cardsOf(d.list).map((c) => c.dataset.id!),
-      `grip-${d.id}`,
-    );
+    const ids = cardsOf(d.list).map((c) => c.dataset.id!);
+    if (d.kind !== "sources") {
+      reorderDraft(
+        d.kind,
+        ids.map((x) => +x),
+        ids.indexOf(d.id),
+      );
+      return;
+    }
+    void saveOrder(ids, `grip-${d.id}`);
   };
   document.addEventListener("pointerup", end);
   document.addEventListener("pointercancel", end);
@@ -1948,6 +2128,12 @@ function wire(): void {
   });
   document.addEventListener("keydown", (e) => {
     const t = e.target as HTMLInputElement;
+    // Ctrl+B (⌘B): collapse or expand the sidebar, except while typing.
+    if (e.key.toLowerCase() === "b" && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !MODAL && !t.closest?.("input, textarea, select, [contenteditable]")) {
+      e.preventDefault();
+      toggleSidebar();
+      return;
+    }
     if (t.dataset?.grip && !drag && !e.altKey && !e.ctrlKey && !e.metaKey && moveByKey(t, e.key)) {
       e.preventDefault();
       return;

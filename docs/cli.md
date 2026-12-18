@@ -25,7 +25,8 @@ gives a portable setup on a USB stick.
 
 1. Picks sources: `rustash run` runs every source with *Include in Run all* on.
    `--source NAME` (repeatable) runs that source even if it is off. `--all-sources` runs everything.
-   `--target local|icloud|gdrive|onedrive|<target id>` restricts the destinations.
+   `--target local|icloud|gdrive|onedrive|<target id>` restricts the destinations; a source with
+   none of them is left out of the run (not locked or scanned).
 2. Scans each source once, applying its exclusions (`rustash preview` shows them).
 3. Plans every job before changing anything.
 4. **Safety checks, once per run.**
@@ -33,7 +34,8 @@ gives a portable setup on a USB stick.
      (exit 5). Nothing is touched. Only `--allow-empty-source` overrides it; `--yes` does not.
    - If a job would move more files to the trash than the **deletion limit** allows
      (`settings.safety.max_delete_count`, default 1000, or `max_delete_percent`, default 25 % of the
-     files at the target once more than 10 files are involved), or if the target folder already
+     files at the target once more than 10 files are involved; `deletion_limit = false` switches
+     this check off), or if the target folder already
      holds files that Rustash did not put there, Rustash **asks once** for the whole run:
 
      ```
@@ -62,6 +64,15 @@ differ:
   `rustash preview` lists them as "unchecked … the next run moves them to the trash", and a dry
   run counts them under *to trash*. Older configs that stored unchecks as anchored exclusion
   entries (`folders = ["/Archive/Old"]`) keep the old behaviour: those copies are kept.
+
+**Sources with several items** (`paths = ["/home/me/Documents", "/data/Pictures",
+"/home/me/todo.txt"]` instead of `path`) back up each folder or file under its own name at the
+target: `Documents/…`, `Pictures/…`, `todo.txt`. Anything else at the top of the target folder is
+trashed, as for a folder source. `[sources.deselected]` and anchored rules (`/Documents/Old`)
+then start with the item's name. Items must have different names and must not overlap. A missing
+item, or one that is empty while its copy at the target holds files, is a safety stop (exit 5)
+like a missing source folder. A one-item source is written with `path` (the contents go directly
+into the target folder), so going from one item to several changes the layout at the target.
 
 **File sources** (`kind = "file"`) manage only their own file at the target: Rustash copies or
 updates that one file and never trashes or deletes anything else in the target folder. A missing
@@ -155,11 +166,13 @@ rustash history --run 42                              # warnings and errors of r
 rustash doctor                                        # checks config, folders, targets, state, locks
 rustash config validate | edit | export | import <file>
 rustash config set settings.safety.max_delete_count 500
+rustash config set settings.safety.deletion_limit false   # never ask before deleting
 rustash config set providers.onedrive.enabled false
 rustash config set sources.Photos.include_in_run_all false
 rustash config set settings.source_tree_depth 3         # the app's "What to back up" tree (1–8)
 rustash config add-source Taxes ~/Documents/taxes-2026.pdf   # an existing file becomes a file source
 rustash config add-source Later ~/notes/later.md --file      # ... or force one that does not exist yet
+rustash config add-source Personal ~/Documents ~/Pictures ~/todo.txt   # several items, each under its own name
 rustash config remove-source Photos | remove-target <target id>
 rustash completions bash|fish|zsh|powershell
 ```

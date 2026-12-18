@@ -70,8 +70,11 @@ details.disclosure.trip > summary .chev { margin-top: 3px; flex: none; }
   background: none; color: var(--text-3); cursor: grab; touch-action: none;
 }
 .grip:hover { color: var(--text); background: var(--hover); }
-.source-list.sorting, .source-list.sorting * { cursor: grabbing !important; user-select: none; }
+.source-list.sorting, .source-list.sorting *, .list.sorting, .list.sorting * { cursor: grabbing !important; user-select: none; }
 .source.dragging { position: relative; z-index: 2; box-shadow: var(--shadow); border-color: var(--accent); }
+/* Editor lists in a manual order (a source's items, local destinations). */
+.sort-row .grip { height: 26px; margin-left: -6px; }
+.sort-row.dragging { position: relative; z-index: 2; box-shadow: var(--shadow); outline: 1px solid var(--accent); }
 
 /* Destinations: "New folder in…" row and the cloud parent + new folder fields */
 .new-local { border: 1px dashed var(--border); border-radius: var(--radius-sm, 6px); padding: 8px 10px; display: grid; gap: 6px; }
@@ -128,3 +131,52 @@ details.disclosure.trip > summary .chev { margin-top: 3px; flex: none; }
 .sel-tree .tsize + .tdeep { margin-left: 8px; }
 .sel-foot { padding: 4px 14px 12px; display: grid; gap: 4px; }
 .source .src-sel { margin-top: 2px; }
+
+/* ---------- collapsible sidebar (icon rail) ---------- */
+.app { transition: grid-template-columns .18s ease; }
+.side-toggle {
+  margin-left: auto; flex: none; display: grid; place-items: center;
+  width: 28px; height: 28px; border: 0; border-radius: var(--radius-sm);
+  background: none; color: var(--text-3); cursor: pointer;
+}
+.side-toggle:hover { background: var(--hover); color: var(--text); }
+.side-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.brand-text { min-width: 0; }
+.app.side-collapsed { grid-template-columns: 56px 1fr; }
+.app.side-collapsed .sidebar { padding-left: 8px; padding-right: 8px; }
+.app.side-collapsed .brand { flex-direction: column; gap: 8px; padding: 4px 0 10px; }
+.app.side-collapsed .side-toggle { margin-left: 0; }
+.app.side-collapsed .brand-text,
+.app.side-collapsed .nav-item > span:not(.badge),
+.app.side-collapsed .sidebar-foot { display: none; }
+.app.side-collapsed .nav-label { font-size: 0; padding: 0; margin: 10px 6px 6px; border-top: 1px solid var(--border); }
+.app.side-collapsed .nav-item { justify-content: center; padding: 8px 0; position: relative; }
+.app.side-collapsed .nav-item .badge {
+  position: absolute; top: 2px; right: 2px; margin: 0;
+  min-width: 14px; height: 14px; padding: 0 3px; font-size: 9px; line-height: 14px;
+}
+/* Sidebar tooltips open to the right (above would clip at the window's top). */
+.sidebar [data-tip]:hover::after, .sidebar [data-tip]:focus-visible::after {
+  left: calc(100% + 8px); bottom: auto; top: 50%; transform: translateY(-50%);
+}
+@media (prefers-reduced-motion: reduce) { .app { transition: none; } }
+
+/* Run controls: the "Dry run" checkbox and a coloured "Run all to …" button
+   per kind of destination (--c is the destination's colour). */
+.dry-toggle {
+  display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 11px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  background: var(--panel); cursor: pointer; font-weight: 500; user-select: none;
+}
+.dry-toggle input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+.dry-toggle:has(input:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--accent-text, var(--text)); }
+.dry-toggle:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dry-toggle:has(input:disabled) { opacity: .5; cursor: default; }
+.run-to { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.btn.dest-run {
+  border-color: color-mix(in srgb, var(--c) 55%, var(--border-strong));
+  background: color-mix(in srgb, var(--c) 14%, var(--panel));
+  color: var(--text);
+}
+.btn.dest-run svg { color: var(--c); }
+.btn.dest-run:hover:not(:disabled) { background: color-mix(in srgb, var(--c) 24%, var(--panel)); }

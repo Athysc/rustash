@@ -167,11 +167,13 @@ export function draftSummary(s: Sel, children: Children): string {
   return `${sel} of ${top.length} item${top.length === 1 ? "" : "s"}${partly ? " (some partly)" : ""}`;
 }
 
-/** Dashboard summary from the snapshot: "whole folder", "3 of 7 items", "single file". */
-export function sourceSummary(s: Pick<SourceView, "kind" | "selection">): string {
-  if (s.kind === "file") return "single file";
+/** Dashboard summary from the snapshot: "whole folder", "3 of 7 items",
+ *  "single file", "4 items". */
+export function sourceSummary(s: Pick<SourceView, "kind" | "selection"> & { paths?: string[] }): string {
+  const n = s.paths?.length ?? 1;
+  if (n < 2 && s.kind === "file") return "single file";
   const sel: SelectionDto = s.selection;
-  if (!sel.unchecked) return "whole folder";
+  if (!sel.unchecked) return n > 1 ? `${n} items, everything in them` : "whole folder";
   if (sel.topTotal != null && sel.topSelected != null)
     return `${sel.topSelected} of ${sel.topTotal} item${sel.topTotal === 1 ? "" : "s"}${sel.nested ? " (some partly)" : ""}`;
   return `${sel.unchecked} item${sel.unchecked === 1 ? "" : "s"} left out`;

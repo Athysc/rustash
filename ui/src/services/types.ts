@@ -35,6 +35,8 @@ export interface Settings {
   mtimeToleranceS: number;
   concurrency: number;
   symlinks: "skip" | "copy-link" | "follow";
+  /** false: the deletion limit is off (runs never ask). */
+  deletionLimit: boolean;
   maxDeletePercent: number;
   maxDeleteCount: number;
   trashRetentionDays: number;
@@ -134,7 +136,10 @@ export interface SourceStats {
 export interface SourceView {
   id: string;
   name: string;
+  /** The first (or only) item. */
   path: string;
+  /** Every item: one folder or file, or several of either. */
+  paths: string[];
   kind: SourceMode;
   includeInRunAll: boolean;
   exclude: ExcludeDto;
@@ -168,6 +173,8 @@ export interface SourceInput {
   id: string;
   name: string;
   path: string;
+  /** Several folders and/or files (more than one: `path` and `kind` are ignored). */
+  paths: string[];
   kind: SourceMode;
   includeInRunAll: boolean;
   exclude: ExcludeDto;

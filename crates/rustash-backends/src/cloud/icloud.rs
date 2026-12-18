@@ -32,7 +32,7 @@ use rustash_core::config::Target;
 use rustash_core::model::TargetKind;
 use rustash_core::names;
 use rustash_core::state::AccountRow;
-use rustash_rclone::rc::run_job;
+use rustash_rclone::rc::{SLOW_POLL_MAX, run_job, run_job_with, run_quick_job};
 use rustash_rclone::signin::{self, Pending, Progress, SignInError, Step};
 use rustash_rclone::{PrivateDir, Problem, Rc, RcEndpoint, RcError, Rcd, RcdSource, SidecarOptions, TrustStatus};
 use serde_json::{Value, json};
@@ -45,6 +45,9 @@ use std::time::SystemTime;
 pub const PROVIDER: &str = "icloud";
 /// Parallel transfers against iCloud (it tolerates less than Graph/Drive).
 pub const ICLOUD_CONCURRENCY: u32 = 3;
+/// Uploads smaller than this are polled every [`SMALL_UPLOAD_POLL`] at most.
+const SMALL_UPLOAD: u64 = 16 * 1024 * 1024;
+const SMALL_UPLOAD_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// Debug builds: use this rc server (a test fake) instead of the sidecar.
 pub const TEST_RC_ENV: &str = "RUSTASH_TEST_ICLOUD_RC";
 
@@ -367,7 +370,7 @@ impl ICloudBackend {
             return Err(BackendError::Cancelled);
         }
         let rcd = self.cloud.icloud_rcd()?;
-        run_job(&*rcd, method, params, &mut |_| {}, &|| cancel.is_cancelled()).map_err(|e| self.map_err(e))
+        run_quick_job(&*rcd, method, params, &|| cancel.is_cancelled()).map_err(|e| self.map_err(e))
     }
 
     fn map_err(&self, e: RcError) -> BackendError {
@@ -592,14 +595,19 @@ impl Backend for ICloudBackend {
             return Err(BackendError::Other(format!("not a file path: {}", src.display())));
         };
         let rcd = self.cloud.icloud_rcd()?;
-        // rclone copies the source's mtime (1 s precision on iCloud).
-        run_job(
+        // Small files finish in about a second: poll them often so the next
+        // upload starts sooner. Big ones report progress at the usual pace.
+        let small = std::fs::metadata(src).is_ok_and(|m| m.len() < SMALL_UPLOAD);
+        // rclone copies the source's mtime (1 s precision on iCloud). The
+        // upload creates missing parent folders itself.
+        run_job_with(
             &*rcd,
             "operations/copyfile",
             json!({ "srcFs": dir.to_string_lossy(), "srcRemote": name.to_string_lossy(),
                     "dstFs": self.fs(), "dstRemote": self.full(rel) }),
-            progress,
+            Some(progress),
             &|| cancel.is_cancelled(),
+            if small { SMALL_UPLOAD_POLL } else { SLOW_POLL_MAX },
         )
         .map(|_| ())
         .map_err(|e| self.map_err(e))

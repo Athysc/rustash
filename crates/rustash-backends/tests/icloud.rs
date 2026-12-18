@@ -247,8 +247,9 @@ fn mirror_cycle(fx: &mut Fx) {
     assert_eq!(r.exit_code, 0, "{:#?}", r.targets);
     let t = &r.targets[0];
     assert_eq!((t.status, t.copied), (JobStatus::Ok, 5), "{t:#?}");
-    // Every slow step is announced (the GUI's status bar shows them), and
-    // each folder created on iCloud is reported before any file is copied.
+    // Every slow step is announced (the GUI's status bar shows them). The
+    // folders all hold files, so the uploads create them: no separate
+    // folder step, no explicit folder creation.
     let phases: Vec<(JobPhase, Option<u64>)> = fx
         .events
         .iter()
@@ -263,7 +264,6 @@ fn mirror_cycle(fx: &mut Fx) {
             (JobPhase::Connecting, None),
             (JobPhase::Listing, None),
             (JobPhase::Preparing, None),
-            (JobPhase::Folders, Some(3)),
         ]
     );
     let mkdirs = fx
@@ -271,18 +271,8 @@ fn mirror_cycle(fx: &mut Fx) {
         .iter()
         .filter(|e| matches!(e, Event::FileDone { action: "mkdir", .. }))
         .count();
-    assert_eq!(mkdirs, 3);
-    let started = fx
-        .events
-        .iter()
-        .position(|e| matches!(e, Event::JobStarted { .. }))
-        .unwrap();
-    let last_mkdir = fx
-        .events
-        .iter()
-        .rposition(|e| matches!(e, Event::FileDone { action: "mkdir", .. }))
-        .unwrap();
-    assert!(last_mkdir < started);
+    assert_eq!(mkdirs, 0);
+    assert_eq!(fs::read(fx.job_root().join("gone/deep/d.txt")).unwrap(), b"delta");
     let jr = fx.job_root();
     assert_eq!(fs::read(jr.join("sub/b.txt")).unwrap(), b"bravo");
     assert!(jr.join(".rustash-job").exists(), "marker written through the sidecar");
@@ -356,7 +346,9 @@ fn signed_in_through_fake_then_mirror() {
 
 /// Cancel while iCloud is creating folders (each "takes" 30 s here): the
 /// in-flight rclone jobs are stopped (`job/stop`), the run ends within
-/// seconds as cancelled, and nothing was uploaded.
+/// seconds as cancelled. Folders that hold files are made by the uploads;
+/// empty ones are created separately, after the files, and that is the step
+/// cancelled here.
 #[test]
 fn cancel_during_folder_creation_stops_the_rclone_jobs() {
     let Some(bin) = sidecar() else { return };
@@ -365,8 +357,9 @@ fn cancel_during_folder_creation_stops_the_rclone_jobs() {
     fx.write("top.txt", b"top");
     assert_eq!(fx.run().exit_code, 0);
     for d in ["a", "b", "c", "d", "e"] {
-        fx.write(&format!("{d}/f.txt"), d.as_bytes());
+        fs::create_dir_all(fx.src.join(d)).unwrap();
     }
+    fx.write("new.txt", b"new");
     fx.fake().set(|f| f.slow_mkdir_ms = 30_000);
     let cancel = Cancel::new();
     let ui = Record(Mutex::default(), Some(cancel.clone()));
@@ -380,21 +373,17 @@ fn cancel_during_folder_creation_stops_the_rclone_jobs() {
     assert_eq!(r.targets[0].failed, 0, "a stopped folder job is not a failure");
     let st = fx.fake().stats();
     assert!(st.slow_jobs >= 1 && st.jobs_stopped >= 1, "{st:?}");
-    // No folder or file of this run reached iCloud; the first run's file is intact.
+    // The file went first; none of the empty folders reached iCloud.
+    assert_eq!(fs::read(fx.job_root().join("new.txt")).unwrap(), b"new");
     for d in ["a", "b", "c", "d", "e"] {
         assert!(!fx.job_root().join(d).exists(), "{d}");
     }
     assert_eq!(fs::read(fx.job_root().join("top.txt")).unwrap(), b"top");
-    assert!(
-        !fx.events
-            .iter()
-            .any(|e| matches!(e, Event::FileDone { action: "copy", .. }))
-    );
     // The next run (folders fast again) completes.
     fx.fake().set(|f| f.slow_mkdir_ms = 0);
     let r = fx.run();
     assert_eq!(r.exit_code, 0, "{:#?}", r.targets);
-    assert_eq!(fs::read(fx.job_root().join("e/f.txt")).unwrap(), b"e");
+    assert!(fx.job_root().join("e").is_dir());
 }
 
 #[test]

@@ -11,13 +11,14 @@ function setup(kind: "folder" | "file"): Draft {
   S.snap = {
     providers: { icloud: false, gdrive: false, onedrive: false },
     sources: [],
-    settings: { deletionMode: "trash", trashRetentionDays: 30, maxDeleteCount: 1000, maxDeletePercent: 25, sourceTreeDepth: 2 },
+    settings: { deletionMode: "trash", deletionLimit: true, trashRetentionDays: 30, maxDeleteCount: 1000, maxDeletePercent: 25, sourceTreeDepth: 2 },
     defaultsExclude: { folders: [], files: [], extensions: [], patterns: [], maxFileSize: null, excludeHidden: null, excludeJunk: null, respectGitignore: null, caseInsensitive: null },
   } as unknown as Snapshot;
   const d: Draft = {
     id: "",
     name: "Docs",
     path: kind === "file" ? "/home/me/Docs/report.pdf" : "/home/me/Docs",
+    more: [],
     kind,
     include: true,
     locals: [{ id: "", kind: "local", path: "/mnt/b/Docs" }],
@@ -25,6 +26,7 @@ function setup(kind: "folder" | "file"): Draft {
     clouds: { icloud: { on: false, id: "", path: "" }, gdrive: { on: false, id: "", path: "" }, onedrive: { on: false, id: "", path: "" } },
     ex: { ...newSourceDraft(), presets: [] },
     pathInfo: { exists: true, isDir: kind === "folder", absolute: true, hasMarker: false, markerShared: false, markerSource: null, entries: 3 },
+    moreInfo: {},
     localInfo: {},
     newLocal: null,
     saving: false,
@@ -145,5 +147,130 @@ describe("Destination folders shared by file sources", () => {
     (S.snap!.sources as unknown[]) = [other("src_g", "Music", "folder", "/mnt/b/Docs")];
     expect(validate(d).errors).toEqual([]);
     expect(validate(d).warnings.join(" ")).toContain("also the destination of “Music”");
+  });
+});
+
+describe("Several items in one source", () => {
+  it("lists the items, validates names and overlap, and shows the tree", () => {
+    const d = setup("folder");
+    d.path = "/home/me/Docs";
+    d.more = ["/data/Photos", "/home/me/notes.txt"];
+    d.moreInfo = {
+      "/data/Photos": { exists: true, isDir: true, absolute: true, hasMarker: false, markerShared: false, markerSource: null, entries: 2 },
+      "/home/me/notes.txt": { exists: false, isDir: false, absolute: true, hasMarker: false, markerShared: false, markerSource: null, entries: 0 },
+    };
+    ui.tree.children.set("", [e("Docs", true, { expandable: true }), e("Photos", true), e("notes.txt", false)]);
+    const html = viewEditor();
+    expect(html).toContain('id="item-list"');
+    expect((html.match(/data-action="rm-item"/g) ?? []).length).toBe(3);
+    expect(html).toContain("Each item is backed up under its own name");
+    expect(html).toContain('role="tree"');
+    expect(html).not.toContain('id="f-path"');
+    const v = validate(d);
+    expect(v.errors).toEqual([]);
+    expect(v.warnings.some((w) => w.includes("/home/me/notes.txt does not exist"))).toBe(true);
+
+    d.more = ["/data/Docs"];
+    expect(validate(d).errors.some((x) => x.includes("Two items are named “Docs”"))).toBe(true);
+    d.more = ["/home/me/Docs/sub"];
+    expect(validate(d).errors.some((x) => x.includes("is inside"))).toBe(true);
+    d.more = ["/data/Photos"];
+    d.locals = [{ id: "", kind: "local", path: "/data/Photos/backup" }];
+    expect(validate(d).errors.some((x) => x.includes("inside the source items"))).toBe(true);
+  });
+
+  it("offers to add more items to a one-folder source", () => {
+    setup("folder");
+    const html = viewEditor();
+    expect(html).toContain('id="add-item-folder"');
+    expect(html).toContain('id="add-item-file"');
+    expect(html).toContain('id="f-path"');
+  });
+});
+
+describe("Collapsible sidebar", () => {
+  it("renders a toggle, and icon-only items with labels when collapsed", async () => {
+    const { renderSidebar } = await import("../views/dashboard");
+    setup("folder");
+    ui.sidebarCollapsed = false;
+    let html = renderSidebar();
+    expect(html).toMatch(/id="side-toggle"[^>]*aria-expanded="true"/);
+    expect(html).toContain('aria-label="Collapse sidebar"');
+    expect(html).not.toContain('data-tip="Dashboard"');
+    ui.sidebarCollapsed = true;
+    html = renderSidebar();
+    expect(html).toMatch(/id="side-toggle"[^>]*aria-expanded="false"/);
+    expect(html).toContain('aria-label="Expand sidebar"');
+    expect(html).toContain('aria-label="Dashboard" data-tip="Dashboard"');
+    ui.sidebarCollapsed = false;
+  });
+});
+
+describe("Manual order in the editor", () => {
+  it("shows reorder handles for several items and several local destinations only", () => {
+    const d = setup("folder");
+    let html = viewEditor();
+    expect(html).not.toContain('data-grip-list="items"');
+    d.more = ["/data/Photos", "/home/me/notes.txt"];
+    html = viewEditor();
+    expect((html.match(/data-grip-list="items"/g) ?? []).length).toBe(3);
+    expect(html).toMatch(/id="grip-items-1"[^>]*aria-keyshortcuts="ArrowUp ArrowDown Home End"/);
+    ui.etab = "dests";
+    expect(viewEditor()).not.toContain('data-grip-list="locals"');
+    d.locals.push({ id: "", kind: "local", path: "/mnt/c/Docs" });
+    html = viewEditor();
+    expect((html.match(/data-grip-list="locals"/g) ?? []).length).toBe(2);
+    ui.etab = "general";
+  });
+});
+
+describe("Run controls", () => {
+  it("has a Dry run checkbox and a coloured button per enabled kind of destination", async () => {
+    const { runAllButtons } = await import("../views/dashboard");
+    const src = (id: string, kinds: string[]) => ({
+      id,
+      name: id,
+      path: `/x/${id}`,
+      paths: [`/x/${id}`],
+      kind: "folder",
+      includeInRunAll: true,
+      targets: kinds.map((k) => ({ id: `${id}-${k}`, kind: k, path: k === "local" ? `/b/${id}` : id })),
+      selection: { unchecked: 0, nested: false, topTotal: null, topSelected: null },
+    });
+    setup("folder");
+    S.snap = { ...S.snap!, providers: { icloud: true, gdrive: true, onedrive: false }, sources: [src("A", ["local", "icloud"]), src("B", ["local"]), src("C", ["gdrive", "onedrive"])] } as unknown as Snapshot;
+    ui.dryRun = false;
+    let html = runAllButtons();
+    expect(html).toMatch(/id="dry-toggle"(?![^>]*checked)/);
+    expect(html).not.toContain("<select");
+    // Local, iCloud and Google Drive are on; OneDrive is switched off in Settings.
+    expect((html.match(/data-to="/g) ?? []).length).toBe(3);
+    expect(html).not.toContain('data-to="onedrive"');
+    expect(html).toMatch(/data-to="local"[^>]*>[^<]*<svg[\s\S]*?Local \(2\)/);
+    expect(html).toContain("iCloud (1)");
+    expect(html).toContain("Google Drive (1)");
+    expect(html).toContain("Run all (3)");
+    ui.dryRun = true;
+    html = runAllButtons();
+    expect(html).toMatch(/id="dry-toggle"[^>]*checked/);
+    expect(html).toContain("Dry run all (3)");
+    expect(html).toContain('aria-label="Dry run all to iCloud Drive only (1 source)"');
+    // A kind no "Run all" source uses is shown, but disabled.
+    S.snap = { ...S.snap!, sources: [src("B", ["local"])] } as unknown as Snapshot;
+    html = runAllButtons();
+    expect(html).toMatch(/data-to="icloud" disabled/);
+    ui.dryRun = false;
+  });
+});
+
+describe("Deletion limit off", () => {
+  it("drops the 'asks you once first' notes", () => {
+    const d = setup("folder");
+    d.ex.uncheckedFiles = ["Archive/old.txt"];
+    S.snap!.settings.deletionLimit = false;
+    const html = viewEditor();
+    expect(html).toContain('id="sel-remove-note"');
+    expect(html).not.toContain("asks you once first");
+    S.snap!.settings.deletionLimit = true;
   });
 });

@@ -161,7 +161,8 @@ pub fn snapshot(ctx: &Ctx) -> Snapshot {
         .map(|s| SourceView {
             id: s.id.clone(),
             name: s.name.clone(),
-            path: s.path.display().to_string(),
+            path: s.items()[0].display().to_string(),
+            paths: s.items().iter().map(|p| p.display().to_string()).collect(),
             kind: s.kind,
             include_in_run_all: s.include_in_run_all,
             exclude: ExcludeDto::from(&s.exclude),
@@ -228,6 +229,7 @@ const SETTING_KEYS: &[(&str, &str)] = &[
     ("concurrency", "settings.concurrency"),
     ("symlinks", "settings.symlinks"),
     ("mtimeToleranceS", "settings.mtime_tolerance_s"),
+    ("deletionLimit", "settings.safety.deletion_limit"),
     ("maxDeleteCount", "settings.safety.max_delete_count"),
     ("maxDeletePercent", "settings.safety.max_delete_percent"),
     ("trashRetentionDays", "settings.safety.trash_retention_days"),
@@ -305,13 +307,16 @@ pub fn save_source(ctx: &Ctx, input: &SourceInput) -> GResult<String> {
         return Err(GuiError("Select at least one destination".into()));
     }
     let src = input.to_source(existing)?;
+    if src.items().iter().any(|p| p.as_os_str().is_empty()) {
+        return Err(GuiError("Choose a folder or file to back up".into()));
+    }
     if src.is_file() && src.path.is_dir() {
         return Err(GuiError(format!(
             "{} is a folder; choose it with Folder… instead",
             src.path.display()
         )));
     }
-    if !src.is_file() && src.path.is_file() {
+    if !src.is_file() && !src.is_multi() && src.path.is_file() {
         return Err(GuiError(format!(
             "{} is a file; choose it with File… instead",
             src.path.display()
@@ -391,7 +396,8 @@ pub fn preview_draft(ctx: &Ctx, input: &SourceInput, cancel: &Cancel) -> GResult
     } else {
         empty_config()
     };
-    if input.path.trim().is_empty() || !Path::new(input.path.trim()).is_absolute() {
+    let items = input.items();
+    if items.is_empty() || items.iter().any(|p| !Path::new(p).is_absolute()) {
         return Err(GuiError("Choose a source folder or file first".into()));
     }
     let mut src = input.to_source(None)?;
@@ -430,8 +436,55 @@ pub const TREE_LIST_CAP: usize = 5000;
 /// scanner leaves them out.
 pub fn list_entries(root: &str, rel: &str, depth: i64) -> GResult<Vec<TreeEntryDto>> {
     let depth = usize::from(config::clamp_tree_depth(depth));
-    let mut dir = PathBuf::from(root);
-    let mut level = 0;
+    let (dir, level) = descend(PathBuf::from(root), 0, rel)?;
+    list_dir(&dir, level, depth)
+}
+
+/// [`list_entries`] over a source's items. With one folder this is that
+/// folder's tree. With several items the top level lists the items (each
+/// named as at the destinations) and `rel` starts with an item's name.
+pub fn list_source_entries(roots: &[String], rel: &str, depth: i64) -> GResult<Vec<TreeEntryDto>> {
+    let [first, rest @ ..] = roots else {
+        return Err(GuiError("Choose a source folder first".into()));
+    };
+    if rest.is_empty() {
+        return list_entries(first, rel, depth);
+    }
+    let depth = usize::from(config::clamp_tree_depth(depth));
+    let rel = rel.trim_matches('/');
+    if rel.is_empty() {
+        let out: Vec<TreeEntryDto> = roots
+            .iter()
+            .filter_map(|r| {
+                let p = Path::new(r);
+                let meta = std::fs::metadata(p).ok()?;
+                let name = config::Source::item_name(p);
+                let is_dir = meta.is_dir();
+                let non_empty = is_dir && std::fs::read_dir(p).is_ok_and(|mut rd| rd.next().is_some());
+                Some(TreeEntryDto {
+                    hidden: exclude::is_hidden(&name, &meta),
+                    name,
+                    is_dir,
+                    size: if is_dir { 0 } else { meta.len() },
+                    expandable: non_empty && 1 < depth,
+                    depth_limited: non_empty && 1 >= depth,
+                })
+            })
+            .collect();
+        // In the source's own order (the user arranges the items).
+        return Ok(out);
+    }
+    let (head, tail) = rel.split_once('/').unwrap_or((rel, ""));
+    let item = roots
+        .iter()
+        .find(|r| config::Source::item_name(Path::new(r)) == head)
+        .ok_or_else(|| GuiError("invalid folder".into()))?;
+    let (dir, level) = descend(PathBuf::from(item), 1, tail)?;
+    list_dir(&dir, level, depth)
+}
+
+/// `dir` joined with the `/`-separated `rel`, and the level reached.
+fn descend(mut dir: PathBuf, mut level: usize, rel: &str) -> GResult<(PathBuf, usize)> {
     for part in rel.split('/').filter(|p| !p.is_empty()) {
         if part == ".." || part == "." {
             return Err(GuiError("invalid folder".into()));
@@ -439,6 +492,12 @@ pub fn list_entries(root: &str, rel: &str, depth: i64) -> GResult<Vec<TreeEntryD
         dir.push(part);
         level += 1;
     }
+    Ok((dir, level))
+}
+
+/// The tree items directly inside `dir`, which is `level` levels below the
+/// source's tree root.
+fn list_dir(dir: &Path, level: usize, depth: usize) -> GResult<Vec<TreeEntryDto>> {
     if level >= depth {
         return Err(GuiError(format!(
             "this folder is deeper than the tree depth ({depth}); raise it in Settings"
@@ -446,7 +505,7 @@ pub fn list_entries(root: &str, rel: &str, depth: i64) -> GResult<Vec<TreeEntryD
     }
     let child_level = level + 1;
     let mut out = Vec::new();
-    for e in std::fs::read_dir(&dir)?.flatten().take(TREE_LIST_CAP) {
+    for e in std::fs::read_dir(dir)?.flatten().take(TREE_LIST_CAP) {
         let name = e.file_name().to_string_lossy().into_owned();
         if level == 0 && (name == rustash_core::backend::INTERNAL_DIR || name == rustash_core::backend::MARKER_FILE) {
             continue;
@@ -465,13 +524,18 @@ pub fn list_entries(root: &str, rel: &str, depth: i64) -> GResult<Vec<TreeEntryD
             depth_limited: non_empty && child_level >= depth,
         });
     }
+    sort_entries(&mut out);
+    Ok(out)
+}
+
+/// Folders first, then by name (case-insensitively).
+fn sort_entries(out: &mut [TreeEntryDto]) {
     out.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.name.cmp(&b.name))
     });
-    Ok(out)
 }
 
 /// The items unchecked in a folder source's tree, as relative paths:
@@ -520,7 +584,12 @@ pub fn selection_summary(s: &config::Source) -> SelectionDto {
         nested: unchecked.iter().any(|u| u.contains('/')),
         ..Default::default()
     };
-    if let Ok(rd) = std::fs::read_dir(&s.path) {
+    if s.is_multi() {
+        let names: Vec<String> = s.paths.iter().map(|p| config::Source::item_name(p)).collect();
+        let off = names.iter().filter(|n| top.contains(&fold(n))).count();
+        out.top_total = Some(names.len() as u32);
+        out.top_selected = Some((names.len() - off) as u32);
+    } else if let Ok(rd) = std::fs::read_dir(s.scan_root()) {
         let names: Vec<String> = rd
             .flatten()
             .take(TREE_LIST_CAP)
@@ -589,7 +658,7 @@ pub fn inspect_import(ctx: &Ctx, file: &Path) -> GResult<ImportSummary> {
             .iter()
             .map(|s| ImportSource {
                 name: s.name.clone(),
-                path: s.path.display().to_string(),
+                path: s.location(),
                 path_exists: s.present(),
                 targets: s
                     .targets
@@ -671,6 +740,7 @@ pub mod tests {
             id: String::new(),
             name: name.into(),
             path: src.display().to_string(),
+            paths: Vec::new(),
             kind: Default::default(),
             include_in_run_all: true,
             exclude: ExcludeDto::default(),
@@ -836,6 +906,7 @@ pub mod tests {
             id: v.id.clone(),
             name: "Renamed".into(),
             path: v.path.clone(),
+            paths: Vec::new(),
             kind: v.kind,
             include_in_run_all: true,
             exclude: v.exclude.clone(),
@@ -1147,5 +1218,26 @@ pub mod tests {
         std::fs::write(&bad, "version = 9\n").unwrap();
         assert!(inspect_import(&c2, &bad).is_err());
         assert!(install_import(&c2, &bad).is_err());
+    }
+
+    #[test]
+    fn multi_item_tree_keeps_the_items_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (z, a, f) = (
+            dir.path().join("Zeta"),
+            dir.path().join("Alpha"),
+            dir.path().join("b.txt"),
+        );
+        std::fs::create_dir_all(z.join("in")).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(&f, "b").unwrap();
+        let roots: Vec<String> = [&z, &f, &a].iter().map(|p| p.display().to_string()).collect();
+        let top = list_source_entries(&roots, "", 2).unwrap();
+        let names: Vec<&str> = top.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Zeta", "b.txt", "Alpha"]);
+        assert!(top[0].expandable && !top[2].expandable);
+        let inside = list_source_entries(&roots, "Zeta", 2).unwrap();
+        assert_eq!(inside[0].name, "in");
+        assert!(list_source_entries(&roots, "Nope", 2).is_err());
     }
 }

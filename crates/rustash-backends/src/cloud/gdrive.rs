@@ -31,7 +31,7 @@ use rustash_core::model::TargetKind;
 use rustash_core::names::{self, NameRules};
 use rustash_core::state::{StateDb, UploadSession};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +39,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const FIELDS: &str = "id,name,mimeType,size,modifiedTime,md5Checksum,parents";
+/// Folders listed at once at the start of a job.
+const LIST_WORKERS: usize = 6;
 /// Drive resumable sessions live about a week.
 const SESSION_TTL_S: i64 = 6 * 24 * 3600;
 
@@ -61,6 +63,11 @@ pub struct GDriveBackend {
     /// Serialises folder creation: Drive allows duplicate names, so two
     /// workers creating the same folder would otherwise make two.
     mkdir: Mutex<()>,
+    /// After a complete listing of the job root ([`Backend::list`]): the
+    /// paths it could not vouch for (names shared by several items, folders
+    /// not descended into). Any other path missing from `ids` does not
+    /// exist, so no lookup request is needed before creating it.
+    listed: Mutex<Option<HashSet<String>>>,
     /// The run's Cancel ([`Backend::set_cancel`]): throttling waits and
     /// retries of every call stop on it.
     run_cancel: OnceLock<Cancel>,
@@ -92,6 +99,34 @@ fn boundary() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("rustash-{:x}-{:x}", t, N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// `f` over `items` on up to `workers` threads; results in `items`' order.
+fn par_map<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.len() <= 1 || workers <= 1 {
+        return items.iter().map(&f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers.min(items.len()) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(item) = items.get(i) else { break };
+                    *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(f(item));
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| {
+            m.into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+                .expect("every item ran")
+        })
+        .collect()
 }
 
 fn multipart_body(meta: &Value, data: &[u8], boundary: &str) -> Vec<u8> {
@@ -128,7 +163,7 @@ impl GDriveBackend {
             state: Mutex::new(None),
             ids: Mutex::new(HashMap::new()),
             mkdir: Mutex::new(()),
-
+            listed: Mutex::new(None),
             run_cancel: OnceLock::new(),
         }
     }
@@ -181,6 +216,7 @@ impl GDriveBackend {
     /// After a 404 on a cached id: drop every cached id (they are re-read).
     fn invalidate_all(&self) {
         self.ids.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.with_state(|s| s.forget_remote_dirs(&self.target_id, ""));
     }
 
@@ -320,6 +356,9 @@ impl GDriveBackend {
         if let Some(n) = self.cached(rel) {
             return Ok(Some(n));
         }
+        if self.known_absent(rel) {
+            return Ok(None);
+        }
         let Some(parent) = self.resolve(names::parent(rel), cancel)? else {
             return Ok(None);
         };
@@ -335,6 +374,16 @@ impl GDriveBackend {
         };
         self.remember(rel, n.clone());
         Ok(Some(n))
+    }
+
+    /// `rel` is not in Drive: the job root was listed completely this run
+    /// and `rel` was not in it (nor created since, or it would be cached).
+    fn known_absent(&self, rel: &str) -> bool {
+        self.listed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|unsure| !unsure.iter().any(|u| names::is_within(rel, u)))
     }
 
     fn get_meta(&self, id: &str, cancel: &Cancel) -> BResult<Option<Value>> {
@@ -550,7 +599,8 @@ impl GDriveBackend {
         let (url, mut offset) = session.expect("set above");
         let chunk = self.cloud.opts.tuning.g_chunk.max(256 * 1024) / (256 * 1024) * (256 * 1024);
         let mut f = std::fs::File::open(src).map_err(io)?;
-        let mut buf = vec![0u8; chunk];
+        // No bigger than the file: a 6 MB upload needs no 32 MiB buffer.
+        let mut buf = vec![0u8; chunk.min(usize::try_from(size).unwrap_or(chunk))];
         let mut failures = 0u32;
         progress(offset);
         loop {
@@ -668,6 +718,7 @@ impl Backend for GDriveBackend {
             max_file_size: Some(5 * 1024 * 1024 * 1024 * 1024),
             name_rules: NameRules::Posix,
             slow_metadata: false,
+            put_creates_parents: false,
             symlinks: false,
             unix_permissions: false,
             max_concurrency: Some(4),
@@ -746,6 +797,7 @@ impl Backend for GDriveBackend {
 
     fn list(&self, cancel: &Cancel) -> BResult<Listing> {
         let mut out = Listing::default();
+        *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let Some(root) = self.root_id(false, cancel)? else {
             return Ok(out);
         };
@@ -760,53 +812,67 @@ impl Backend for GDriveBackend {
                 },
             );
         }
-        let mut queue = VecDeque::from([(root, String::new())]);
-        while let Some((id, rel)) = queue.pop_front() {
-            let kids = self.list_children(&id, "", cancel)?;
-            let mut counts: HashMap<&str, usize> = HashMap::new();
-            for v in &kids {
-                if let Some(n) = v["name"].as_str() {
-                    *counts.entry(n).or_default() += 1;
-                }
-            }
-            for v in &kids {
-                let (Some(name), Some(kid)) = (v["name"].as_str(), v["id"].as_str()) else {
-                    continue;
-                };
-                let r = names::join(&rel, name);
-                let internal = rel.is_empty() && (name == MARKER_FILE || name == INTERNAL_DIR);
-                if counts[name] > 1 {
-                    if !internal {
-                        out.errors.push((
-                            r,
-                            format!("{} items share this name in Google Drive; left alone", counts[name]),
-                        ));
+        // Paths this listing cannot vouch for (see `listed`).
+        let mut unsure: HashSet<String> = HashSet::new();
+        // Level by level, the folders of a level listed in parallel (one
+        // request per folder; a deep tree used to take one round trip per
+        // folder, in a row, on every run).
+        let mut level = vec![(root, String::new())];
+        while !level.is_empty() {
+            let listed = par_map(&level, LIST_WORKERS, |(id, _)| self.list_children(id, "", cancel));
+            let mut next = Vec::new();
+            for ((_, rel), kids) in level.iter().zip(listed) {
+                let kids = kids?;
+                let mut counts: HashMap<&str, usize> = HashMap::new();
+                for v in &kids {
+                    if let Some(n) = v["name"].as_str() {
+                        *counts.entry(n).or_default() += 1;
                     }
-                    continue;
                 }
-                let folder = is_folder(v);
-                let mime = v["mimeType"].as_str().unwrap_or("");
-                self.remember(
-                    &r,
-                    Node {
-                        id: kid.to_owned(),
-                        folder,
-                    },
-                );
-                if internal {
-                    continue;
-                }
-                if !folder && mime.starts_with("application/vnd.google-apps.") {
-                    out.errors
-                        .push((r, "a Google Docs file; Rustash leaves it alone".into()));
-                    continue;
-                }
-                out.entries.push(Self::entry(r.clone(), v));
-                if folder {
-                    queue.push_back((kid.to_owned(), r));
+                for v in &kids {
+                    let (Some(name), Some(kid)) = (v["name"].as_str(), v["id"].as_str()) else {
+                        continue;
+                    };
+                    let r = names::join(rel, name);
+                    let internal = rel.is_empty() && (name == MARKER_FILE || name == INTERNAL_DIR);
+                    if counts[name] > 1 {
+                        if !internal {
+                            out.errors.push((
+                                r.clone(),
+                                format!("{} items share this name in Google Drive; left alone", counts[name]),
+                            ));
+                        }
+                        unsure.insert(r);
+                        continue;
+                    }
+                    let folder = is_folder(v);
+                    let mime = v["mimeType"].as_str().unwrap_or("");
+                    self.remember(
+                        &r,
+                        Node {
+                            id: kid.to_owned(),
+                            folder,
+                        },
+                    );
+                    if internal {
+                        // Rustash's own folder is not listed further.
+                        unsure.insert(r);
+                        continue;
+                    }
+                    if !folder && mime.starts_with("application/vnd.google-apps.") {
+                        out.errors
+                            .push((r, "a Google Docs file; Rustash leaves it alone".into()));
+                        continue;
+                    }
+                    out.entries.push(Self::entry(r.clone(), v));
+                    if folder {
+                        next.push((kid.to_owned(), r));
+                    }
                 }
             }
+            level = next;
         }
+        *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = Some(unsure);
         out.entries.sort_by(|a, b| a.rel.cmp(&b.rel));
         Ok(out)
     }

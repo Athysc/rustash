@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ExcludeDto } from "../../services/types";
-import { autoExcluded, emptyDraft, exclCount, fromDto, isKept, newSourceDraft, normExt, normRel, ruleText, toDeselected, toDto } from "../exclusions";
+import { autoExcluded, emptyDraft, exclCount, fromDto, isKept, newSourceDraft, normExt, normRel, rebase, ruleText, toDeselected, toDto } from "../exclusions";
 import { setChecked, type Children } from "../selection";
 
 const dto = (over: Partial<ExcludeDto> = {}): ExcludeDto => ({
@@ -181,5 +181,19 @@ describe("exclusion helpers", () => {
     expect(autoExcluded(d, ".git", true, false)).toBe("hidden");
     d.exts = [];
     expect(exclCount(d)).toBe(5 + 1 + 1);
+  });
+});
+
+describe("rebase", () => {
+  it("moves tree unchecks and path rules, and drops what maps to null", () => {
+    const d = { ...newSourceDraft(), unchecked: ["A", "B/c"], uncheckedFiles: ["x.txt"], kept: ["A"], rules: [{ kind: "path" as const, v: "B/c" }, { kind: "glob" as const, v: "*.log" }] };
+    rebase(d, (r) => `Docs/${r}`);
+    expect(d.unchecked).toEqual(["Docs/A", "Docs/B/c"]);
+    expect(d.uncheckedFiles).toEqual(["Docs/x.txt"]);
+    expect(d.kept).toEqual(["Docs/A"]);
+    expect(d.rules).toEqual([{ kind: "path", v: "Docs/B/c" }, { kind: "glob", v: "*.log" }]);
+    rebase(d, (r) => (r.startsWith("Docs/B") ? null : r.slice(5)));
+    expect(d.unchecked).toEqual(["A"]);
+    expect(d.rules).toEqual([{ kind: "glob", v: "*.log" }]);
   });
 });

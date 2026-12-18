@@ -63,7 +63,7 @@ export const api = {
   saveSource: (input: SourceInput): Promise<string> => invoke("save_source", { input }),
   deleteSource: (id: string): Promise<void> => invoke("delete_source", { id }),
   previewDraft: (input: SourceInput): Promise<PreviewReport> => invoke("preview_draft", { input }),
-  listEntries: (root: string, rel: string, depth: number): Promise<TreeEntry[]> => invoke("list_entries", { root, rel, depth }),
+  listEntries: (roots: string[], rel: string, depth: number): Promise<TreeEntry[]> => invoke("list_entries", { roots, rel, depth }),
   pathInfo: (path: string): Promise<PathInfo> => invoke("path_info", { path }),
   pickFolder: (title: string, start?: string): Promise<string | null> => invoke("pick_folder", { title, start: start || null }),
   pickFile: (title: string, start?: string): Promise<string | null> => invoke("pick_file", { title, start: start || null }),
@@ -76,10 +76,11 @@ export const api = {
   revealPath: (path: string): Promise<void> => invoke("reveal_path", { path }),
   history: (limit: number, sourceId?: string): Promise<RunRow[]> => invoke("history", { limit, sourceId: sourceId ?? null }),
   runEvents: (runId: number): Promise<EventRow[]> => invoke("run_events", { runId }),
-  startRun: (selection: RunSelection, dryRun: boolean, onEvent: (e: GuiEvent) => void): Promise<void> => {
+  /** `targets`: only these destinations (kinds such as "icloud", or target ids); empty = all. */
+  startRun: (selection: RunSelection, dryRun: boolean, onEvent: (e: GuiEvent) => void, targets: string[] = []): Promise<void> => {
     const channel = new Channel<GuiEvent>();
     channel.onmessage = onEvent;
-    return invoke("start_run", { selection, dryRun, channel });
+    return invoke("start_run", { selection, dryRun, targets, channel });
   },
   answerConfirmation: (confirmed: boolean): Promise<void> => invoke("answer_confirmation", { confirmed }),
   cancelRun: (): Promise<boolean> => invoke("cancel_run"),

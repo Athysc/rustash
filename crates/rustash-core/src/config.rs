@@ -99,6 +99,9 @@ impl Default for Settings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Safety {
+    /// `false` turns the deletion limit off: runs never stop to ask, however
+    /// many files they would delete (the missing/empty-source guard stays).
+    pub deletion_limit: bool,
     /// A job is tripped when it would trash more than this percent of the target's files.
     pub max_delete_percent: u8,
     /// ... or more than this many files.
@@ -110,6 +113,7 @@ pub struct Safety {
 impl Default for Safety {
     fn default() -> Self {
         Self {
+            deletion_limit: true,
             max_delete_percent: 25,
             max_delete_count: 1000,
             trash_retention_days: 30,
@@ -321,8 +325,16 @@ pub struct Source {
     /// Stable generated id (short ULID), so renames keep history.
     pub id: String,
     pub name: String,
-    /// Absolute path of the folder (or, with `kind = "file"`, the file) to back up.
+    /// Absolute path of the folder (or, with `kind = "file"`, the file) to
+    /// back up. Empty when the source lists several folders in `paths`.
+    #[serde(default, skip_serializing_if = "path_is_empty")]
     pub path: PathBuf,
+    /// Several folders and/or files backed up as one source, used instead of
+    /// `path`. At each target every item keeps its own name: a folder becomes
+    /// a subfolder, a file a file (see [`Source::roots`]). Omitted for a
+    /// one-item source. `kind` does not apply: each item is whatever is on disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<PathBuf>,
     /// `"folder"` (the default, and what every config written before file
     /// sources existed means) or `"file"`. Omitted from the file for folders.
     #[serde(default, skip_serializing_if = "SourceMode::is_folder")]
@@ -350,31 +362,101 @@ fn default_true() -> bool {
     true
 }
 
+fn path_is_empty(p: &Path) -> bool {
+    p.as_os_str().is_empty()
+}
+
 impl Source {
     /// A single-file source.
     pub fn is_file(&self) -> bool {
         self.kind == SourceMode::File
     }
 
-    /// The folder that is scanned and copied from: the source folder itself,
-    /// or the folder holding a file source (entries are relative to it).
+    /// The configured items (folders and/or files): `paths` when it is
+    /// set, otherwise `path`.
+    pub fn items(&self) -> Vec<&Path> {
+        if self.paths.is_empty() {
+            vec![self.path.as_path()]
+        } else {
+            self.paths.iter().map(PathBuf::as_path).collect()
+        }
+    }
+
+    /// More than one item: each is mirrored under its own name at the
+    /// targets. A one-folder source mirrors the folder's contents directly.
+    pub fn is_multi(&self) -> bool {
+        !self.is_file() && self.paths.len() > 1
+    }
+
+    /// The name an item of a multi-item source gets at the targets.
+    pub fn item_name(folder: &Path) -> String {
+        folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// What is scanned, each with its place in the source's relative path
+    /// space: `("", folder)` for a one-folder source, `("", parent)` for a
+    /// file source (see [`Source::scan_root`]), and `(name, item)` for each
+    /// item of a multi-item source.
+    pub fn roots(&self) -> Vec<(String, &Path)> {
+        if self.is_multi() {
+            self.paths.iter().map(|p| (Self::item_name(p), p.as_path())).collect()
+        } else {
+            vec![(String::new(), self.scan_root())]
+        }
+    }
+
+    /// The folder that is scanned and copied from for a one-folder or file
+    /// source: the source folder itself, or the folder holding a file
+    /// source (entries are relative to it). For a multi-folder source use
+    /// [`Source::roots`] / [`Source::native_path`].
     pub fn scan_root(&self) -> &Path {
         match self.kind {
-            SourceMode::Folder => &self.path,
+            SourceMode::Folder => self.items()[0],
             SourceMode::File => self.path.parent().unwrap_or(&self.path),
         }
     }
 
-    /// The source exists here with the expected type (folder or file).
+    /// The local path of a source-relative path (`/`-separated, as in scans
+    /// and plans). For a multi-item source the first segment names the item.
+    /// `None` for a path outside every item of a multi-item source.
+    pub fn native_path(&self, rel: &str) -> Option<PathBuf> {
+        if !self.is_multi() {
+            return Some(crate::names::to_native(self.scan_root(), rel));
+        }
+        let (head, rest) = rel.split_once('/').unwrap_or((rel, ""));
+        let item = self.paths.iter().find(|p| Self::item_name(p) == head)?;
+        Some(crate::names::to_native(item, rest))
+    }
+
+    /// The source's item(s) for messages, comma-separated.
+    pub fn location(&self) -> String {
+        self.items()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The source exists here with the expected type (the folder or the
+    /// file; every item, of either type, of a multi-item source).
     pub fn present(&self) -> bool {
+        if self.is_multi() {
+            return self.paths.iter().all(|p| p.exists());
+        }
         match self.kind {
-            SourceMode::Folder => self.path.is_dir(),
+            SourceMode::Folder => self.items().iter().all(|p| p.is_dir()),
             SourceMode::File => self.path.is_file(),
         }
     }
 
-    /// "folder" or "file", for messages.
+    /// "folder", "file" or (several of either) "items", for messages.
     pub fn noun(&self) -> &'static str {
+        if self.is_multi() {
+            return "items";
+        }
         match self.kind {
             SourceMode::Folder => "folder",
             SourceMode::File => "file",
@@ -441,6 +523,12 @@ pub enum ConfigIssue {
         source: String,
         path: String,
     },
+    /// A problem with a source's `path` / `paths` (both set, `kind = "file"`
+    /// with several paths, items that share a name or overlap).
+    InvalidFolders {
+        source: String,
+        message: String,
+    },
 }
 
 impl fmt::Display for ConfigIssue {
@@ -479,6 +567,7 @@ impl fmt::Display for ConfigIssue {
             Self::NotAFilePath { source, path } => {
                 write!(f, "source {source:?}: {path:?} does not name a file (kind = \"file\")")
             }
+            Self::InvalidFolders { source, message } => write!(f, "source {source:?}: {message}"),
         }
     }
 }
@@ -578,13 +667,18 @@ impl Config {
                     what: format!("name of source {:?}", src.id),
                 });
             }
-            let source_abs = src.path.is_absolute();
-            if !source_abs {
-                issues.push(ConfigIssue::PathNotAbsolute {
-                    source: label.clone(),
-                    path: src.path.display().to_string(),
-                });
+            let items = src.items();
+            let mut source_abs = true;
+            for p in &items {
+                if !p.is_absolute() {
+                    source_abs = false;
+                    issues.push(ConfigIssue::PathNotAbsolute {
+                        source: label.clone(),
+                        path: p.display().to_string(),
+                    });
+                }
             }
+            check_folders(src, &label, &mut issues);
             if src.targets.is_empty() {
                 issues.push(ConfigIssue::NoTargets { source: label.clone() });
             }
@@ -623,12 +717,12 @@ impl Config {
                     continue;
                 }
                 if source_abs {
-                    if path_within(tpath, &src.path) {
+                    if items.iter().any(|f| path_within(tpath, f)) {
                         issues.push(ConfigIssue::TargetInsideSource {
                             source: label.clone(),
                             target: t.id.clone(),
                         });
-                    } else if path_within(&src.path, tpath) {
+                    } else if items.iter().any(|f| path_within(f, tpath)) {
                         issues.push(ConfigIssue::SourceInsideTarget {
                             source: label.clone(),
                             target: t.id.clone(),
@@ -651,6 +745,60 @@ impl Config {
     /// Sources processed by a plain `rustash run` / GUI *Run all* (D9).
     pub fn run_all_sources(&self) -> impl Iterator<Item = &Source> {
         self.sources.iter().filter(|s| s.include_in_run_all)
+    }
+}
+
+/// The `path` / `paths` rules: not both; `kind = "file"` has one path; the
+/// items of a multi-item source have distinct, non-empty names
+/// (case-insensitively: they become siblings at the targets) and do not
+/// overlap.
+fn check_folders(src: &Source, label: &str, issues: &mut Vec<ConfigIssue>) {
+    let mut bad = |message: String| {
+        issues.push(ConfigIssue::InvalidFolders {
+            source: label.to_owned(),
+            message,
+        })
+    };
+    if !path_is_empty(&src.path) && !src.paths.is_empty() {
+        bad("set either `path` or `paths`, not both".into());
+    }
+    if src.is_file() && src.paths.len() > 1 {
+        bad(
+            "`kind = \"file\"` is for one `path`; with `paths`, leave `kind` out (each item may be a file or a folder)"
+                .into(),
+        );
+    }
+    if !src.is_multi() {
+        return;
+    }
+    let mut seen: Vec<(String, &Path)> = Vec::new();
+    for (i, p) in src.paths.iter().enumerate() {
+        let name = Source::item_name(p);
+        if name.is_empty() {
+            bad(format!(
+                "{:?} has no name to use at the targets",
+                p.display().to_string()
+            ));
+            continue;
+        }
+        if let Some((_, q)) = seen.iter().find(|(n, _)| n.to_lowercase() == name.to_lowercase()) {
+            bad(format!(
+                "{:?} and {:?} have the same name; at the targets each item keeps its own name. \
+                 Back them up in separate sources",
+                q.display().to_string(),
+                p.display().to_string()
+            ));
+        }
+        for q in &src.paths[..i] {
+            if path_within(p, q) || path_within(q, p) {
+                bad(format!(
+                    "{:?} and {:?} overlap (one is inside the other)",
+                    q.display().to_string(),
+                    p.display().to_string()
+                ));
+            }
+        }
+        seen.push((name, p));
     }
 }
 
@@ -874,6 +1022,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             path,
+            paths: Vec::new(),
             kind: SourceMode::Folder,
             include_in_run_all: true,
             exclude: Exclude::default(),
@@ -1007,5 +1156,44 @@ mod tests {
             load(&dir.path().join("missing.toml")),
             Err(ConfigError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn multi_item_sources_are_validated() {
+        let t = || vec![target("t", TargetKind::Local, abs("dst").display().to_string())];
+        let ok = |paths: Vec<PathBuf>| {
+            let mut s = source("s", PathBuf::new(), t());
+            s.paths = paths;
+            with_sources(vec![s]).validate()
+        };
+        assert!(ok(vec![abs("a/Docs"), abs("b/Pics"), abs("notes.txt")]).is_empty());
+        let has = |v: Vec<ConfigIssue>, needle: &str| {
+            v.iter()
+                .any(|i| matches!(i, ConfigIssue::InvalidFolders { .. }) && i.to_string().contains(needle))
+        };
+        assert!(has(ok(vec![abs("a/Docs"), abs("b/docs")]), "same name"));
+        assert!(has(ok(vec![abs("a"), abs("a/b")]), "overlap"));
+        let mut both = source("s", abs("x"), t());
+        both.paths = vec![abs("y"), abs("z")];
+        let c = with_sources(vec![both]);
+        assert!(has(c.validate(), "not both"));
+        // A target inside any item is refused.
+        let mut s = source(
+            "s",
+            PathBuf::new(),
+            vec![target("t", TargetKind::Local, abs("b/Pics/bk").display().to_string())],
+        );
+        s.paths = vec![abs("a/Docs"), abs("b/Pics")];
+        let c = with_sources(vec![s.clone()]);
+        assert!(
+            c.validate()
+                .iter()
+                .any(|i| matches!(i, ConfigIssue::TargetInsideSource { .. }))
+        );
+        // Paths of the items.
+        assert!(s.is_multi());
+        assert_eq!(s.native_path("Pics/x/y"), Some(abs("b/Pics/x/y")));
+        assert_eq!(s.native_path("Other/x"), None);
+        assert_eq!(s.noun(), "items");
     }
 }

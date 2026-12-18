@@ -1,6 +1,6 @@
 // Source editor: General, Destinations, Exclusions with a live preview backed
 // by the engine (mockup: viewEditor, edGeneral, edDests, edExcl).
-import { bytes, esc, fmt } from "../../lib/format";
+import { baseName, bytes, esc, fmt } from "../../lib/format";
 import { icon } from "../../ui/icons";
 import { PRESETS, autoExcluded, exclCount, isKept, ruleText } from "../exclusions";
 import { clampDepth, draftSummary, joinRel, levelOf, nothingSelected, parentOf, triState, type Children } from "../selection";
@@ -12,8 +12,10 @@ import {
   S,
   account,
   cloudPathError,
+  draftItems,
   folderNameError,
   getSource,
+  isMulti,
   joinLocalPath,
   provOn,
   signedIn,
@@ -74,17 +76,40 @@ export function destConflict(d: Draft, kind: Kind, path: string, info?: PathInfo
   return null;
 }
 
+const sortGrip = (list: string, i: number, what: string): string =>
+  `<button class="grip" id="grip-${list}-${i}" data-grip="${i}" data-grip-list="${list}" data-tip="Drag to reorder (or focus and use ↑ ↓)" aria-label="Reorder ${esc(what)}: use the up and down arrow keys" aria-keyshortcuts="ArrowUp ArrowDown Home End">${icon("grip", 16)}</button>`;
+
+/** Two items with the same name (they would be the same folder on the
+ *  destinations), or one inside another; null when fine. */
+function itemClash(items: string[]): string | null {
+  const fold = (n: string) => (caseFold() ? n.toLowerCase() : n);
+  for (let i = 0; i < items.length; i++) {
+    const a = items[i]!;
+    if (!baseName(a)) return `${a} has no name to use on the destinations`;
+    for (const b of items.slice(0, i)) {
+      if (fold(baseName(a)) === fold(baseName(b)))
+        return `Two items are named “${baseName(a)}”: on the destinations each item keeps its own name. Back them up in separate sources`;
+      if (within(a, b) || within(b, a)) return `${within(a, b) ? a : b} is inside ${within(a, b) ? b : a}: keep just one of them`;
+    }
+  }
+  return null;
+}
+
 export function validate(d: Draft): Validation {
   const errors: string[] = [];
   const warnings: string[] = [];
   if (!d.name.trim()) errors.push("Give this source a name");
   else if (sources().some((s) => s.id !== d.id && s.name.toLowerCase() === d.name.trim().toLowerCase()))
     errors.push(`Another source is already called “${d.name.trim()}”`);
-  const noun = d.kind === "file" ? "file" : "folder";
-  if (!d.path.trim()) errors.push("Choose a folder or a file to back up");
-  else if (!isAbs(d.path)) errors.push(`The source ${noun} must be a full path`);
-  else if (d.pathInfo?.exists && d.pathInfo.isDir !== (d.kind === "folder"))
+  const items = draftItems(d);
+  const multi = items.length > 1;
+  const noun = multi ? "items" : d.kind === "file" ? "file" : "folder";
+  const clash = multi ? itemClash(items) : null;
+  if (!items.length) errors.push("Choose a folder or a file to back up");
+  else if (items.some((p) => !isAbs(p))) errors.push(multi ? "Every item must be a full path" : `The source ${noun} must be a full path`);
+  else if (!multi && d.pathInfo?.exists && d.pathInfo.isDir !== (d.kind === "folder"))
     errors.push(d.kind === "file" ? "This is a folder: choose it with Folder…" : "This is a file: choose it with File…");
+  else if (clash) errors.push(clash);
   else if (d.kind === "folder" && nothingSelected(d.ex, treeChildren))
     errors.push("Nothing is selected in “What to back up”: check at least one item");
   const locals = d.localOn ? d.locals : [];
@@ -93,8 +118,8 @@ export function validate(d: Draft): Validation {
   if (!active) errors.push(d.localOn ? "Add at least one local destination folder" : "Select at least one destination");
   for (const t of locals) {
     if (!isAbs(t.path)) errors.push(`Destination ${t.path} must be a full path`);
-    else if (d.path && within(t.path, d.path)) errors.push("A destination folder cannot be inside the source folder");
-    else if (d.path && within(d.path, t.path)) errors.push(`The source ${noun} cannot be inside a destination folder`);
+    else if (items.some((p) => within(t.path, p))) errors.push(`A destination folder cannot be inside the source ${multi ? "items" : "folder"}`);
+    else if (items.some((p) => within(p, t.path))) errors.push(`The source ${noun} cannot be inside a destination folder`);
   }
   for (const k of clouds) {
     const e = cloudPathError(d.clouds[k].path);
@@ -107,7 +132,17 @@ export function validate(d: Draft): Validation {
     if (seen.has(k)) errors.push("The same destination folder is listed twice");
     seen.add(k);
   }
-  if (d.pathInfo && d.path && !d.pathInfo.exists) warnings.push(`The source ${noun} does not exist right now; runs will stop safely until it does`);
+  if (multi) {
+    const missing = items.filter((p, i) => (i === 0 ? d.pathInfo : d.moreInfo[p]) && !(i === 0 ? d.pathInfo : d.moreInfo[p])!.exists);
+    for (const p of missing) warnings.push(`${p} does not exist right now; runs will stop safely until it does`);
+  } else if (d.pathInfo && d.path && !d.pathInfo.exists) warnings.push(`The source ${noun} does not exist right now; runs will stop safely until it does`);
+  const saved = getSource(d.id);
+  if (saved && saved.paths.length > 1 !== multi && saved.targets.length)
+    warnings.push(
+      multi
+        ? "With several items, each one is backed up into its own folder (or file) on the destinations. The next run moves the copies already there to the trash and copies everything again in the new layout"
+        : "With one folder, its contents are backed up directly into the destination folders. The next run moves the copies already there to the trash and copies everything again in the new layout",
+    );
   for (const t of locals) {
     const i = d.localInfo[t.path];
     if (d.kind === "folder" && i?.exists && !i.hasMarker && i.entries > 0 && !t.id) warnings.push(`${t.path} is not empty; the first run will ask before mirroring into it`);
@@ -172,29 +207,49 @@ export const treeDepth = (): number => clampDepth(S.snap?.settings.sourceTreeDep
 function edGeneral(d: Draft): string {
   const st = getSource(d.id)?.stats;
   const settings = S.snap!.settings;
-  const file = d.kind === "file";
+  const multi = isMulti(d);
+  const file = !multi && d.kind === "file";
   let hint = file ? "Just this file is copied to each destination; nothing else there is touched." : "The folder whose contents will be mirrored.";
-  if (d.path && d.pathInfo) {
+  if (!multi && d.path && d.pathInfo) {
     if (!d.pathInfo.absolute) hint = "Use a full path, or Folder… / File…";
     else if (!d.pathInfo.exists) hint = `<span style="color:var(--warn)">This ${file ? "file" : "folder"} does not exist right now.</span>`;
     else if (file) hint = `Single file${st ? ` · ${bytes(st.bytes)} <span class="muted">· at the last run</span>` : ""}`;
     else hint = st ? `${fmt(st.files)} files · ${bytes(st.bytes)} <span class="muted">· at the last run</span>` : `Folder found · ${fmt(d.pathInfo.entries)}${d.pathInfo.entries >= 1000 ? "+" : ""} items at the top level`;
   }
   const trash = settings.deletionMode === "trash";
-  const showTree = !file && !!d.path.trim() && !!d.pathInfo?.exists && d.pathInfo.isDir;
-  return `<div class="stack">
-    <div class="card card-pad stack">
-      <div class="field"><label for="f-name">Name</label>
-        <input class="input" id="f-name" data-input="draft" data-path="name" value="${esc(d.name)}" placeholder="e.g. Documents" autocomplete="off">
-        <div class="hint">Used on the command line: <code>rustash run --source "${esc(d.name || "Name")}"</code></div></div>
-      <div class="field"><label for="f-path">Back up</label>
-        <div class="input-group src-pick">
+  const showTree = multi || (!file && !!d.path.trim() && !!d.pathInfo?.exists && d.pathInfo.isDir);
+  const addRow = `<div class="row add-item" style="gap:6px;margin-top:6px">
+          <span class="muted small">${multi ? "Add another:" : "Back up more in this source:"}</span>
+          <button class="btn sm ghost" id="add-item-folder" data-action="add-item" data-kind="folder" data-tip="Add another folder to this source">${icon("plus", 13)} Folder…</button>
+          <button class="btn sm ghost" id="add-item-file" data-action="add-item" data-kind="file" data-tip="Add a file to this source">${icon("plus", 13)} File…</button>
+        </div>`;
+  const picker = multi
+    ? `<div class="list" id="item-list">${draftItems(d)
+        .map((p, i, all) => {
+          const info = i === 0 ? d.pathInfo : d.moreInfo[p];
+          const isFile = info?.exists && !info.isDir;
+          const note = info && !info.exists ? ` <span class="small" style="color:var(--warn)">missing</span>` : "";
+          return `<div class="list-row sort-row" data-id="${i}">${all.length > 1 ? sortGrip("items", i, p) : ""}${icon(isFile ? "file" : "folder", 15)}<span class="grow ellipsis"><b>${esc(baseName(p))}</b> <span class="mono muted small" title="${esc(p)}">${esc(p)}</span>${note}</span>
+            <button class="btn sm ghost icon" data-action="rm-item" data-i="${i}" aria-label="Remove ${esc(p)} from this source">${icon("x", 14)}</button></div>`;
+        })
+        .join("")}</div>
+        ${addRow}
+        <div class="hint" id="path-hint">Each item is backed up under its own name on the destinations: a folder as a subfolder, a file as a file. New files inside these folders are backed up too.</div>`
+    : `<div class="input-group src-pick">
           <span class="input-addon small" id="f-kind" aria-live="polite">${file ? `${icon("file", 13)} File` : `${icon("folder", 13)} Folder`}</span>
           <input class="input mono" id="f-path" data-input="draft" data-path="path" value="${esc(d.path)}" placeholder="${S.info?.platform === "windows" ? "C:\\Users\\you\\Documents" : "/home/you/Documents"}" aria-describedby="f-kind path-hint">
           <button class="btn" id="pick-source-folder" data-action="pick-folder" data-for="source" data-tip="Back up a whole folder, or the parts of it you choose">${icon("folder")} Folder…</button>
           <button class="btn" id="pick-source-file" data-action="pick-file" data-tip="Back up one file">${icon("file")} File…</button>
         </div>
         <div class="hint" id="path-hint">${hint}</div>
+        ${d.path.trim() ? addRow : ""}`;
+  return `<div class="stack">
+    <div class="card card-pad stack">
+      <div class="field"><label for="f-name">Name</label>
+        <input class="input" id="f-name" data-input="draft" data-path="name" value="${esc(d.name)}" placeholder="e.g. Documents" autocomplete="off">
+        <div class="hint">Used on the command line: <code>rustash run --source "${esc(d.name || "Name")}"</code></div></div>
+      <div class="field"><label for="${multi ? "add-item-folder" : "f-path"}">Back up</label>
+        ${picker}
       </div>
       <div class="row"><label class="switch"><input type="checkbox" id="f-enabled" data-change="draft-bool" data-path="include" ${d.include ? "checked" : ""}><span></span></label>
         <label for="f-enabled"><b>Include in “Run all”</b><div class="muted small">Runs when you click Run all, or call <code>rustash run</code> without <code>--source</code>.</div></label></div>
@@ -207,7 +262,7 @@ function edGeneral(d: Draft): string {
             trash
               ? `Files you delete here are moved to <code>.rustash/trash</code> on the destination (kept ${settings.trashRetentionDays} days).`
               : `Files you delete here are <b style="display:inline">deleted permanently</b> on the destination (Settings → Mirror behaviour).`
-          } If a run would delete more than ${fmt(settings.maxDeleteCount)} files (or ${settings.maxDeletePercent}% of a destination), Rustash asks you once first.</div></div>`
+          }${settings.deletionLimit ? ` If a run would delete more than ${fmt(settings.maxDeleteCount)} files (or ${settings.maxDeletePercent}% of a destination), Rustash asks you once first.` : ""}</div></div>`
     }
   </div>`;
 }
@@ -232,7 +287,7 @@ function selectionCard(d: Draft): string {
     <div class="tree sel-tree">${treeHTML(d, "")}</div>
     <div class="sel-foot muted small">
       <div>${icon("info", 12)} Checked folders are backed up with everything in them, including files added later. Showing ${depth} level${depth === 1 ? "" : "s"}; <button class="link-btn small" data-action="go" data-view="settings">change in Settings</button>.</div>
-      ${removed ? `<div id="sel-remove-note">${icon("alert", 12)} Unchecked items are no longer backed up. Copies already backed up are ${gone} on the next run. If that is more than ${fmt(settings.maxDeleteCount)} files (or ${settings.maxDeletePercent}% of a destination), Rustash asks you once first.</div>` : ""}
+      ${removed ? `<div id="sel-remove-note">${icon("alert", 12)} Unchecked items are no longer backed up. Copies already backed up are ${gone} on the next run.${settings.deletionLimit ? ` If that is more than ${fmt(settings.maxDeleteCount)} files (or ${settings.maxDeletePercent}% of a destination), Rustash asks you once first.` : ""}</div>` : ""}
       ${kept ? `<div id="sel-kept-note">${icon("info", 12)} Items marked <i>copies kept</i> were unchecked in an earlier version of Rustash: their copies stay on the destination. Check and uncheck one again to have its copies removed too.</div>` : ""}
     </div>
   </div>`;
@@ -350,7 +405,7 @@ function edDests(d: Draft): string {
                           : inf.entries
                             ? '<span class="small" style="color:var(--warn)" data-tip="The first run asks before mirroring into a folder Rustash did not create">not empty</span>'
                             : '<span class="muted small">empty folder</span>';
-                  return `<div class="list-row">${icon("hdd", 15)}<span class="mono grow ellipsis" title="${esc(t.path)}">${esc(t.path)}</span>${note}
+                  return `<div class="list-row sort-row" data-id="${i}">${d.locals.length > 1 ? sortGrip("locals", i, t.path) : ""}${icon("hdd", 15)}<span class="mono grow ellipsis" title="${esc(t.path)}">${esc(t.path)}</span>${note}
             <button class="btn sm ghost" id="chg-local-${i}" data-action="pick-folder" data-for="local-change" data-i="${i}" data-tip="Pick a different folder for this destination" aria-label="Change ${esc(t.path)}">Change…</button>
             <button class="btn sm ghost icon" data-action="rm-local" data-i="${i}" aria-label="Remove ${esc(t.path)}">${icon("x", 14)}</button></div>`;
                 })

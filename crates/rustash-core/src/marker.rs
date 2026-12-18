@@ -151,6 +151,7 @@ mod tests {
             id: id.into(),
             name: format!("Name \"{id}\""),
             path: format!("/x/{id}").into(),
+            paths: Vec::new(),
             kind,
             include_in_run_all: true,
             exclude: Default::default(),

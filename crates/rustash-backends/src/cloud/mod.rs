@@ -60,7 +60,7 @@ impl Default for Tuning {
             ms_simple_max: 4 * 1024 * 1024,
             ms_chunk: 32 * 320 * 1024,
             g_simple_max: 5 * 1024 * 1024,
-            g_chunk: 32 * 256 * 1024,
+            g_chunk: 128 * 256 * 1024,
             retry: RetryPolicy::default(),
             page_size: 1000,
         }

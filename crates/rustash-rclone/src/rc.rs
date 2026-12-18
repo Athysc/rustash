@@ -202,9 +202,36 @@ pub fn str_field(v: &Value, name: &str) -> String {
 pub fn run_job(
     rc: &dyn Rc,
     method: &str,
-    mut params: Value,
+    params: Value,
     progress: &mut dyn FnMut(u64),
     cancelled: &dyn Fn() -> bool,
+) -> Result<Value, RcError> {
+    run_job_with(rc, method, params, Some(progress), cancelled, SLOW_POLL_MAX)
+}
+
+/// [`run_job`] for a short job with no bytes to report (a folder creation,
+/// a stat): polled often, so its end is noticed within [`QUICK_POLL_MAX`]
+/// instead of up to [`SLOW_POLL_MAX`] late (a folder on iCloud takes about a
+/// second; with one such call per new folder, that wait added up), and
+/// without the `core/stats` query per poll.
+pub fn run_quick_job(rc: &dyn Rc, method: &str, params: Value, cancelled: &dyn Fn() -> bool) -> Result<Value, RcError> {
+    run_job_with(rc, method, params, None, cancelled, QUICK_POLL_MAX)
+}
+
+/// Longest wait between two status polls of a transfer.
+pub const SLOW_POLL_MAX: Duration = Duration::from_millis(400);
+/// Longest wait between two status polls of a short job.
+pub const QUICK_POLL_MAX: Duration = Duration::from_millis(40);
+
+/// [`run_job`] polling at most every `max_wait` (shorter for small uploads,
+/// which finish in about a second).
+pub fn run_job_with(
+    rc: &dyn Rc,
+    method: &str,
+    mut params: Value,
+    mut progress: Option<&mut dyn FnMut(u64)>,
+    cancelled: &dyn Fn() -> bool,
+    max_wait: Duration,
 ) -> Result<Value, RcError> {
     params["_async"] = json!(true);
     let job = rc.call(method, params)?;
@@ -219,7 +246,7 @@ pub fn run_job(
     let group = format!("job/{id}");
     let mut last = 0u64;
     // Short first waits: most jobs (stat, mkdir on fast remotes) finish at once.
-    let mut wait = Duration::from_millis(10);
+    let mut wait = Duration::from_millis(if max_wait < SLOW_POLL_MAX { 5 } else { 10 });
     loop {
         if cancelled() {
             let _ = rc.call("job/stop", json!({ "jobid": id }));
@@ -227,7 +254,8 @@ pub fn run_job(
             return Err(RcError::Cancelled);
         }
         let st = rc.call("job/status", json!({ "jobid": id }))?;
-        if let Ok(stats) = rc.call("core/stats", json!({ "group": group }))
+        if let Some(progress) = progress.as_deref_mut()
+            && let Ok(stats) = rc.call("core/stats", json!({ "group": group }))
             && let Some(b) = stats.get("bytes").and_then(Value::as_u64)
             && b > last
         {
@@ -251,7 +279,7 @@ pub fn run_job(
             });
         }
         std::thread::sleep(wait);
-        wait = (wait * 2).min(Duration::from_millis(400));
+        wait = (wait * 2).min(max_wait);
     }
 }
 

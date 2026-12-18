@@ -275,6 +275,7 @@ impl Backend for LocalBackend {
             max_file_size: None,
             name_rules: NameRules::native(),
             slow_metadata: false,
+            put_creates_parents: false,
             symlinks: cfg!(unix),
             unix_permissions: cfg!(unix),
             max_concurrency: None,

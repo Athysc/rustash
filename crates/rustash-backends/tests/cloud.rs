@@ -724,3 +724,41 @@ fn cancel_while_waiting_out_throttling_is_quick() {
         assert_eq!(job(&r).status, JobStatus::Cancelled, "{kind:?}: {r:?}");
     }
 }
+
+/// Drive: after the listing at the start of a job, new files are uploaded
+/// without asking Drive whether each one exists (the listing already said),
+/// and a deep tree is listed correctly with its folders read in parallel.
+#[test]
+fn drive_uploads_need_no_lookup_after_the_listing() {
+    let mut fx = Fx::new();
+    fx.sign_in(rustash_backends::cloud::provider_of(TargetKind::Gdrive).unwrap());
+    for d in ["a", "a/b", "a/b/c", "x", "y", "z"] {
+        fx.write(&format!("{d}/seed.txt"), d.as_bytes());
+    }
+    let cfg = fx.config(TargetKind::Gdrive, "");
+    assert_eq!(fx.run(&cfg).exit_code, 0);
+
+    for i in 0..12 {
+        fx.write(&format!("a/b/new{i}.txt"), b"n");
+        fx.write(&format!("fresh/deep/f{i}.txt"), b"f");
+    }
+    let before = fx.fake.world().stats.requests.len();
+    let r = fx.run(&cfg);
+    assert_eq!((r.exit_code, job(&r).copied), (0, 24), "{r:?}");
+    let reqs: Vec<String> = fx.fake.world().stats.requests[before..].to_vec();
+    let listings = reqs
+        .iter()
+        .filter(|r| r.starts_with("GET ") && r.ends_with("/files"))
+        .count();
+    // One listing per folder (root, a, a/b, a/b/c, x, y, z, .rustash) and a
+    // few for the job root itself: not one per uploaded file.
+    assert!(listings <= 12, "{listings} listings: {reqs:#?}");
+    let names: Vec<String> = fx.remote(TargetKind::Gdrive).into_iter().map(|(p, _)| p).collect();
+    assert!(names.contains(&"a/b/c/seed.txt".to_owned()), "{names:?}");
+    assert!(names.contains(&"fresh/deep/f11.txt".to_owned()), "{names:?}");
+    assert_eq!(fx.fake.world().folder_count(GROOT, "Rustash/Docs/fresh/deep"), 1);
+
+    // Nothing changed: the next run copies nothing (the listing is complete).
+    let r = fx.run(&cfg);
+    assert_eq!((r.exit_code, job(&r).copied, job(&r).trashed), (0, 0, 0));
+}

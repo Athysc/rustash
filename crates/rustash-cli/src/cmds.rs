@@ -213,7 +213,7 @@ pub fn list(cfg: Option<PathBuf>, what: &str, output: Output) -> ExitCode {
                 .map(|x| SourceRow {
                     id: &x.id,
                     name: &x.name,
-                    path: x.path.display().to_string(),
+                    path: x.location(),
                     kind: x.noun(),
                     include_in_run_all: x.include_in_run_all,
                     targets: x.targets.len(),
@@ -373,7 +373,7 @@ pub fn status(cfg: Option<PathBuf>, source: Option<&str>, output: Output) -> Exi
         .map(|src| StatusRow {
             source: src.name.clone(),
             source_id: src.id.clone(),
-            source_path: src.path.display().to_string(),
+            source_path: src.location(),
             source_kind: src.noun(),
             source_present: src.present(),
             include_in_run_all: src.include_in_run_all,
@@ -631,29 +631,32 @@ pub fn doctor(cfg: Option<PathBuf>, output: Output) -> ExitCode {
                 add("error", what.clone(), e.to_string());
                 config_ok = false;
             }
-            if src.is_file() {
-                match std::fs::File::open(&src.path) {
-                    Ok(_) if src.path.is_file() => add(
-                        "ok",
-                        what.clone(),
-                        format!("{} readable (file source)", src.path.display()),
-                    ),
-                    Ok(_) => add("error", what.clone(), format!("{} is not a file", src.path.display())),
-                    Err(e) => add("error", what.clone(), format!("{}: {e}", src.path.display())),
-                }
-            } else {
-                match std::fs::read_dir(&src.path) {
-                    Ok(mut rd) => {
-                        if rd.next().is_none() {
-                            add("warn", what.clone(), format!("{} is empty", src.path.display()));
-                        } else {
-                            add("ok", what.clone(), format!("{} readable", src.path.display()));
-                        }
+            for item in src.items() {
+                let shown = item.display();
+                if src.is_file() || (src.is_multi() && item.is_file()) {
+                    match std::fs::File::open(item) {
+                        Ok(_) if item.is_file() => add("ok", what.clone(), format!("{shown} readable (file)")),
+                        Ok(_) => add("error", what.clone(), format!("{shown} is not a file")),
+                        Err(e) => add("error", what.clone(), format!("{shown}: {e}")),
                     }
-                    Err(e) => add("error", what.clone(), format!("{}: {e}", src.path.display())),
+                } else {
+                    match std::fs::read_dir(item) {
+                        Ok(mut rd) => {
+                            if rd.next().is_none() {
+                                add("warn", what.clone(), format!("{shown} is empty"));
+                            } else {
+                                add("ok", what.clone(), format!("{shown} readable"));
+                            }
+                        }
+                        Err(e) => add("error", what.clone(), format!("{shown}: {e}")),
+                    }
                 }
             }
-            let canon_src = std::fs::canonicalize(&src.path).ok();
+            let canon_src: Vec<PathBuf> = src
+                .items()
+                .iter()
+                .filter_map(|p| std::fs::canonicalize(p).ok())
+                .collect();
             for t in &src.targets {
                 let what = format!("{} → {} {}", src.name, kind_short(t.kind), t.id);
                 if reg.availability(t) != Availability::Runnable {
@@ -679,8 +682,8 @@ pub fn doctor(cfg: Option<PathBuf>, output: Output) -> ExitCode {
                     }
                 }
                 // Overlap through symlinks (validation only compares text).
-                if let (Some(cs), Ok(ct)) = (&canon_src, std::fs::canonicalize(&t.path))
-                    && (path_within(&ct, cs) || path_within(cs, &ct))
+                if let Ok(ct) = std::fs::canonicalize(&t.path)
+                    && canon_src.iter().any(|cs| path_within(&ct, cs) || path_within(cs, &ct))
                 {
                     add(
                         "error",
@@ -945,12 +948,35 @@ fn absolute(p: &Path) -> PathBuf {
     out
 }
 
-pub fn config_add_source(explicit: Option<PathBuf>, name: &str, path: &Path, off: bool, file: bool) -> ExitCode {
+pub fn config_add_source(explicit: Option<PathBuf>, name: &str, paths: &[PathBuf], off: bool, file: bool) -> ExitCode {
     let (cfg_path, mut d) = match load_doc(explicit) {
         Ok(x) => x,
         Err(c) => return c,
     };
-    let abs = absolute(path);
+    let items: Vec<PathBuf> = paths.iter().map(|p| absolute(p)).collect();
+    if items.len() > 1 {
+        if file {
+            eprintln!("rustash: --file takes one path; several paths may each be a file or a folder");
+            return ExitCode::UsageOrConfig;
+        }
+        for p in items.iter().filter(|p| !p.exists()) {
+            eprintln!("rustash: warning: {} does not exist (yet)", p.display());
+        }
+        let id = match d.add_source_items(name, &items) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("rustash: {e}");
+                return ExitCode::UsageOrConfig;
+            }
+        };
+        return finish_add_source(&cfg_path, &mut d, name, &id, off, |id| {
+            println!("Added source {name:?} ({id}) with {} items:", items.len());
+            for p in &items {
+                println!("  {}", p.display());
+            }
+        });
+    }
+    let abs = items[0].clone();
     let kind = if file || abs.is_file() {
         rustash_core::config::SourceMode::File
     } else {
@@ -974,16 +1000,30 @@ pub fn config_add_source(explicit: Option<PathBuf>, name: &str, path: &Path, off
             return ExitCode::UsageOrConfig;
         }
     };
-    if off && let Err(e) = d.set_include_in_run_all(&id, false) {
+    finish_add_source(&cfg_path, &mut d, name, &id, off, |id| {
+        let what = if is_file { " (single file)" } else { "" };
+        println!("Added source {name:?} ({id}) → {}{what}", abs.display());
+    })
+}
+
+/// Shared tail of `config add-source`: the Run-all switch, the write, and
+/// the next-step hint. A source needs a target to be valid; it is written
+/// anyway so the user can add one next (validation runs again on add-target).
+fn finish_add_source(
+    cfg_path: &Path,
+    d: &mut ConfigDocument,
+    name: &str,
+    id: &str,
+    off: bool,
+    added: impl FnOnce(&str),
+) -> ExitCode {
+    if off && let Err(e) = d.set_include_in_run_all(id, false) {
         eprintln!("rustash: {e}");
         return ExitCode::UsageOrConfig;
     }
-    // A source needs a target to be valid; write it anyway so the user can
-    // add one next, but say so. Validation runs again on add-target.
-    match write_atomic(&cfg_path, d.text().as_bytes()) {
+    match write_atomic(cfg_path, d.text().as_bytes()) {
         Ok(()) => {
-            let what = if is_file { " (single file)" } else { "" };
-            println!("Added source {name:?} ({id}) → {}{what}", abs.display());
+            added(id);
             println!("Next: rustash config add-target {name:?} <BACKUP FOLDER>");
             ExitCode::Ok
         }
@@ -1124,7 +1164,11 @@ pub fn config_import(explicit: Option<PathBuf>, file: &Path) -> ExitCode {
         println!(
             "  {} {}  {mark}",
             pad(&src.name, 16),
-            tilde(&src.path.display().to_string())
+            src.items()
+                .iter()
+                .map(|p| tilde(&p.display().to_string()))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         for t in src.targets.iter().filter(|t| t.kind == TargetKind::Local) {
             if !Path::new(&t.path).parent().is_some_and(Path::is_dir) {

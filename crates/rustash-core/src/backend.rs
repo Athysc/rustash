@@ -73,6 +73,9 @@ pub struct Capabilities {
     pub unix_permissions: bool,
     /// Upper bound for parallel operations.
     pub max_concurrency: Option<u32>,
+    /// An upload creates its missing parent folders itself (rclone on
+    /// iCloud), so folders that receive files need no separate creation.
+    pub put_creates_parents: bool,
 }
 
 impl Capabilities {
@@ -92,6 +95,7 @@ impl Capabilities {
             symlinks: false,
             unix_permissions: false,
             max_concurrency: Some(4),
+            put_creates_parents: true,
         }
     }
 

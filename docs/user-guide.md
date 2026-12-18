@@ -115,8 +115,16 @@ Then:
 
 On the *Dashboard*, each source is a card with its destinations, last result and two buttons,
 **Run** and **Dry run**. The switch on each card decides whether the source is part of **Run
-all** (on by default). *Run all* and *Dry run all* at the top only process sources whose switch
-is on; the label shows how many ("Run all (3)").
+all** (on by default). *Run all* at the top only processes sources whose switch
+is on; the label shows how many ("Run all (3)"). When more than one kind of destination is switched
+on (local folders are always on; cloud services in *Settings → Cloud providers*), a coloured
+button for each kind sits next to *Run all*: *Local (3)*, *iCloud (1)*, *Google Drive (2)*,
+*OneDrive (1)*. Each one runs all those sources to that kind of destination only; the count is
+how many have such a destination (a kind none of them uses is greyed out). Tick **Dry run** first
+and *Run all* and these buttons do a dry run instead: it shows what would be copied and moved to the
+trash, and changes nothing. The tick lasts until you untick it or close the app. The tray's *Run
+all* always goes to every destination. From a terminal: `rustash run --target icloud`,
+`rustash run --dry-run`.
 
 **Arrange the sources** in any order: drag a card by its handle (⠿, at its left edge). Or focus
 the handle with *Tab* and press ↑ / ↓ to move the card one place, *Home* / *End* to move it to the
@@ -141,13 +149,32 @@ Edit a source with its menu (*…* → *Edit*):
   that is more than the limit allows, Rustash asks you once first (see *Running backups*). A dry
   run lists them under *trash*. This differs from the rules on the *Exclusions* tab, whose
   matches are left in place on the destination. The dashboard card says what each source backs
-  up ("whole folder", "3 of 7 items", "single file").
+  up ("whole folder", "3 of 7 items", "single file", "3 items, everything in them").
+
+  **Several folders and files in one source.** Once something is chosen, *Back up more in this
+  source* adds another **Folder…** or **File…**, from anywhere on the computer. The source then
+  lists its items (drag one by its handle ⠿, or focus the handle and press ↑ / ↓ / *Home* /
+  *End*, to arrange them; the order is only for display), and each one is backed up **under its
+  own name** on every destination: a
+  folder becomes a subfolder (`Backup/Personal/Documents/…`, `Backup/Personal/Pictures/…`), a file
+  sits next to them. *What to back up* then shows the items at the top, and the same rule holds
+  inside each folder: anything added to it later is backed up unless you untick it. Anything next
+  to an item (a new sibling folder, say) is not part of the source, so to back up only some
+  folders of a parent, add those folders rather than the parent with the rest unticked. Two
+  items cannot have the same name (they would be the same folder on the destination), and one
+  cannot be inside another. If an item goes missing or is suddenly empty while its copy on a
+  destination still holds files, the run stops safely, as it does for a missing source folder.
+  Going from one folder to several items (or back) changes the layout on the destinations: the
+  next run moves the copies already there to the trash and copies everything again, and the
+  editor warns you before you save.
 
   *Upgrading:* folders and files unticked with an earlier version of Rustash keep their old
   behaviour (copies kept on the destination). The tree shows them as unticked with a *copies
   kept* label. Tick and untick one again to have its copies removed too.
 - **Destinations**: as many local folders as you like (an external drive, a NAS mount, another
-  disk), plus at most one folder on each cloud service you enabled and signed in to. A folder
+  disk), plus at most one folder on each cloud service you enabled and signed in to. Arrange the
+  local folders by dragging their handle (⠿) or with ↑ / ↓ on it; the order is kept when you save.
+  A folder
   source's destination folder belongs to that source alone: Rustash writes a small `.rustash-job`
   file there and refuses to mirror into a folder that holds someone else's files without asking
   first.
@@ -209,7 +236,10 @@ From a terminal: `rustash preview --source Documents --excluded-only`.
 - **Deletion limit.** If a run would move more than 1000 files, or more than 25 % of a
   destination's files, to the trash, Rustash stops before deleting anything and asks **once** for
   the whole run: *Move to trash* (all deletions in this run go ahead) or *Skip deletions this run*
-  (new and changed files are still copied). Change the limits in *Settings → Mirror behaviour*.
+  (new and changed files are still copied). Change the limits in *Settings → Mirror behaviour*,
+  or switch the limit off there: runs then never stop to ask, however many files they would
+  delete (deleted files still go to the trash folder unless deletions are set to permanent, and
+  the empty source protection below still applies).
 - **Empty source protection.** If a source folder is missing or empty while its backup has files
   (for example an unmounted disk), Rustash refuses to mirror it.
 - **Trash.** Deleted files go to `.rustash/trash/<date>/` inside each destination folder and are
@@ -266,6 +296,7 @@ Basics:
 ```sh
 rustash run                      # every source in "Run all"
 rustash run --source Photos      # just one (even if it is not in "Run all")
+rustash run --target icloud      # "Run all", to iCloud Drive destinations only (local, gdrive, onedrive)
 rustash run --dry-run            # show what would happen
 rustash run --quiet --notify     # for schedulers: short output, desktop notification at the end
 ```

@@ -187,8 +187,8 @@ pub async fn preview_draft(state: State<'_, AppState>, input: SourceInput) -> GR
 }
 
 #[tauri::command]
-pub async fn list_entries(root: String, rel: String, depth: i64) -> GResult<Vec<TreeEntryDto>> {
-    blocking(move || service::list_entries(&root, &rel, depth)).await
+pub async fn list_entries(roots: Vec<String>, rel: String, depth: i64) -> GResult<Vec<TreeEntryDto>> {
+    blocking(move || service::list_source_entries(&roots, &rel, depth)).await
 }
 
 #[tauri::command]
@@ -336,6 +336,7 @@ pub async fn start_run(
     state: State<'_, AppState>,
     selection: RunSelection,
     dry_run: bool,
+    targets: Option<Vec<String>>,
     channel: Channel<GuiEvent>,
 ) -> GResult<()> {
     let ctx = state.ctx()?;
@@ -347,7 +348,8 @@ pub async fn start_run(
             tracing::warn!("run event not delivered: {err}");
         }
     });
-    blocking(move || runs.start(ctx, selection, dry_run, sink, cloud).map(|_| ())).await
+    let targets = targets.unwrap_or_default();
+    blocking(move || runs.start_to(ctx, selection, targets, dry_run, sink, cloud).map(|_| ())).await
 }
 
 #[tauri::command]

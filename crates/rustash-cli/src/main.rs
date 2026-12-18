@@ -246,7 +246,11 @@ enum ConfigCommand {
     /// detected; use --file for one that does not exist yet).
     AddSource {
         name: String,
-        path: PathBuf,
+        /// The folder or file to back up. Give several to back them up as one
+        /// source: each keeps its own name at the destination (a folder
+        /// becomes a subfolder).
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<PathBuf>,
         /// Leave it out of "Run all".
         #[arg(long)]
         exclude_from_run_all: bool,
@@ -395,10 +399,10 @@ fn dispatch(cli: Cli) -> ExitCode {
             ConfigCommand::Edit => cmds::config_edit(cfg),
             ConfigCommand::AddSource {
                 name,
-                path,
+                paths,
                 exclude_from_run_all,
                 file,
-            } => cmds::config_add_source(cfg, &name, &path, exclude_from_run_all, file),
+            } => cmds::config_add_source(cfg, &name, &paths, exclude_from_run_all, file),
             ConfigCommand::AddTarget { source, path, kind } => {
                 cmds::config_add_target(cfg, &source, &path, kind.into())
             }

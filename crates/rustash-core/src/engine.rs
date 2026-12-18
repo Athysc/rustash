@@ -21,12 +21,12 @@ use crate::lock::{LockDir, LockGuard, TryLock};
 use crate::marker::{self, Verdict};
 use crate::model::TargetKind;
 use crate::names;
-use crate::plan::{self, Plan, PlanOptions, PlanSkip};
+use crate::plan::{self, Op, Plan, PlanOptions, PlanSkip};
 use crate::providers::{Availability, Registry};
 use crate::report::{
     Event, Issue, JobPhase, JobReport, JobStatus, RunReport, RunUi, SourceReport, Summary, TripReason, TrippedJob,
 };
-use crate::scan::{self, RootState, ScanOptions, ScanResult};
+use crate::scan::{self, RootState, ScanOptions, ScanResult, SkipKind};
 use crate::state::{EventRow, IndexEntry, JobRow, StateDb, now_rfc3339};
 use crate::trash;
 use std::collections::HashSet;
@@ -200,8 +200,24 @@ struct PreparedSource<'a> {
 }
 
 fn skip_issues(plan: &Plan) -> Vec<Issue> {
+    // Links the target cannot store: one line for all of them.
+    let links = plan
+        .skipped
+        .iter()
+        .filter(|(_, why)| matches!(why, PlanSkip::SymlinkUnsupported))
+        .count();
+    let summary = (links > 0).then(|| Issue {
+        kind: "symlink_unsupported".into(),
+        path: None,
+        message: format!(
+            "{links} symbolic link{} skipped: this target cannot store symbolic links",
+            if links == 1 { "" } else { "s" }
+        ),
+        level: "warn",
+    });
     plan.skipped
         .iter()
+        .filter(|(_, why)| !matches!(why, PlanSkip::SymlinkUnsupported))
         .map(|(rel, why)| {
             let (kind, message) = match why {
                 PlanSkip::CaseConflict { with } => (
@@ -228,6 +244,7 @@ fn skip_issues(plan: &Plan) -> Vec<Issue> {
                 level: "warn",
             }
         })
+        .chain(summary)
         .collect()
 }
 
@@ -243,7 +260,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
         now,
     } = env;
     let started = Instant::now();
-    let sources = select_sources(config, &req.selection)?;
+    let mut sources = select_sources(config, &req.selection)?;
     tracing::info!(
         scope = req.selection.scope(),
         dry_run = req.dry_run,
@@ -263,6 +280,10 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
     {
         return Err(RunError::NoMatchingTargets(req.targets.clone()));
     }
+    // With a destination filter (`--target icloud`, the app's "Run all to
+    // iCloud Drive"), a source with none of those destinations is not part
+    // of the run: it is neither locked nor scanned.
+    sources.retain(|s| s.targets.iter().any(|t| target_selected(t, &req.targets)));
     // Compile all exclusion rules first: a typo is a config error (exit 2).
     let mut matchers = Vec::new();
     for s in &sources {
@@ -354,7 +375,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
 
         ui.event(&Event::ScanStarted {
             source: src.name.clone(),
-            path: src.path.display().to_string(),
+            path: src.location(),
         });
         let name = src.name.clone();
         let mut last_emit = Instant::now();
@@ -395,13 +416,31 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
         }
         ui.event(&Event::SourceScanned {
             source: src.name.clone(),
-            path: src.path.display().to_string(),
+            path: src.location(),
             files: scan.files,
             bytes: scan.bytes,
             excluded: scan.excluded_count,
             skipped: scan.skipped.len() as u64,
         });
-        for sk in &scan.skipped {
+        // Skipped symbolic links (the default `symlinks = "skip"`) are one
+        // line per source, not one per link: they are skipped on purpose.
+        let links = scan.skipped.iter().filter(|s| s.kind == SkipKind::Symlink).count();
+        if links > 0 {
+            ui.event(&Event::Warning {
+                job: None,
+                source: src.name.clone(),
+                issue: Issue {
+                    kind: "symlink".into(),
+                    path: None,
+                    message: format!(
+                        "{links} symbolic link{} skipped (symlinks = \"skip\"; `rustash preview` lists them)",
+                        if links == 1 { "" } else { "s" }
+                    ),
+                    level: "warn",
+                },
+            });
+        }
+        for sk in scan.skipped.iter().filter(|s| s.kind != SkipKind::Symlink) {
             ui.event(&Event::Warning {
                 job: None,
                 source: src.name.clone(),
@@ -575,7 +614,6 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 symlinks_supported: caps.symlinks && settings.symlinks == SymlinkPolicy::CopyLink,
             };
             let b = &*backend;
-            let src_root = src.scan_root();
             p.plan = plan::plan(
                 &scan.entries,
                 &protected,
@@ -584,7 +622,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 &opts,
                 &mut |s, t| {
                     let kind = caps.hash?;
-                    let a = exec::hash_file_kind(&names::to_native(src_root, &s.rel), kind, cancel).ok()?;
+                    let a = exec::hash_file_kind(&src.native_path(&s.rel)?, kind, cancel).ok()?;
                     let c = b.hash(&t.rel, cancel).ok().flatten()?;
                     Some(a == c)
                 },
@@ -592,6 +630,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             p.issues.extend(skip_issues(&p.plan));
             p.partials = listing.partials;
             if p.trip.is_none()
+                && safety.deletion_limit
                 && deletion_limit_trip(
                     p.plan.stats.trash_files,
                     p.plan.stats.target_files,
@@ -626,16 +665,38 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
             .iter()
             .filter(|j| runnable(j))
             .any(|j| j.plan.stats.target_files > 0 || j.index_count > 0);
+        // A multi-item source: the item the problem is about, and each item
+        // that is empty while its copy at a target still holds files.
+        let (noun, at) = if src.is_multi() {
+            ("item", scan.root.display().to_string())
+        } else {
+            (src.noun(), src.path.display().to_string())
+        };
+        let empty_item = scan.empty_roots.iter().find(|name| {
+            jobs[first_job..].iter().filter(|j| runnable(j)).any(|j| {
+                j.plan.ops.iter().any(
+                    |op| matches!(op, Op::Trash { path, unchecked: false, files, .. } if *files > 0 && names::is_within(path, name)),
+                )
+            })
+        });
         let reason = match scan.root_state {
-            RootState::Missing => Some(format!("source {} {} is missing", src.noun(), src.path.display())),
-            RootState::NotADirectory => Some(format!("source {} is not a {}", src.path.display(), src.noun())),
-            RootState::Unreadable => Some(format!("source {} {} cannot be read", src.noun(), src.path.display())),
+            RootState::Missing => Some(format!("source {noun} {at} is missing")),
+            RootState::NotADirectory => Some(format!("source {at} is not a {noun}")),
+            RootState::Unreadable => Some(format!("source {noun} {at} cannot be read")),
             RootState::Ok if scan.files == 0 && target_has_files => Some(format!(
-                "source folder {} is empty (or everything is excluded) but its targets hold files; \
+                "source {} {} is empty (or everything is excluded) but its targets hold files; \
                  is a drive unmounted?",
-                src.path.display()
+                if src.is_multi() { "items" } else { "folder" },
+                src.location()
             )),
-            RootState::Ok => None,
+            RootState::Ok => empty_item.map(|name| {
+                let item = src.items().into_iter().find(|p| Source::item_name(p) == *name);
+                format!(
+                    "source item {} is empty (or everything in it is excluded) but its copy at a target \
+                     holds files; is a drive unmounted?",
+                    item.map(|p| p.display().to_string()).unwrap_or_else(|| name.clone())
+                )
+            }),
         };
         let overridable = scan.root_state == RootState::Ok || scan.root_state == RootState::Missing;
         if let Some(reason) = reason
@@ -877,7 +938,7 @@ pub fn run(env: RunEnv<'_>, req: &RunRequest) -> Result<RunReport, RunError> {
                 job: j.job,
                 source_name: &src.name,
                 backend,
-                source_root: src.scan_root(),
+                source: src,
                 allow_deletes,
                 deletion_mode: safety.deletion_mode,
                 trash_batch: &batch,
@@ -1242,6 +1303,7 @@ mod tests {
             id: "src_1".into(),
             name: "Docs \"x\"".into(),
             path: "/x".into(),
+            paths: Vec::new(),
             kind: Default::default(),
             include_in_run_all: true,
             exclude: Default::default(),

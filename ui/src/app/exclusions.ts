@@ -200,6 +200,24 @@ export function toDto(d: ExclDraft): ExcludeDto {
 
 const within = (p: string, dir: string): boolean => p === dir || p.startsWith(dir + "/");
 
+/**
+ * Move the tree's unchecks and the path rules to another root: `map` returns
+ * the new source-relative path, or null to drop the entry. Used when a
+ * source goes from one folder to several items (paths gain the folder's name
+ * as their first segment) and back.
+ */
+export function rebase(d: ExclDraft, map: (rel: string) => string | null): void {
+  const each = (v: string[]) => v.map(map).filter((x): x is string => !!x);
+  d.unchecked = each(d.unchecked);
+  d.uncheckedFiles = each(d.uncheckedFiles);
+  d.kept = each(d.kept);
+  d.rules = d.rules.flatMap((r) => {
+    if (r.kind !== "path") return [r];
+    const v = map(r.v);
+    return v ? [{ ...r, v }] : [];
+  });
+}
+
 /** An unchecked item whose destination copies are kept (saved before
  *  `deselected` existed, and not changed in the tree since). */
 export function isKept(d: Pick<ExclDraft, "kept">, path: string): boolean {

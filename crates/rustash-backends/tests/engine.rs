@@ -11,7 +11,7 @@ use rustash_core::report::{Event, JobStatus, NullUi, RunReport, RunUi, TrippedJo
 use rustash_core::state::StateDb;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 struct Fixture {
@@ -1397,4 +1397,346 @@ fn cancel_while_preparing_does_not_prune_expired_trash() {
     assert!(r.cancelled);
     assert_eq!(r.targets[0].status, JobStatus::Cancelled);
     assert_eq!(trash_files(&f.dst), ["a"], "a cancelled run deletes nothing");
+}
+
+/// A source with several items (`paths`): two folders from different places
+/// and a file. Each lands under its own name at the destination; new items
+/// inside a chosen folder are picked up, new siblings of it are not.
+#[test]
+fn multi_item_source_mirrors_each_item_under_its_name() {
+    let mut f = Fixture::new();
+    let a = f.root.join("Projects/A");
+    let b = f.root.join("Projects/B");
+    let c = f.root.join("Elsewhere/C");
+    let note = f.root.join("notes.txt");
+    for d in [&a, &b, &c] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(a.join("x.txt"), "x").unwrap();
+    fs::write(a.join("skip.txt"), "unchecked").unwrap();
+    fs::write(a.join("debug.log"), "rule").unwrap();
+    fs::write(b.join("not-chosen.txt"), "b").unwrap();
+    fs::write(c.join("y.txt"), "y").unwrap();
+    fs::write(&note, "n").unwrap();
+    let text = format!(
+        r#"
+version = 1
+[[sources]]
+id = "src_m"
+name = "Mixed"
+paths = ['{}', '{}', '{}']
+[sources.exclude]
+patterns = ["*.log"]
+[sources.deselected]
+files = ["A/skip.txt"]
+[[sources.targets]]
+id = "tgt_m"
+kind = "local"
+path = '{}'
+"#,
+        a.display(),
+        c.display(),
+        note.display(),
+        f.dst.display()
+    );
+    let cfg = config::parse_str(&text).unwrap();
+    assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+
+    let r = f.run(&cfg, false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(user_tree(&f.dst), ["A/", "A/x.txt", "C/", "C/y.txt", "notes.txt"]);
+
+    // New file inside a chosen folder: backed up. New sibling folder of a
+    // chosen folder: not part of the source.
+    fs::write(a.join("new.txt"), "new").unwrap();
+    fs::create_dir_all(f.root.join("Projects/D")).unwrap();
+    fs::write(f.root.join("Projects/D/d.txt"), "d").unwrap();
+    let r = f.run(&cfg, false);
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(
+        user_tree(&f.dst),
+        ["A/", "A/new.txt", "A/x.txt", "C/", "C/y.txt", "notes.txt"]
+    );
+
+    // One item emptied (e.g. an unmounted drive): guarded, nothing trashed.
+    fs::remove_file(c.join("y.txt")).unwrap();
+    let r = f.run(&cfg, true);
+    assert_eq!(r.exit_code, 5, "{r:#?}");
+    assert!(r.sources[0].guard.as_deref().unwrap().contains("empty"), "{r:#?}");
+    assert!(f.dst.join("C/y.txt").is_file());
+
+    // One item missing: guarded too.
+    fs::write(c.join("y.txt"), "y").unwrap();
+    fs::remove_file(&note).unwrap();
+    let r = f.run(&cfg, true);
+    assert_eq!(r.exit_code, 5, "{r:#?}");
+    assert!(r.sources[0].guard.as_deref().unwrap().contains("missing"), "{r:#?}");
+    assert!(f.dst.join("notes.txt").is_file());
+}
+
+/// A destination filter (`--target local`, the app's "Run all to Local
+/// folders") runs only those destinations, and a source without any of them
+/// is not part of the run at all (not locked, not scanned).
+#[test]
+fn destination_filter_skips_sources_without_such_destinations() {
+    let mut f = Fixture::new();
+    f.write("a.txt", "a");
+    let other = f.root.join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("o.txt"), "o").unwrap();
+    let text = format!(
+        r#"
+version = 1
+[providers.onedrive]
+enabled = false
+[[sources]]
+id = "src_a"
+name = "Docs"
+path = '{}'
+[[sources.targets]]
+id = "tgt_a"
+kind = "local"
+path = '{}'
+[[sources]]
+id = "src_b"
+name = "Cloudy"
+path = '{}'
+[[sources.targets]]
+id = "tgt_b"
+kind = "onedrive"
+path = "Cloudy"
+"#,
+        f.src.display(),
+        f.dst.display(),
+        other.display()
+    );
+    let cfg = config::parse_str(&text).unwrap();
+    assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+    let mut rq = req(false);
+    rq.targets = vec!["local".into()];
+    let r = f.run_with(&cfg, rq, &NullUi, &Cancel::new(), SystemTime::now());
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(r.sources.len(), 1, "{r:#?}");
+    assert_eq!(r.targets.len(), 1);
+    assert_eq!(r.targets[0].target_id, "tgt_a");
+    assert!(f.dst.join("a.txt").is_file());
+}
+
+/// `deletion_limit = false`: a run that would trip the limit goes ahead
+/// without asking (deletes still go to the trash).
+#[test]
+fn deletion_limit_can_be_switched_off() {
+    let mut f = Fixture::new();
+    let cfg = f.config("deletion_limit = false");
+    assert!(!cfg.settings.safety.deletion_limit);
+    for i in 0..20 {
+        f.write(&format!("f{i:02}.txt"), "x");
+    }
+    assert_eq!(f.run(&cfg, false).exit_code, 0);
+    for i in 0..15 {
+        fs::remove_file(f.src.join(format!("f{i:02}.txt"))).unwrap();
+    }
+    let ui = Answer(false, Mutex::new(Vec::new()));
+    let r = f.run_with(&cfg, req(false), &ui, &Cancel::new(), SystemTime::now());
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert!(ui.1.lock().unwrap().is_empty(), "never asked");
+    assert_eq!(r.targets[0].trashed, 15);
+    assert_eq!(trash_files(&f.dst).len(), 15);
+}
+
+/// Local backend that behaves like iCloud through rclone for folder
+/// creation: slow metadata, and uploads create their parent folders. Records
+/// every explicit folder creation, and which happened before the first upload.
+struct UploadsMakeFolders {
+    inner: LocalBackend,
+    mkdirs: Arc<Mutex<Vec<(String, bool)>>>,
+    uploaded: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Backend for UploadsMakeFolders {
+    fn kind(&self) -> TargetKind {
+        self.inner.kind()
+    }
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            slow_metadata: true,
+            put_creates_parents: true,
+            ..self.inner.capabilities()
+        }
+    }
+    fn probe(&self) -> Health {
+        self.inner.probe()
+    }
+    fn root_exists(&self) -> BResult<bool> {
+        self.inner.root_exists()
+    }
+    fn create_root(&self) -> BResult<()> {
+        self.inner.create_root()
+    }
+    fn read_marker(&self) -> BResult<Option<String>> {
+        self.inner.read_marker()
+    }
+    fn write_marker(&self, c: &str) -> BResult<()> {
+        self.inner.write_marker(c)
+    }
+    fn list(&self, c: &Cancel) -> BResult<Listing> {
+        self.inner.list(c)
+    }
+    fn list_dir_names(&self, r: &str) -> BResult<Vec<String>> {
+        self.inner.list_dir_names(r)
+    }
+    fn mkdir_all(&self, r: &str) -> BResult<()> {
+        let before_uploads = !self.uploaded.load(std::sync::atomic::Ordering::SeqCst);
+        if !r.starts_with(".rustash") {
+            self.mkdirs.lock().unwrap().push((r.to_owned(), before_uploads));
+        }
+        self.inner.mkdir_all(r)
+    }
+    fn put(&self, r: &str, s: &Path, m: &Meta, p: &mut dyn FnMut(u64), c: &Cancel) -> BResult<()> {
+        self.uploaded.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some((parent, _)) = r.rsplit_once('/') {
+            self.inner.mkdir_all(parent)?;
+        }
+        self.inner.put(r, s, m, p, c)
+    }
+    fn set_meta(&self, r: &str, m: &Meta) -> BResult<()> {
+        self.inner.set_meta(r, m)
+    }
+    fn rename(&self, a: &str, b: &str) -> BResult<()> {
+        self.inner.rename(a, b)
+    }
+    fn remove_all(&self, r: &str) -> BResult<()> {
+        self.inner.remove_all(r)
+    }
+    fn hash(&self, r: &str, c: &Cancel) -> BResult<Option<String>> {
+        self.inner.hash(r, c)
+    }
+    fn stat(&self, r: &str) -> BResult<Option<RemoteEntry>> {
+        self.inner.stat(r)
+    }
+}
+
+/// Where uploads create their own folders (iCloud), only empty folders are
+/// created separately, and only after the files: uploads start at once.
+#[test]
+fn uploads_create_their_folders_and_empty_ones_come_after() {
+    let mut f = Fixture::new();
+    let cfg = f.config("");
+    f.write("a/b/c/deep.txt", "d");
+    f.write("a/top.txt", "t");
+    f.write("x/y.txt", "y");
+    fs::create_dir_all(f.src.join("a/empty/inner")).unwrap();
+    fs::create_dir_all(f.src.join("lonely")).unwrap();
+    let mkdirs = Arc::new(Mutex::new(Vec::new()));
+    let uploaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (m2, u2) = (mkdirs.clone(), uploaded.clone());
+    let open = move |t: &Target| -> Result<Box<dyn Backend>, String> {
+        Ok(Box::new(UploadsMakeFolders {
+            inner: LocalBackend::new(&t.path),
+            mkdirs: m2.clone(),
+            uploaded: u2.clone(),
+        }))
+    };
+    let cancel = Cancel::new();
+    let r = engine::run(
+        RunEnv {
+            config: &cfg,
+            state: &mut f.db,
+            locks: &f.locks,
+            open: &open,
+            ui: &NullUi,
+            cancel: &cancel,
+            now: SystemTime::now(),
+        },
+        &req(false),
+    )
+    .unwrap();
+    assert_eq!(r.exit_code, 0, "{r:#?}");
+    assert_eq!(r.targets[0].copied, 3);
+    let mut made: Vec<(String, bool)> = mkdirs.lock().unwrap().clone();
+    made.sort();
+    // Only the empty folders, all after the uploads.
+    assert_eq!(
+        made,
+        [
+            ("a/empty".to_owned(), false),
+            ("a/empty/inner".to_owned(), false),
+            ("lonely".to_owned(), false)
+        ]
+    );
+    assert_eq!(
+        user_tree(&f.dst),
+        [
+            "a/",
+            "a/b/",
+            "a/b/c/",
+            "a/b/c/deep.txt",
+            "a/empty/",
+            "a/empty/inner/",
+            "a/top.txt",
+            "lonely/",
+            "x/",
+            "x/y.txt"
+        ]
+    );
+}
+
+/// Records every event.
+#[derive(Default)]
+struct Events(Mutex<Vec<Event>>);
+
+impl RunUi for Events {
+    fn event(&self, e: &Event) {
+        self.0.lock().unwrap().push(e.clone());
+    }
+    fn confirm_deletions(&self, _: &[TrippedJob]) -> Option<bool> {
+        None
+    }
+}
+
+/// Skipped symbolic links (the default) are one warning with a count, not
+/// one per link.
+#[cfg(unix)]
+#[test]
+fn skipped_symlinks_are_one_counted_warning() {
+    let mut f = Fixture::new();
+    let cfg = f.config("");
+    f.write("real.txt", "r");
+    for i in 0..3 {
+        std::os::unix::fs::symlink("real.txt", f.src.join(format!("link{i}"))).unwrap();
+    }
+    let ui = Events::default();
+    let cancel = Cancel::new();
+    let r = engine::run(
+        RunEnv {
+            config: &cfg,
+            state: &mut f.db,
+            locks: &f.locks,
+            open: &|t: &Target| -> Result<Box<dyn Backend>, String> { Ok(Box::new(LocalBackend::new(&t.path))) },
+            ui: &ui,
+            cancel: &cancel,
+            now: SystemTime::now(),
+        },
+        &req(false),
+    )
+    .unwrap();
+    assert_eq!((r.exit_code, r.targets[0].copied), (0, 1));
+    let warnings: Vec<rustash_core::report::Issue> =
+        ui.0.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Warning { issue, .. } => Some(issue.clone()),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].path, None);
+    assert!(
+        warnings[0].message.starts_with("3 symbolic links skipped"),
+        "{warnings:?}"
+    );
 }

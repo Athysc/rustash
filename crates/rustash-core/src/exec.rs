@@ -10,14 +10,19 @@
 //! created once, **level by level in parallel** (siblings at the same depth
 //! are independent; parents always exist first, so no duplicate folders),
 //! and trash moves run **in parallel** after their trash folders were
-//! created. Elsewhere both stay sequential.
+//! created. Elsewhere both stay sequential. Where an upload creates its own
+//! parent folders ([`Capabilities::put_creates_parents`], rclone on iCloud),
+//! folders that receive files are not created separately at all, and the
+//! rest (empty folders) are created after the transfers, so files start
+//! arriving at once instead of after minutes of folder creation.
 //!
 //! [`Capabilities::slow_metadata`]: crate::backend::Capabilities::slow_metadata
+//! [`Capabilities::put_creates_parents`]: crate::backend::Capabilities::put_creates_parents
 
 use crate::TargetKind;
 use crate::backend::{Backend, BackendError, Meta};
 use crate::cancel::Cancel;
-use crate::config::DeletionMode;
+use crate::config::{DeletionMode, Source};
 use crate::names;
 use crate::plan::{Op, Plan};
 use crate::report::{Event, Issue, JobPhase, RunUi};
@@ -73,7 +78,8 @@ pub struct ExecCtx<'a> {
     pub job: usize,
     pub source_name: &'a str,
     pub backend: &'a dyn Backend,
-    pub source_root: &'a Path,
+    /// Where the plan's paths are read from ([`Source::native_path`]).
+    pub source: &'a Source,
     /// Deletes (trash moves and displacements) may run.
     pub allow_deletes: bool,
     pub deletion_mode: DeletionMode,
@@ -194,10 +200,28 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
         DeletionMode::Trash => "trash",
     };
 
-    let slow = b.capabilities().slow_metadata;
+    let caps = b.capabilities();
+    let slow = caps.slow_metadata;
     let workers_for = |n: usize| ctx.concurrency.clamp(1, 64).min(n.max(1));
     // Slow destinations: folders are created afterwards, level by level.
     let mut deferred_dirs: Vec<&str> = Vec::new();
+    // Folders an upload will create anyway (they hold a file to transfer),
+    // where the destination's uploads create their parents.
+    let implied: HashSet<&str> = if slow && caps.put_creates_parents {
+        let mut set = HashSet::new();
+        for op in &plan.ops {
+            if let Op::Copy { path, .. } | Op::Update { path, .. } | Op::Symlink { path } = op {
+                let mut d = names::parent(path);
+                while !d.is_empty() && set.insert(d) {
+                    d = names::parent(d);
+                }
+            }
+        }
+        set
+    } else {
+        HashSet::new()
+    };
+    let dirs_after = slow && caps.put_creates_parents;
 
     // 1–3: sequential metadata operations.
     for op in &plan.ops {
@@ -274,6 +298,9 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
                     r.not_synced.insert(path.clone());
                     continue;
                 }
+                if implied.contains(path.as_str()) {
+                    continue;
+                }
                 if slow {
                     deferred_dirs.push(path);
                     continue;
@@ -296,7 +323,7 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
         }
     }
 
-    if !deferred_dirs.is_empty() && r.fatal.is_none() {
+    if !dirs_after && !deferred_dirs.is_empty() && r.fatal.is_none() {
         // Minutes on iCloud for a first run of a large tree: say so.
         ui.event(&Event::JobPhase {
             job: ctx.job,
@@ -387,6 +414,23 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
         }
     }
 
+    // Uploads made their own folders: the empty ones remain.
+    if dirs_after && !deferred_dirs.is_empty() && r.fatal.is_none() && !r.cancelled {
+        ui.event(&Event::JobPhase {
+            job: ctx.job,
+            source: ctx.source_name.to_owned(),
+            kind: b.kind(),
+            location: b.location(),
+            phase: JobPhase::Folders,
+            count: Some(deferred_dirs.len() as u64),
+        });
+        mkdir_levels(&deferred_dirs, ctx, workers_for, &mut r, &mut blocked);
+        if ctx.cancel.is_cancelled() {
+            r.cancelled = true;
+            return r;
+        }
+    }
+
     // 5: trash moves, last.
     let trash_ops: Vec<&Op> = plan.ops.iter().filter(|o| matches!(o, Op::Trash { .. })).collect();
     if trash_ops.is_empty() || r.cancelled || ctx.cancel.is_cancelled() {
@@ -468,7 +512,12 @@ pub fn execute(plan: &Plan, ctx: &ExecCtx<'_>) -> ExecResult {
                     }
                     // Re-check: the source may have gained this path during a long run.
                     // (Items unchecked in the tree are in the source on purpose.)
-                    if !*unchecked && std::fs::symlink_metadata(names::to_native(ctx.source_root, path)).is_ok() {
+                    if !*unchecked
+                        && ctx
+                            .source
+                            .native_path(path)
+                            .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
+                    {
                         let mut g = lock();
                         g.skipped += 1;
                         g.issue(
@@ -595,7 +644,7 @@ fn transfer_one(
         g.not_synced.insert(path);
         return;
     }
-    let src = names::to_native(ctx.source_root, &path);
+    let src = ctx.source.native_path(&path).unwrap_or_default();
     let finish = |action: &'static str, bytes: u64| {
         let f = files_done.fetch_add(1, Ordering::SeqCst) + 1;
         ui.event(&Event::FileDone {

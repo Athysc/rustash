@@ -187,7 +187,7 @@ pub fn preview(
 
     Ok(PreviewReport {
         source: source.name.clone(),
-        path: source.path.display().to_string(),
+        path: source.location(),
         root_state: s.root_state,
         included_files: s.files,
         included_dirs: s.entries.iter().filter(|e| e.kind == SourceKind::Dir).count() as u64,

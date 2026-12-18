@@ -98,6 +98,8 @@ pub struct ScanOptions {
 /// Result of scanning one source.
 #[derive(Debug, Clone)]
 pub struct ScanResult {
+    /// The scanned folder; for a multi-item source the first item, or the
+    /// item `root_state` is about when that is not `Ok`.
     pub root: PathBuf,
     pub root_state: RootState,
     /// Included entries, sorted by `rel` (parents before children).
@@ -109,6 +111,9 @@ pub struct ScanResult {
     pub protected: Vec<String>,
     pub files: u64,
     pub bytes: u64,
+    /// Multi-item sources: the items (by name) that contributed no files,
+    /// so the engine can guard each one like a whole empty source.
+    pub empty_roots: Vec<String>,
 }
 
 impl ScanResult {
@@ -175,6 +180,9 @@ struct Walker<'a> {
     gitignore: GitignoreStack,
     /// Canonical paths of followed directories on the current branch (cycle detection).
     followed: HashSet<PathBuf>,
+    /// Relative path of the folder being scanned as a source root (`""`, or
+    /// an item's name in a multi-item source).
+    top: String,
     out: ScanResult,
 }
 
@@ -189,6 +197,7 @@ fn empty_result(root: &Path) -> ScanResult {
         protected: Vec::new(),
         files: 0,
         bytes: 0,
+        empty_roots: Vec::new(),
     }
 }
 
@@ -204,8 +213,11 @@ pub fn scan_source(
     cancel: &Cancel,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<ScanResult, Cancelled> {
+    if src.is_multi() {
+        return scan_multi(src, matcher, opts, cancel, progress);
+    }
     if !src.is_file() {
-        return scan(&src.path, matcher, opts, cancel, progress);
+        return scan(src.scan_root(), matcher, opts, cancel, progress);
     }
     let mut out = empty_result(src.scan_root());
     match std::fs::metadata(&src.path) {
@@ -234,6 +246,7 @@ pub fn scan_source(
         progress,
         gitignore: GitignoreStack::default(),
         followed: HashSet::new(),
+        top: String::new(),
         out,
     };
     match name.to_str() {
@@ -245,6 +258,89 @@ pub fn scan_source(
             false,
         ),
     }
+    Ok(w.out)
+}
+
+/// Scan a multi-item source: each item under its own name (a folder as a
+/// folder entry with its contents below it, a file as a file entry). An
+/// item folder is not excluded for being hidden or git-ignored (it was chosen
+/// explicitly), only by path rules and the tree's unchecks; a file item is
+/// checked like any file. The first item that is
+/// missing or unreadable sets `root_state` and `root`.
+fn scan_multi(
+    src: &Source,
+    matcher: &ExcludeMatcher,
+    opts: ScanOptions,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<ScanResult, Cancelled> {
+    let roots = src.roots();
+    let out = empty_result(roots.first().map(|(_, p)| *p).unwrap_or(Path::new("")));
+    let mut w = Walker {
+        matcher,
+        opts,
+        cancel,
+        progress,
+        gitignore: GitignoreStack::default(),
+        followed: HashSet::new(),
+        top: String::new(),
+        out,
+    };
+    for (name, path) in roots {
+        if cancel.is_cancelled() {
+            return Err(Cancelled);
+        }
+        let state = match std::fs::metadata(path) {
+            Ok(m) if m.is_dir() && std::fs::read_dir(path).is_err() => Err(RootState::Unreadable),
+            Ok(m) => Ok(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(RootState::Missing),
+            Err(_) => Err(RootState::Unreadable),
+        };
+        let meta = match state {
+            Ok(m) => m,
+            Err(st) => {
+                if w.out.root_state == RootState::Ok {
+                    w.out.root_state = st;
+                    w.out.root = path.to_path_buf();
+                }
+                continue;
+            }
+        };
+        let before = w.out.files;
+        if meta.is_dir() {
+            // Path rules (and the tree's unchecks) apply to the item itself;
+            // skip-hidden and .gitignore do not (it was chosen explicitly).
+            if let Some(r) = matcher.check_path(&name, true) {
+                w.exclude(name, true, 0, r);
+                continue;
+            }
+            let canonical = std::fs::canonicalize(path).ok();
+            if let Some(c) = &canonical {
+                w.followed.insert(c.clone());
+            }
+            w.out.entries.push(SourceEntry {
+                rel: name.clone(),
+                kind: SourceKind::Dir,
+                size: 0,
+                mtime_ns: mtime_ns(&meta),
+                mode: mode_of(&meta),
+                readonly: meta.permissions().readonly(),
+                link_target: None,
+            });
+            w.top = name.clone();
+            w.walk_dir(path, &name)?;
+            if let Some(c) = &canonical {
+                w.followed.remove(c);
+            }
+        } else {
+            w.top = String::new();
+            w.visit(path, name.clone(), &name)?;
+        }
+        if w.out.files == before {
+            w.out.empty_roots.push(name);
+        }
+    }
+    w.out.entries.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(w.out)
 }
 
@@ -283,6 +379,7 @@ pub fn scan(
         progress,
         gitignore: GitignoreStack::default(),
         followed: HashSet::new(),
+        top: String::new(),
         out,
     };
     if let Ok(c) = std::fs::canonicalize(root) {
@@ -365,7 +462,7 @@ impl Walker<'_> {
             };
             // A source that is itself a Rustash target: never copy its
             // internal folder or marker (they would mix with the new target's).
-            if rel_dir.is_empty() && (name == crate::backend::INTERNAL_DIR || name == crate::backend::MARKER_FILE) {
+            if rel_dir == self.top && (name == crate::backend::INTERNAL_DIR || name == crate::backend::MARKER_FILE) {
                 continue;
             }
             let rel = names::join(rel_dir, &name);

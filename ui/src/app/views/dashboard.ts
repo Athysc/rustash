@@ -21,14 +21,17 @@ import {
   ui,
   visibleKeys,
   type View,
+  includedTo,
+  runToLabel,
 } from "../state";
 import { destIcon, health, latestJobs, pill } from "./common";
-import type { SourceView } from "../../services/types";
+import type { SourceView, Kind } from "../../services/types";
 import { sourceSummary } from "../selection";
 
 export function renderSidebar(): string {
+  const collapsed = ui.sidebarCollapsed;
   const item = (v: View, label: string, ic: Parameters<typeof icon>[0], badge = "") => `
-    <button class="nav-item" data-action="go" data-view="${v}" ${ui.view === v || (v === "dashboard" && ui.view === "editor") ? 'aria-current="page"' : ""}>
+    <button class="nav-item" data-action="go" data-view="${v}" ${collapsed ? `aria-label="${label}" data-tip="${label}"` : ""} ${ui.view === v || (v === "dashboard" && ui.view === "editor") ? 'aria-current="page"' : ""}>
       ${icon(ic, 17)}<span>${label}</span>${badge}
     </button>`;
   const ext = S.poll?.externalRuns.length ?? 0;
@@ -41,7 +44,9 @@ export function renderSidebar(): string {
   return `
     <div class="brand">
       <div class="brand-mark">${brandMark()}</div>
-      <div><div class="brand-name">Rustash</div><div class="brand-sub">One-way mirror backups</div></div>
+      <div class="brand-text"><div class="brand-name">Rustash</div><div class="brand-sub">One-way mirror backups</div></div>
+      <button class="side-toggle" id="side-toggle" data-action="toggle-sidebar" aria-expanded="${!collapsed}" aria-controls="sidebar"
+        aria-label="${collapsed ? "Expand" : "Collapse"} sidebar" data-tip="${collapsed ? "Expand" : "Collapse"} sidebar (Ctrl+B)">${icon("sidebar", 16)}</button>
     </div>
     ${item("dashboard", "Dashboard", "home")}
     ${item("activity", "Activity", "activity", running)}
@@ -54,15 +59,40 @@ export function renderSidebar(): string {
     <div class="sidebar-foot"><span>v${esc(S.info?.version ?? "")}</span><span>${esc(platform)}</span></div>`;
 }
 
-const runAllLabel = (dry: boolean) => `${dry ? "Dry run all" : "Run all"} (${included().length})`;
-
+/**
+ * Run controls: a "Dry run" checkbox (the buttons then only show what would
+ * happen), "Run all", and with more than one kind of destination switched on
+ * in Settings, a coloured button per kind that runs all to that kind only.
+ */
 export function runAllButtons(): string {
-  const n = included().length;
   const busy = runActive();
-  const tip = busy ? ' data-tip="A run is in progress"' : n ? "" : ' data-tip="Switch on “Run all” for at least one source"';
-  const dis = n && !busy ? "" : "disabled";
-  return `<span${tip}><button class="btn" data-action="dry-all" ${dis}>${icon("flask")} ${runAllLabel(true)}</button></span>
-    <span${tip}><button class="btn primary" data-action="run-all" ${dis}>${icon("play", 14)} ${runAllLabel(false)}</button></span>`;
+  const dry = ui.dryRun;
+  const n = included().length;
+  const verb = dry ? "Dry run all" : "Run all";
+  const go = dry ? icon("flask", 14) : icon("play", 14);
+  const why = (count: number, k?: Kind) =>
+    busy
+      ? ' data-tip="A run is in progress"'
+      : count
+        ? ""
+        : k
+          ? ` data-tip="No source in “Run all” backs up to ${esc(runToLabel(k))}"`
+          : ' data-tip="Switch on “Run all” for at least one source"';
+  const kinds = visibleKeys();
+  const perKind =
+    kinds.length > 1
+      ? `<span class="run-to" role="group" aria-label="${verb} to one kind of destination">${kinds
+          .map((k) => {
+            const c = includedTo(k).length;
+            return `<span${why(c, k)}><button class="btn dest-run" style="--c:${DEST[k].c}" data-action="run-all" data-to="${k}" ${c && !busy ? "" : "disabled"}
+              aria-label="${verb} to ${esc(runToLabel(k))} only (${c} source${c === 1 ? "" : "s"})">${icon(DEST[k].icon, 14)} ${esc(DEST[k].short)} (${c})</button></span>`;
+          })
+          .join("")}</span>`
+      : "";
+  return `<label class="dry-toggle" data-tip="Checked: the run buttons only show what would be copied and deleted; nothing changes" data-tip-pos="bottom">
+      <input type="checkbox" id="dry-toggle" data-change="dry-toggle" ${dry ? "checked" : ""} ${busy ? "disabled" : ""}> ${icon("flask", 14)} Dry run</label>
+    ${perKind}
+    <span${why(n)}><button class="btn primary" data-action="run-all" ${n && !busy ? "" : "disabled"}>${go} ${verb} (${n})</button></span>`;
 }
 
 function lastRunOf(s: SourceView): { at: number; ms: number } | null {
@@ -170,11 +200,11 @@ function sourceRow(s: SourceView, sortable: boolean): string {
     ? `<button class="grip" id="grip-${esc(s.id)}" data-grip="${esc(s.id)}" data-tip="Drag to reorder (or focus and use ↑ ↓)" aria-label="Reorder ${esc(s.name)}: use the up and down arrow keys" aria-keyshortcuts="ArrowUp ArrowDown Home End">${icon("grip", 16)}</button>`
     : "";
   return `<div class="card source ${sortable ? "sortable" : ""} ${s.includeInRunAll ? "" : "excluded"}" data-id="${esc(s.id)}">
-    ${grip}<div class="ficon">${icon(s.kind === "file" ? "file" : "folder", 20)}</div>
+    ${grip}<div class="ficon">${icon(s.kind === "file" && s.paths.length < 2 ? "file" : "folder", 20)}</div>
     <div style="min-width:0">
       <div class="name">${esc(s.name)} ${pill(h.cls, h.label)}</div>
-      <div class="path ellipsis" title="${esc(s.path)}">${esc(s.path)}${s.stats ? ` · ${bytes(s.stats.bytes)}` : ""}</div>
-      <div class="muted small ellipsis src-sel" data-tip="${s.kind === "file" ? "Backs up just this file" : "What is backed up from this folder (Edit to change)"}">Backs up: ${esc(sourceSummary(s))}</div>
+      <div class="path ellipsis" title="${esc(s.paths.join("\n"))}">${esc(s.paths.join(", "))}${s.stats ? ` · ${bytes(s.stats.bytes)}` : ""}</div>
+      <div class="muted small ellipsis src-sel" data-tip="${s.paths.length > 1 ? "What is backed up from these items (Edit to change)" : s.kind === "file" ? "Backs up just this file" : "What is backed up from this folder (Edit to change)"}">Backs up: ${esc(sourceSummary(s))}</div>
     </div>
     <div class="meta">
       <div>Last run: ${last ? `${ago(last.at)} <span class="muted">· ${dur(last.ms)}</span>` : '<span class="muted">never</span>'}</div>

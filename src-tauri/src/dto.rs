@@ -54,6 +54,8 @@ pub struct SettingsDto {
     pub mtime_tolerance_s: u32,
     pub concurrency: u32,
     pub symlinks: config::SymlinkPolicy,
+    /// `false`: the deletion limit is off (runs never ask).
+    pub deletion_limit: bool,
     pub max_delete_percent: u8,
     pub max_delete_count: u64,
     pub trash_retention_days: u32,
@@ -73,6 +75,7 @@ impl From<&config::Settings> for SettingsDto {
             mtime_tolerance_s: s.mtime_tolerance_s,
             concurrency: s.concurrency,
             symlinks: s.symlinks,
+            deletion_limit: s.safety.deletion_limit,
             max_delete_percent: s.safety.max_delete_percent,
             max_delete_count: s.safety.max_delete_count,
             trash_retention_days: s.safety.trash_retention_days,
@@ -185,7 +188,13 @@ pub struct SourceInput {
     #[serde(default)]
     pub id: String,
     pub name: String,
+    /// The folder or file, for a one-item source.
+    #[serde(default)]
     pub path: String,
+    /// Several folders and/or files backed up as one source; when it has
+    /// more than one entry `path` and `kind` are ignored.
+    #[serde(default)]
+    pub paths: Vec<String>,
     /// `folder` (default) or `file`.
     #[serde(default)]
     pub kind: SourceMode,
@@ -201,13 +210,37 @@ pub struct SourceInput {
 }
 
 impl SourceInput {
+    /// The chosen items, trimmed, without empties: `paths`, or else `path`.
+    pub fn items(&self) -> Vec<String> {
+        let all = if self.paths.is_empty() {
+            std::slice::from_ref(&self.path)
+        } else {
+            &self.paths[..]
+        };
+        all.iter()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect()
+    }
+
     /// Convert to the config schema (ids may still be empty).
     pub fn to_source(&self, existing: Option<&Source>) -> Result<Source, String> {
+        let items = self.items();
+        let multi = items.len() > 1;
         Ok(Source {
             id: self.id.trim().to_owned(),
             name: self.name.trim().to_owned(),
-            path: PathBuf::from(self.path.trim()),
-            kind: self.kind,
+            path: if multi {
+                PathBuf::new()
+            } else {
+                items.first().map(PathBuf::from).unwrap_or_default()
+            },
+            paths: if multi {
+                items.iter().map(PathBuf::from).collect()
+            } else {
+                Vec::new()
+            },
+            kind: if multi { SourceMode::Folder } else { self.kind },
             include_in_run_all: self.include_in_run_all,
             // A file source has no exclusion rules (they could only drop the file).
             exclude: if self.kind == SourceMode::File {
@@ -259,7 +292,10 @@ fn clean_deselected(d: &Deselected) -> Deselected {
 pub struct SourceView {
     pub id: String,
     pub name: String,
+    /// The first (or only) item.
     pub path: String,
+    /// Every item: one folder or file, or several of either.
+    pub paths: Vec<String>,
     pub kind: SourceMode,
     pub include_in_run_all: bool,
     pub exclude: ExcludeDto,

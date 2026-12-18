@@ -372,6 +372,20 @@ impl RunManager {
         sink: Sink,
         cloud: Option<Arc<rustash_backends::Cloud>>,
     ) -> GResult<std::thread::JoinHandle<()>> {
+        self.start_to(ctx, selection, Vec::new(), dry_run, sink, cloud)
+    }
+
+    /// [`RunManager::start`] limited to some destinations: kinds (`local`,
+    /// `icloud`, `gdrive`, `onedrive`) or target ids; empty means all.
+    pub fn start_to(
+        &self,
+        ctx: Ctx,
+        selection: RunSelection,
+        targets: Vec<String>,
+        dry_run: bool,
+        sink: Sink,
+        cloud: Option<Arc<rustash_backends::Cloud>>,
+    ) -> GResult<std::thread::JoinHandle<()>> {
         let mut guard = self.lock();
         if guard.is_some() {
             return Err(GuiError("A run is already in progress in this window".into()));
@@ -382,9 +396,16 @@ impl RunManager {
             RunSelection::AllSources => Selection::AllSources,
             RunSelection::Sources { ids } => Selection::Named(ids),
         };
+        let wanted = |t: &rustash_core::config::Target| {
+            targets.is_empty()
+                || targets
+                    .iter()
+                    .any(|f| f == &t.id || f.eq_ignore_ascii_case(t.kind.as_str()))
+        };
         let sources = engine::select_sources(&config, &sel)
             .map_err(|e| GuiError(e.to_string()))?
             .iter()
+            .filter(|s| s.targets.iter().any(wanted))
             .map(|s| s.id.clone())
             .collect();
         let cancel = Cancel::new();
@@ -430,7 +451,7 @@ impl RunManager {
                             },
                             &RunRequest {
                                 selection: sel,
-                                targets: Vec::new(),
+                                targets,
                                 dry_run,
                                 yes: false,
                                 allow_empty_source: false,
